@@ -73,7 +73,7 @@ if(AVSCAN_BUILD_DESKTOP_APP AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     )
     FetchContent_MakeAvailable(glfw imgui)
 
-    add_executable(AVScanDesktop
+    set(AVSCAN_DESKTOP_SOURCES
         desktop/AVSlamDesktopApp.cpp
         desktop/DesktopSessionController.cpp
         desktop/DesktopCameraCapture.cpp
@@ -89,13 +89,19 @@ if(AVSCAN_BUILD_DESKTOP_APP AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
         ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl2.cpp
     )
 
-    target_include_directories(AVScanDesktop PRIVATE
+    if(WIN32)
+        list(APPEND AVSCAN_DESKTOP_SOURCES desktop/av_scan.rc)
+    endif()
+
+    add_executable(AVScan ${AVSCAN_DESKTOP_SOURCES})
+
+    target_include_directories(AVScan PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/desktop
         ${imgui_SOURCE_DIR}
         ${imgui_SOURCE_DIR}/backends
     )
 
-    target_link_libraries(AVScanDesktop PRIVATE
+    target_link_libraries(AVScan PRIVATE
         avslam_core
         glfw
         OpenGL::GL
@@ -105,24 +111,24 @@ if(AVSCAN_BUILD_DESKTOP_APP AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     set(AVSLAM_ORBBEC_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/_deps/orbbec_sdk" CACHE PATH "Path to OrbbecSDK v2")
     if(EXISTS "${AVSLAM_ORBBEC_SDK_DIR}/include/libobsensor/ObSensor.hpp")
         message(STATUS "AV Scan: Enabling native OrbbecSDK v2 IMU support from ${AVSLAM_ORBBEC_SDK_DIR}")
-        target_compile_definitions(AVScanDesktop PRIVATE AVSLAM_HAS_ORBBEC_SDK=1)
-        target_include_directories(AVScanDesktop PRIVATE "${AVSLAM_ORBBEC_SDK_DIR}/include")
+        target_compile_definitions(AVScan PRIVATE AVSLAM_HAS_ORBBEC_SDK=1)
+        target_include_directories(AVScan PRIVATE "${AVSLAM_ORBBEC_SDK_DIR}/include")
         if(WIN32 AND EXISTS "${AVSLAM_ORBBEC_SDK_DIR}/lib/OrbbecSDK.lib")
-            target_link_libraries(AVScanDesktop PRIVATE "${AVSLAM_ORBBEC_SDK_DIR}/lib/OrbbecSDK.lib")
+            target_link_libraries(AVScan PRIVATE "${AVSLAM_ORBBEC_SDK_DIR}/lib/OrbbecSDK.lib")
         elseif(UNIX AND NOT APPLE)
             find_library(ORBBEC_SDK_LIB NAMES OrbbecSDK PATHS "${AVSLAM_ORBBEC_SDK_DIR}/lib" NO_DEFAULT_PATH)
             if(ORBBEC_SDK_LIB)
-                target_link_libraries(AVScanDesktop PRIVATE ${ORBBEC_SDK_LIB})
-                set_target_properties(AVScanDesktop PROPERTIES BUILD_RPATH "${AVSLAM_ORBBEC_SDK_DIR}/lib")
+                target_link_libraries(AVScan PRIVATE ${ORBBEC_SDK_LIB})
+                set_target_properties(AVScan PROPERTIES BUILD_RPATH "${AVSLAM_ORBBEC_SDK_DIR}/lib")
             endif()
         endif()
     endif()
 
     if(WIN32)
-        target_link_libraries(AVScanDesktop PRIVATE
+        target_link_libraries(AVScan PRIVATE
             mf mfplat mfreadwrite mfuuid ole32 sensorsapi portabledeviceguids winhttp setupapi)
     elseif(UNIX AND NOT APPLE)
-        target_link_libraries(AVScanDesktop PRIVATE pthread dl)
+        target_link_libraries(AVScan PRIVATE pthread dl)
     endif()
 endif()
 

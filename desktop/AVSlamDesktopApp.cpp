@@ -7,6 +7,10 @@
 #include <windows.h>
 #endif
 #include <GLFW/glfw3.h>
+#if defined(_WIN32)
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3native.h>
+#endif
 #ifdef __APPLE__
 #include <OpenGL/gl.h>
 #else
@@ -137,7 +141,7 @@ int main(int argc, char** argv) {
         auto profiles = avscan::core::DeviceProfileRegistry::instance().allProfiles();
         auto imus = controller.availableImuSources();
         auto cams = controller.availableCameraNames();
-        std::printf("[PASS] AV-SLAM Desktop Smoke Test OK | ActiveRig=%s | Profiles=%zu | Cams=%zu | IMUs=%zu | Project=%s/%s | Adapter=%s\n",
+        std::printf("[PASS] AV Scan Smoke Test OK (AV SLAM Engine) | ActiveRig=%s | Profiles=%zu | Cams=%zu | IMUs=%zu | Project=%s/%s | Adapter=%s\n",
                     controller.activeDeviceProfileDisplayName().c_str(),
                     profiles.size(),
                     cams.size(),
@@ -172,6 +176,16 @@ int main(int argc, char** argv) {
     }
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
+#if defined(_WIN32)
+    if (HWND hwnd = glfwGetWin32Window(window)) {
+        HICON hIconBig = static_cast<HICON>(LoadImageW(
+            GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, 48, 48, LR_DEFAULTCOLOR));
+        HICON hIconSmall = static_cast<HICON>(LoadImageW(
+            GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+        if (hIconBig) SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hIconBig));
+        if (hIconSmall) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hIconSmall));
+    }
+#endif
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();

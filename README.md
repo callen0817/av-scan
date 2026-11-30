@@ -21,17 +21,27 @@
 - **Automatic Virtual Scan Stations** (every 3.0 m) + **360° × 180° ASTM E2807 Equirectangular Pano Rendering** (no 360° camera required)
 - **Native 3D Gaussian Splatting (`AV Splat`)** export (`_gsplat.ply`, `.av.json`, `transforms.json`) + **One-Click `Export All`** (PLY, PCD, E57, AV Splat, AV Spatial Bundle v1.1, Virtual 360° Panos, `control_points.csv`)
 
-## Quick Build (Windows / Linux / Jetson)
+## Quick Build & Install
 
+### NVIDIA Jetson / Ubuntu Linux (One-Command Installer)
+```bash
+git clone --recursive https://github.com/callen0817/av-scan.git
+cd av-scan
+chmod +x scripts/install_jetson.sh
+./scripts/install_jetson.sh
+```
+This installs dependencies, builds `AVScan` (powered by `AV SLAM`), installs `/usr/local/bin/av-scan`, creates the **AV Scan** desktop icon with the official AV logo, and configures USB/serial permissions.
+
+### Windows / Manual CMake Build
 ```bash
 git clone --recursive https://github.com/callen0817/av-scan.git
 cd av-scan
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target AVScanDesktop
+cmake --build build --target AVScan
 ```
 
 To build against a local `av-slam` checkout:
 ```bash
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DAV_SLAM_LOCAL_DIR=/path/to/av_slam
-cmake --build build --target AVScanDesktop
+cmake --build build --target AVScan
 ```
