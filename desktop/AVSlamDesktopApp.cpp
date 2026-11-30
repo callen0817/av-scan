@@ -1,4 +1,5 @@
 #include "DesktopSessionController.hpp"
+#include "assets/av_logo_rgba.hpp"
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl2.h"
@@ -192,6 +193,17 @@ int main(int argc, char** argv) {
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL2_Init();
 
+    // Upload embedded AV Logo RGBA texture to OpenGL for Splash Screen & Project Lobby
+    GLuint av_logo_tex = 0;
+    glGenTextures(1, &av_logo_tex);
+    glBindTexture(GL_TEXTURE_2D, av_logo_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
+                 avscan_assets::kAvLogoWidth, avscan_assets::kAvLogoHeight,
+                 0, GL_RGBA, GL_UNSIGNED_BYTE, avscan_assets::kAvLogoRgba);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
     int glass_opacity_pct = 25;
     applyAppleGlassImGuiStyle(glass_opacity_pct);
 
@@ -199,6 +211,9 @@ int main(int argc, char** argv) {
     int color_mode = 0; // 0=RGB, 1=Reflectivity, 2=Elevation Z
     float point_size = 3.0f;
 
+    bool in_splash_screen = true;
+    const double splash_start_sec = glfwGetTime();
+    constexpr double kSplashDurationSec = 2.4;
     bool in_project_lobby = true;
     bool show_projects_modal = false;
     bool show_cslam_window = false;
@@ -400,8 +415,8 @@ int main(int argc, char** argv) {
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
 
-        // Top Navigation Bar
-        if (ImGui::BeginMainMenuBar()) {
+        // Top Navigation Bar (hidden during Splash Screen)
+        if (!in_splash_screen && ImGui::BeginMainMenuBar()) {
             ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "AV SCAN");
             ImGui::Separator();
             if (ImGui::Button(in_project_lobby ? "Scanner View" : "Home / Projects")) {
@@ -577,13 +592,82 @@ int main(int argc, char** argv) {
             ImGui::EndMainMenuBar();
         }
 
-        // Stage 1: Project Selection, Scan Naming & Live C-SLAM Join Lobby
-        if (in_project_lobby) {
+        // Stage 0: Branded Apple Glass Splash Screen (Auto-advances into Project Folder Lobby)
+        if (in_splash_screen) {
+            const double elapsed = glfwGetTime() - splash_start_sec;
+            const float progress = static_cast<float>(std::clamp(elapsed / kSplashDurationSec, 0.0, 1.0));
+            const float alpha = static_cast<float>(std::clamp(elapsed / 0.35, 0.0, 1.0));
+
             ImGui::SetNextWindowPos(ImVec2(static_cast<float>(fb_w) * 0.5f, static_cast<float>(fb_h) * 0.5f),
                                     ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-            ImGui::SetNextWindowSize(ImVec2(960, 560), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(560, 400), ImGuiCond_Always);
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+            ImGui::Begin("##AVScanSplash", nullptr,
+                         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                         ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
+
+            const float logo_sz = 148.0f;
+            ImGui::SetCursorPosX((560.0f - logo_sz) * 0.5f);
+            ImGui::SetCursorPosY(30.0f);
+            ImGui::Image((ImTextureID)(uintptr_t)av_logo_tex,
+                         ImVec2(logo_sz, logo_sz));
+
+            ImGui::Spacing();
+            const char* title = "AV SCAN";
+            ImGui::SetWindowFontScale(1.85f);
+            ImGui::SetCursorPosX((560.0f - ImGui::CalcTextSize(title).x) * 0.5f);
+            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "%s", title);
+            ImGui::SetWindowFontScale(1.0f);
+
+            const char* sub = "Unified Spatial Capture  |  Powered by AV SLAM";
+            ImGui::SetCursorPosX((560.0f - ImGui::CalcTextSize(sub).x) * 0.5f);
+            ImGui::TextColored(ImVec4(0.75f, 0.80f, 0.88f, 1.0f), "%s", sub);
+
+            ImGui::Spacing();
+            ImGui::Spacing();
+            const char* stage_msg = (progress < 0.35f)
+                ? "Initializing AV SLAM C++17 Engine..."
+                : (progress < 0.70f)
+                    ? "Scanning Connected LiDAR, Stereo RGB-D, Camera & RTK Sensors..."
+                    : "Ready — Opening Project & C-SLAM Lobby...";
+            ImGui::SetCursorPosX((560.0f - ImGui::CalcTextSize(stage_msg).x) * 0.5f);
+            ImGui::TextDisabled("%s", stage_msg);
+
+            ImGui::Spacing();
+            ImGui::SetCursorPosX(70.0f);
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.90f, 0.79f, 0.51f, 0.95f));
+            ImGui::ProgressBar(progress, ImVec2(420.0f, 10.0f), "");
+            ImGui::PopStyleColor();
+
+            ImGui::Spacing();
+            ImGui::Spacing();
+            ImGui::SetCursorPosX((560.0f - 180.0f) * 0.5f);
+            if (ImGui::Button("Enter Projects ->", ImVec2(180.0f, 32.0f)) ||
+                elapsed >= kSplashDurationSec ||
+                glfwGetKey(window, GLFW_KEY_SPACE) == GLFW_PRESS ||
+                glfwGetKey(window, GLFW_KEY_ENTER) == GLFW_PRESS) {
+                in_splash_screen = false;
+            }
+            ImGui::End();
+            ImGui::PopStyleVar();
+        }
+
+        // Stage 1: Project Selection, Scan Naming & Live C-SLAM Join Lobby
+        if (!in_splash_screen && in_project_lobby) {
+            ImGui::SetNextWindowPos(ImVec2(static_cast<float>(fb_w) * 0.5f, static_cast<float>(fb_h) * 0.5f),
+                                    ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+            ImGui::SetNextWindowSize(ImVec2(960, 580), ImGuiCond_Always);
             ImGui::Begin("AV Scan — Project & Live C-SLAM Lobby", nullptr,
                          ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove);
+
+            ImGui::Image((ImTextureID)(uintptr_t)av_logo_tex, ImVec2(28, 28));
+            ImGui::SameLine();
+            ImGui::SetWindowFontScale(1.2f);
+            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "AV SCAN");
+            ImGui::SetWindowFontScale(1.0f);
+            ImGui::SameLine();
+            ImGui::TextDisabled("  |  Powered by AV SLAM  |  Select Project Folder or Join Live C-SLAM");
+            ImGui::Separator();
 
             ImGui::Columns(2, "LobbyCols", true);
             // Left Column: Local Projects + Scan Setup + Org Cloud Placeholder
@@ -666,7 +750,8 @@ int main(int argc, char** argv) {
         }
 
         // Top-Left HUD Status & Metrics Card (shown in Scanner View)
-        if (!in_project_lobby) {
+        // Stage 2: Main Scanner Screen (only when past Splash Screen & Project Lobby)
+        if (!in_splash_screen && !in_project_lobby) {
         ImGui::SetNextWindowPos(ImVec2(14, 34), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(500, 212), ImGuiCond_Always);
         ImGui::Begin("##HudStatus", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove);
@@ -1189,6 +1274,7 @@ int main(int argc, char** argv) {
         glfwSwapBuffers(window);
     }
 
+    if (av_logo_tex != 0) glDeleteTextures(1, &av_logo_tex);
     ImGui_ImplOpenGL2_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();
