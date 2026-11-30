@@ -219,21 +219,24 @@ void DesktopDepthCapture::captureLoop() {
     if (SUCCEEDED(hrCom)) CoUninitialize();
 #elif defined(__linux__)
     std::string chosen_dev, chosen_name;
-    for (int i = 0; i < 12; ++i) {
+    for (int i = 0; i < 16; ++i) {
         std::string dev = "/dev/video" + std::to_string(i);
         int fd = ::open(dev.c_str(), O_RDWR | O_NONBLOCK);
         if (fd < 0) continue;
         v4l2_capability cap{};
-        if (::ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0 && (cap.capabilities & V4L2_CAP_VIDEO_CAPTURE)) {
-            std::string card(reinterpret_cast<const char*>(cap.card));
-            std::string cl = lowerStr(card);
-            if (cl.find("depth") != std::string::npos ||
-                ((cl.find("orbbec") != std::string::npos || cl.find("gemini") != std::string::npos) &&
-                 cl.find("rgb") == std::string::npos && cl.find("color") == std::string::npos)) {
-                chosen_dev = dev;
-                chosen_name = card;
-                ::close(fd);
-                break;
+        if (::ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0) {
+            const uint32_t dev_caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
+            if (dev_caps & V4L2_CAP_VIDEO_CAPTURE) {
+                std::string card(reinterpret_cast<const char*>(cap.card));
+                std::string cl = lowerStr(card);
+                if (cl.find("depth") != std::string::npos ||
+                    ((cl.find("orbbec") != std::string::npos || cl.find("gemini") != std::string::npos) &&
+                     cl.find("rgb") == std::string::npos && cl.find("color") == std::string::npos)) {
+                    chosen_dev = dev;
+                    chosen_name = card;
+                    ::close(fd);
+                    break;
+                }
             }
         }
         ::close(fd);
@@ -252,9 +255,16 @@ void DesktopDepthCapture::captureLoop() {
     fmt.fmt.pix.height = 480;
     fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_Y16;
     fmt.fmt.pix.field = V4L2_FIELD_NONE;
-    ::ioctl(fd, VIDIOC_S_FMT, &fmt);
+    if (::ioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
+        ::ioctl(fd, VIDIOC_G_FMT, &fmt);
+    }
     int frameW = static_cast<int>(fmt.fmt.pix.width);
     int frameH = static_cast<int>(fmt.fmt.pix.height);
+    if (frameW < 16 || frameH < 16) {
+        ::close(fd);
+        running_.store(false);
+        return;
+    }
 
     v4l2_requestbuffers req{};
     req.count = 4; req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; req.memory = V4L2_MEMORY_MMAP;
@@ -263,13 +273,20 @@ void DesktopDepthCapture::captureLoop() {
     std::vector<MmapBuf> bufs(req.count);
     for (unsigned i = 0; i < req.count; ++i) {
         v4l2_buffer b{}; b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; b.memory = V4L2_MEMORY_MMAP; b.index = i;
-        ::ioctl(fd, VIDIOC_QUERYBUF, &b);
+        if (::ioctl(fd, VIDIOC_QUERYBUF, &b) < 0) continue;
+        void* mapped = ::mmap(nullptr, b.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, b.m.offset);
+        if (mapped == MAP_FAILED) continue;
         bufs[i].len = b.length;
-        bufs[i].ptr = ::mmap(nullptr, b.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, b.m.offset);
+        bufs[i].ptr = mapped;
         ::ioctl(fd, VIDIOC_QBUF, &b);
     }
     v4l2_buf_type bt = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    ::ioctl(fd, VIDIOC_STREAMON, &bt);
+    if (::ioctl(fd, VIDIOC_STREAMON, &bt) < 0) {
+        for (auto& mb : bufs) if (mb.ptr) ::munmap(mb.ptr, mb.len);
+        ::close(fd);
+        running_.store(false);
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         status_summary_ = "DEPTH (V4L2): " + chosen_name;
@@ -280,6 +297,10 @@ void DesktopDepthCapture::captureLoop() {
         if (::select(fd + 1, &fds, nullptr, nullptr, &tv) <= 0) continue;
         v4l2_buffer b{}; b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; b.memory = V4L2_MEMORY_MMAP;
         if (::ioctl(fd, VIDIOC_DQBUF, &b) < 0) continue;
+        if (b.index >= bufs.size() || !bufs[b.index].ptr || b.bytesused < static_cast<uint32_t>(frameW * frameH * 2)) {
+            ::ioctl(fd, VIDIOC_QBUF, &b);
+            continue;
+        }
         const uint16_t* d16 = static_cast<const uint16_t*>(bufs[b.index].ptr);
         int dstW = frameW / 2, dstH = frameH / 2;
         sensors::DepthFrame df;

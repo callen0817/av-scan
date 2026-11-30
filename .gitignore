@@ -50,6 +50,7 @@ iPhoneOS.sdk.zip
 *.png
 !ios/AVScan/Assets/*.png
 !docs/assets/*.png
+!desktop/assets/*.png
 blender_*.txt
 test_stdout.txt
 enclosure_outputs/

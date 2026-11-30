@@ -299,9 +299,11 @@ void DesktopInertialSenseCapture::captureLoop(std::string preferred_port) {
         ::cfsetospeed(&tty, B921600);
         ::tcsetattr(fd, TCSANOW, &tty);
     }
-    (void)::write(fd, cmd_stop.c_str(), cmd_stop.size());
+    ssize_t wr1 = ::write(fd, cmd_stop.c_str(), cmd_stop.size());
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    (void)::write(fd, cmd_asce.c_str(), cmd_asce.size());
+    ssize_t wr2 = ::write(fd, cmd_asce.c_str(), cmd_asce.size());
+    (void)wr1;
+    (void)wr2;
 
     {
         std::lock_guard<std::mutex> lock(mutex_);

@@ -354,7 +354,16 @@ void DesktopSessionController::setupCallbacks() {
 }
 
 std::string DesktopSessionController::projectsRootDir() const {
-    fs::path root = fs::current_path() / "AV_SLAM_Projects";
+    fs::path root;
+#ifndef _WIN32
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        root = fs::path(home) / "AV_SLAM_Projects";
+    } else {
+        root = fs::current_path() / "AV_SLAM_Projects";
+    }
+#else
+    root = fs::current_path() / "AV_SLAM_Projects";
+#endif
     std::error_code ec;
     fs::create_directories(root, ec);
     return root.string();

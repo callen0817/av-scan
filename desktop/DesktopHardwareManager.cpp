@@ -65,8 +65,19 @@ DesktopHardwareManager::DesktopHardwareManager() {
     app_dir_ = (len > 0) ? fs::path(std::string(exePath, static_cast<size_t>(len))).parent_path().string()
                          : fs::current_path().string();
 #endif
-    plugins_dir_ = (fs::path(app_dir_) / "plugins").string();
-    cache_path_ = (fs::path(app_dir_) / "hardware_registry_cache.txt").string();
+    std::string data_dir = app_dir_;
+#ifndef _WIN32
+    // When installed system-wide (e.g. /usr/local/bin/av-scan), app_dir_ is not writable by non-root users.
+    if (::access(app_dir_.c_str(), W_OK) != 0) {
+        if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
+            data_dir = (fs::path(xdg) / "av-scan").string();
+        } else if (const char* home = std::getenv("HOME"); home && *home) {
+            data_dir = (fs::path(home) / ".local" / "share" / "av-scan").string();
+        }
+    }
+#endif
+    plugins_dir_ = (fs::path(data_dir) / "plugins").string();
+    cache_path_ = (fs::path(data_dir) / "hardware_registry_cache.txt").string();
     std::error_code ec;
     fs::create_directories(plugins_dir_, ec);
     registry_.loadCacheFile(cache_path_);
@@ -151,26 +162,100 @@ std::vector<sensors::HardwareDeviceFingerprint> DesktopHardwareManager::enumerat
 #elif defined(__linux__)
     std::error_code ec;
     if (fs::exists("/sys/bus/usb/devices", ec)) {
+        auto trimStr = [](std::string s) {
+            while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.pop_back();
+            while (!s.empty() && s.front() == ' ') s.erase(s.begin());
+            return s;
+        };
+        auto toUpperStr = [](std::string s) {
+            std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+                return static_cast<char>(std::toupper(c));
+            });
+            return s;
+        };
+        // Known spatial sensor / camera / XR / RTK vendors that may expose vendor-specific interfaces
+        static const std::set<std::string> kKnownSensorVids = {
+            "2BC5", // Orbbec (Gemini 336L / Femto)
+            "8086", // Intel RealSense
+            "2B03", // StereoLabs ZED
+            "03E7", // Luxonis OAK / Movidius
+            "35CA", // VITURE XR Glasses
+            "3318", // XREAL XR Glasses
+            "04D2", // Rokid XR Glasses
+            "1F9B", // Inertial Sense uINS-3 / IMX-5
+            "1546", // u-blox GNSS/RTK
+            "045E", // Microsoft Azure Kinect
+            "0403", // FTDI USB-Serial (RTK/IMU)
+            "10C4", // Silicon Labs CP210x (RTK/IMU/LiDAR)
+            "0483", // STMicroelectronics CDC (Inertial Sense / IMU)
+            "1E4E", // Cubeternet / ELP UVC cameras
+            "05A3", // ARC International / ELP / OV UVC cameras
+            "32E4", // Arducam / OV UVC cameras
+            "0C45", // Microdia / Sonix UVC cameras
+            "2BDF"  // Hikrobot / Industrial cameras
+        };
+
         for (const auto& entry : fs::directory_iterator("/sys/bus/usb/devices", ec)) {
+            if (!entry.is_directory()) continue;
+            // Skip interface subdirectories (e.g. "1-2:1.0") at the top level; only inspect USB device nodes
+            std::string dev_node_name = entry.path().filename().string();
+            if (dev_node_name.find(':') != std::string::npos) continue;
+
             std::ifstream fv(entry.path() / "idVendor");
             std::ifstream fp_in(entry.path() / "idProduct");
-            std::string vid, pid, prod;
-            if (std::getline(fv, vid) && std::getline(fp_in, pid)) {
-                std::ifstream fprod(entry.path() / "product");
-                std::getline(fprod, prod);
-                std::string vp = vid + ":" + pid;
-                std::transform(vp.begin(), vp.end(), vp.begin(), [](unsigned char c) {
-                    return static_cast<char>(std::toupper(c));
-                });
-                // Filter to known camera/sensor vendors or non-hub devices with a product name
-                if (!prod.empty() && prod.find("Hub") == std::string::npos && seen_vid_pid.insert(vp).second) {
-                    sensors::HardwareDeviceFingerprint fp;
-                    fp.bus = sensors::HardwareBusType::USB;
-                    fp.vid_pid = vp;
-                    fp.friendly_name = prod;
-                    fp.endpoint_hint = entry.path().filename().string();
-                    out.push_back(fp);
+            std::string vid, pid, prod, dev_cls;
+            if (!std::getline(fv, vid) || !std::getline(fp_in, pid)) continue;
+            vid = toUpperStr(trimStr(vid));
+            pid = toUpperStr(trimStr(pid));
+            if (vid.empty() || pid.empty()) continue;
+
+            // Skip Linux Foundation USB root hubs (1D6B:*) and USB Hubs (device class 09)
+            if (vid == "1D6B") continue;
+            if (std::ifstream fcls(entry.path() / "bDeviceClass"); std::getline(fcls, dev_cls)) {
+                dev_cls = toUpperStr(trimStr(dev_cls));
+                if (dev_cls == "09") continue;
+            }
+
+            if (std::ifstream fprod(entry.path() / "product"); std::getline(fprod, prod)) {
+                prod = trimStr(prod);
+            }
+            if (prod.find("Hub") != std::string::npos || prod.find("Host Controller") != std::string::npos) {
+                continue;
+            }
+
+            // Inspect child USB interface classes (e.g. 0E=Video, 06=Imaging, 02/0A=CDC Serial, FF=Vendor-Specific)
+            // so keyboards/mice/receivers (03=HID), Bluetooth (E0), storage (08), audio-only (01) are never misclassified.
+            bool has_video_or_imaging = false;
+            bool has_serial_or_vendor = false;
+            bool has_hid_or_bt_only = false;
+            for (const auto& sub : fs::directory_iterator(entry.path(), ec)) {
+                if (!sub.is_directory()) continue;
+                std::ifstream fic(sub.path() / "bInterfaceClass");
+                std::string icls;
+                if (!std::getline(fic, icls)) continue;
+                icls = toUpperStr(trimStr(icls));
+                if (icls == "0E" || icls == "06") {
+                    has_video_or_imaging = true;
+                } else if (icls == "02" || icls == "0A" || icls == "FF") {
+                    has_serial_or_vendor = true;
+                } else if (icls == "03" || icls == "E0" || icls == "08" || icls == "01" || icls == "07" || icls == "0B") {
+                    has_hid_or_bt_only = true;
                 }
+            }
+
+            const bool known_sensor_vid = (kKnownSensorVids.count(vid) > 0);
+            const bool is_sensor_candidate =
+                has_video_or_imaging ||
+                (known_sensor_vid && (has_serial_or_vendor || !has_hid_or_bt_only));
+
+            std::string vp = vid + ":" + pid;
+            if (is_sensor_candidate && seen_vid_pid.insert(vp).second) {
+                sensors::HardwareDeviceFingerprint fp;
+                fp.bus = sensors::HardwareBusType::USB;
+                fp.vid_pid = vp;
+                fp.friendly_name = prod.empty() ? ("USB Sensor " + vp) : prod;
+                fp.endpoint_hint = has_video_or_imaging ? ("USB Video/Depth (" + dev_node_name + ")") : dev_node_name;
+                out.push_back(fp);
             }
         }
     }
@@ -349,8 +434,8 @@ void DesktopHardwareManager::installSdkForDeviceAsync(const std::string& device_
 #else
             std::string cmd = "xdg-open \"" + url + "\" >/dev/null 2>&1 &";
 #endif
-            std::system(cmd.c_str());
-            ok = true;
+            int rc = std::system(cmd.c_str());
+            ok = (rc == 0);
         }
 
         {

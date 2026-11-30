@@ -141,12 +141,15 @@ std::vector<std::string> DesktopCameraCapture::enumerateCameraNames() const {
         int fd = ::open(dev.c_str(), O_RDWR | O_NONBLOCK);
         if (fd < 0) continue;
         v4l2_capability cap{};
-        if (::ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0 && (cap.capabilities & V4L2_CAP_VIDEO_CAPTURE)) {
-            std::string card(reinterpret_cast<const char*>(cap.card));
-            int port_idx = ++seen_counts[card];
-            std::string label = card + " [USB #" + std::to_string(port_idx) + " · " + dev + "]";
-            names.push_back(label);
-            new_map[label] = dev;
+        if (::ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0) {
+            const uint32_t dev_caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
+            if (dev_caps & V4L2_CAP_VIDEO_CAPTURE) {
+                std::string card(reinterpret_cast<const char*>(cap.card));
+                int port_idx = ++seen_counts[card];
+                std::string label = card + " [USB #" + std::to_string(port_idx) + " · " + dev + "]";
+                names.push_back(label);
+                new_map[label] = dev;
+            }
         }
         ::close(fd);
     }
@@ -443,38 +446,52 @@ void DesktopCameraCapture::captureLoop() {
     if (SUCCEEDED(hrCom)) CoUninitialize();
 
 #elif defined(__linux__)
-    // Native Linux / Jetson V4L2 YUYV capture (Orbbec Gemini 336L RGB endpoint or any UVC camera)
+    // Native Linux / Jetson V4L2 capture (Orbbec Gemini 336L RGB endpoint or any UVC camera)
     std::string chosen_dev;
     std::string chosen_name;
     std::string hint;
+    std::string exact_override;
     core::CameraIntrinsics fallback_intr;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         hint = toLowerCopy(preferred_hint_);
+        exact_override = exact_camera_override_;
         fallback_intr = fallback_intrinsics_;
     }
 
+    const std::string target_dev = resolveSymbolicLinkForLabel(exact_override);
     int best_v4l2_score = -100000;
-    for (int i = 0; i < 12; ++i) {
+    for (int i = 0; i < 16; ++i) {
         std::string dev = "/dev/video" + std::to_string(i);
         int fd = ::open(dev.c_str(), O_RDWR | O_NONBLOCK);
         if (fd < 0) continue;
         v4l2_capability cap{};
-        if (::ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0 && (cap.capabilities & V4L2_CAP_VIDEO_CAPTURE)) {
-            std::string card(reinterpret_cast<const char*>(cap.card));
-            std::string cl = toLowerCopy(card);
-            int sc = 0;
-            if (cl.find("depth") != std::string::npos || cl.find("infrared") != std::string::npos ||
-                cl.find(" ir") != std::string::npos || cl.find("_ir") != std::string::npos) {
-                sc -= 1000;
-            }
-            if (!hint.empty() && cl.find(hint) != std::string::npos) sc += 100;
-            if (cl.find("orbbec") != std::string::npos || cl.find("gemini") != std::string::npos || cl.find("336") != std::string::npos) sc += 90;
-            if (cl.find("rgb") != std::string::npos || cl.find("color") != std::string::npos) sc += 60;
-            if (sc > best_v4l2_score) {
-                best_v4l2_score = sc;
-                chosen_dev = dev;
-                chosen_name = card;
+        if (::ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0) {
+            const uint32_t dev_caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
+            if (dev_caps & V4L2_CAP_VIDEO_CAPTURE) {
+                std::string card(reinterpret_cast<const char*>(cap.card));
+                std::string cl = toLowerCopy(card);
+                int sc = 0;
+                if (!target_dev.empty() && dev == target_dev) {
+                    sc = 200000;
+                } else if (!exact_override.empty() &&
+                           (card == exact_override || exact_override.rfind(card + " [USB #", 0) == 0 ||
+                            exact_override.find(dev) != std::string::npos)) {
+                    sc = 100000;
+                } else {
+                    if (cl.find("depth") != std::string::npos || cl.find("infrared") != std::string::npos ||
+                        cl.find(" ir") != std::string::npos || cl.find("_ir") != std::string::npos) {
+                        sc -= 1000;
+                    }
+                    if (!hint.empty() && cl.find(hint) != std::string::npos) sc += 100;
+                    if (cl.find("orbbec") != std::string::npos || cl.find("gemini") != std::string::npos || cl.find("336") != std::string::npos) sc += 90;
+                    if (cl.find("rgb") != std::string::npos || cl.find("color") != std::string::npos) sc += 60;
+                }
+                if (sc > best_v4l2_score) {
+                    best_v4l2_score = sc;
+                    chosen_dev = dev;
+                    chosen_name = exact_override.empty() ? card : exact_override;
+                }
             }
         }
         ::close(fd);
@@ -501,9 +518,19 @@ void DesktopCameraCapture::captureLoop() {
     fmt.fmt.pix.height = 480;
     fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
     fmt.fmt.pix.field = V4L2_FIELD_NONE;
-    ::ioctl(fd, VIDIOC_S_FMT, &fmt);
+    if (::ioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
+        ::ioctl(fd, VIDIOC_G_FMT, &fmt);
+    }
     int frameW = static_cast<int>(fmt.fmt.pix.width);
     int frameH = static_cast<int>(fmt.fmt.pix.height);
+    const uint32_t pixfmt = fmt.fmt.pix.pixelformat;
+    if (frameW < 16 || frameH < 16) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        status_summary_ = "CAMERA_FMT_UNSUPPORTED";
+        ::close(fd);
+        running_.store(false);
+        return;
+    }
 
     v4l2_requestbuffers req{};
     req.count = 4;
@@ -522,18 +549,27 @@ void DesktopCameraCapture::captureLoop() {
         b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         b.memory = V4L2_MEMORY_MMAP;
         b.index = i;
-        ::ioctl(fd, VIDIOC_QUERYBUF, &b);
+        if (::ioctl(fd, VIDIOC_QUERYBUF, &b) < 0) continue;
+        void* mapped = ::mmap(nullptr, b.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, b.m.offset);
+        if (mapped == MAP_FAILED) continue;
         bufs[i].len = b.length;
-        bufs[i].ptr = ::mmap(nullptr, b.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, b.m.offset);
+        bufs[i].ptr = mapped;
         ::ioctl(fd, VIDIOC_QBUF, &b);
     }
 
     v4l2_buf_type btype = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    ::ioctl(fd, VIDIOC_STREAMON, &btype);
+    if (::ioctl(fd, VIDIOC_STREAMON, &btype) < 0) {
+        for (auto& mb : bufs) if (mb.ptr) ::munmap(mb.ptr, mb.len);
+        ::close(fd);
+        std::lock_guard<std::mutex> lock(mutex_);
+        status_summary_ = "CAMERA_STREAMON_FAILED";
+        running_.store(false);
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         active_camera_name_ = chosen_name;
-        status_summary_ = "LIVE (V4L2): " + chosen_name;
+        status_summary_ = "LIVE (V4L2 " + std::to_string(frameW) + "x" + std::to_string(frameH) + "): " + chosen_name;
     }
 
     uint64_t seq = 0;
@@ -550,35 +586,76 @@ void DesktopCameraCapture::captureLoop() {
         b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         b.memory = V4L2_MEMORY_MMAP;
         if (::ioctl(fd, VIDIOC_DQBUF, &b) < 0) continue;
+        if (b.index >= bufs.size() || !bufs[b.index].ptr) {
+            ::ioctl(fd, VIDIOC_QBUF, &b);
+            continue;
+        }
 
-        const uint8_t* yuyv = static_cast<const uint8_t*>(bufs[b.index].ptr);
-        int dstW = frameW / 2;
-        int dstH = frameH / 2;
+        const uint8_t* raw = static_cast<const uint8_t*>(bufs[b.index].ptr);
+        const int scale = (frameW >= 1280) ? 4 : ((frameW >= 640) ? 2 : 1);
+        int dstW = frameW / scale;
+        int dstH = frameH / scale;
         core::RgbFrame rf;
         rf.frame_id = ++seq;
         rf.timestamp_sec = steadyNowSec();
         rf.intrinsics.width = dstW;
         rf.intrinsics.height = dstH;
-        rf.intrinsics.fx = dstW * 0.78;
+        double fx_src = (fallback_intr.fx > 10.0 && fallback_intr.width > 0)
+            ? fallback_intr.fx * (static_cast<double>(frameW) / fallback_intr.width)
+            : static_cast<double>(frameW) * 0.78;
+        rf.intrinsics.fx = fx_src / scale;
         rf.intrinsics.fy = rf.intrinsics.fx;
         rf.intrinsics.cx = dstW * 0.5;
         rf.intrinsics.cy = dstH * 0.5;
         rf.rgb_bytes.resize(static_cast<size_t>(dstW * dstH * 3));
         rf.gray_bytes.resize(static_cast<size_t>(dstW * dstH));
 
-        for (int y = 0; y < dstH; ++y) {
-            const uint8_t* row = yuyv + static_cast<size_t>(y * 2) * static_cast<size_t>(frameW * 2);
-            for (int x = 0; x < dstW; ++x) {
-                const uint8_t* p = row + static_cast<size_t>(x * 2) * 2;
-                int y0 = p[0], u = p[1] - 128, v = p[3] - 128;
-                int r = std::clamp(static_cast<int>(y0 + 1.402 * v), 0, 255);
-                int g = std::clamp(static_cast<int>(y0 - 0.344136 * u - 0.714136 * v), 0, 255);
-                int bl = std::clamp(static_cast<int>(y0 + 1.772 * u), 0, 255);
-                size_t idx = static_cast<size_t>(y * dstW + x);
-                rf.gray_bytes[idx] = static_cast<uint8_t>(y0);
-                rf.rgb_bytes[idx * 3 + 0] = static_cast<uint8_t>(r);
-                rf.rgb_bytes[idx * 3 + 1] = static_cast<uint8_t>(g);
-                rf.rgb_bytes[idx * 3 + 2] = static_cast<uint8_t>(bl);
+        if (pixfmt == V4L2_PIX_FMT_GREY && b.bytesused >= static_cast<uint32_t>(frameW * frameH)) {
+            for (int y = 0; y < dstH; ++y) {
+                const uint8_t* row = raw + static_cast<size_t>(y * scale) * static_cast<size_t>(frameW);
+                for (int x = 0; x < dstW; ++x) {
+                    uint8_t g = row[x * scale];
+                    size_t idx = static_cast<size_t>(y * dstW + x);
+                    rf.gray_bytes[idx] = g;
+                    rf.rgb_bytes[idx * 3 + 0] = g;
+                    rf.rgb_bytes[idx * 3 + 1] = g;
+                    rf.rgb_bytes[idx * 3 + 2] = g;
+                }
+            }
+        } else if (pixfmt == V4L2_PIX_FMT_UYVY && b.bytesused >= static_cast<uint32_t>(frameW * frameH * 2)) {
+            for (int y = 0; y < dstH; ++y) {
+                const uint8_t* row = raw + static_cast<size_t>(y * scale) * static_cast<size_t>(frameW * 2);
+                for (int x = 0; x < dstW; ++x) {
+                    int sx = (x * scale) & ~1;
+                    const uint8_t* p = row + static_cast<size_t>(sx) * 2;
+                    int u = p[0] - 128, y0 = p[1], v = p[2] - 128;
+                    int r = std::clamp(static_cast<int>(y0 + 1.402 * v), 0, 255);
+                    int g = std::clamp(static_cast<int>(y0 - 0.344136 * u - 0.714136 * v), 0, 255);
+                    int bl = std::clamp(static_cast<int>(y0 + 1.772 * u), 0, 255);
+                    size_t idx = static_cast<size_t>(y * dstW + x);
+                    rf.gray_bytes[idx] = static_cast<uint8_t>(y0);
+                    rf.rgb_bytes[idx * 3 + 0] = static_cast<uint8_t>(r);
+                    rf.rgb_bytes[idx * 3 + 1] = static_cast<uint8_t>(g);
+                    rf.rgb_bytes[idx * 3 + 2] = static_cast<uint8_t>(bl);
+                }
+            }
+        } else if (b.bytesused >= static_cast<uint32_t>(frameW * frameH * 2)) {
+            // Default YUYV (Y0 U Y1 V)
+            for (int y = 0; y < dstH; ++y) {
+                const uint8_t* row = raw + static_cast<size_t>(y * scale) * static_cast<size_t>(frameW * 2);
+                for (int x = 0; x < dstW; ++x) {
+                    int sx = (x * scale) & ~1;
+                    const uint8_t* p = row + static_cast<size_t>(sx) * 2;
+                    int y0 = p[0], u = p[1] - 128, v = p[3] - 128;
+                    int r = std::clamp(static_cast<int>(y0 + 1.402 * v), 0, 255);
+                    int g = std::clamp(static_cast<int>(y0 - 0.344136 * u - 0.714136 * v), 0, 255);
+                    int bl = std::clamp(static_cast<int>(y0 + 1.772 * u), 0, 255);
+                    size_t idx = static_cast<size_t>(y * dstW + x);
+                    rf.gray_bytes[idx] = static_cast<uint8_t>(y0);
+                    rf.rgb_bytes[idx * 3 + 0] = static_cast<uint8_t>(r);
+                    rf.rgb_bytes[idx * 3 + 1] = static_cast<uint8_t>(g);
+                    rf.rgb_bytes[idx * 3 + 2] = static_cast<uint8_t>(bl);
+                }
             }
         }
         ::ioctl(fd, VIDIOC_QBUF, &b);

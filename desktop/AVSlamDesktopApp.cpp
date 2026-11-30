@@ -186,6 +186,15 @@ int main(int argc, char** argv) {
         if (hIconBig) SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hIconBig));
         if (hIconSmall) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hIconSmall));
     }
+#else
+    // Apply embedded AV logo icon to the Linux/X11 window title bar & dock/taskbar
+    {
+        GLFWimage win_icon{};
+        win_icon.width = avscan_assets::kAvLogoWidth;
+        win_icon.height = avscan_assets::kAvLogoHeight;
+        win_icon.pixels = const_cast<unsigned char*>(avscan_assets::kAvLogoRgba);
+        glfwSetWindowIcon(window, 1, &win_icon);
+    }
 #endif
 
     IMGUI_CHECKVERSION();
