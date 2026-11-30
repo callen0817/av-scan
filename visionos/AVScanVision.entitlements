@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSWorldSensingUsageDescription</key>
+    <string>AV Scan uses spatial world sensing and LiDAR mesh reconstruction to build 3D scans powered by AV SLAM.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>AV Scan uses the local Wi-Fi network for Collaborative SLAM (C-SLAM) with iPad, Android, Windows, and Linux devices.</string>
+    <key>com.apple.developer.arkit.main-camera-access.allow</key>
+    <true/>
+</dict>
+</plist>

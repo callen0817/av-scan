@@ -1,0 +1,611 @@
+#include "DesktopCameraCapture.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cctype>
+#include <cstring>
+#include <unordered_map>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mferror.h>
+#elif defined(__linux__)
+#include <fcntl.h>
+#include <linux/videodev2.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+namespace avscan {
+namespace desktop {
+
+namespace {
+
+std::mutex g_cam_path_map_mutex;
+std::unordered_map<std::string, std::string> g_label_to_unique_path;
+
+std::string toLowerCopy(const std::string& s) {
+    std::string out = s;
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return out;
+}
+
+double steadyNowSec() {
+    using namespace std::chrono;
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
+}
+
+#ifdef _WIN32
+std::string wideToUtf8(const wchar_t* wstr) {
+    if (!wstr) return "";
+    int len = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 1) return "";
+    std::string out(static_cast<size_t>(len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wstr, -1, &out[0], len, nullptr, nullptr);
+    return out;
+}
+#endif
+
+}  // namespace
+
+DesktopCameraCapture::~DesktopCameraCapture() {
+    stop();
+}
+
+void DesktopCameraCapture::setPreferredCameraHint(const std::string& name_hint,
+                                                  const core::CameraIntrinsics& fallback_intrinsics) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    preferred_hint_ = name_hint;
+    fallback_intrinsics_ = fallback_intrinsics;
+}
+
+void DesktopCameraCapture::setExactCameraNameOverride(const std::string& exact_name) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    exact_camera_override_ = exact_name;
+}
+
+std::string DesktopCameraCapture::exactCameraNameOverride() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return exact_camera_override_;
+}
+
+void DesktopCameraCapture::setFrameCallback(FrameCallback cb) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    on_frame_ = std::move(cb);
+}
+
+std::string DesktopCameraCapture::activeCameraName() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return active_camera_name_;
+}
+
+std::string DesktopCameraCapture::statusSummary() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return status_summary_;
+}
+
+std::string DesktopCameraCapture::resolveSymbolicLinkForLabel(const std::string& display_label) {
+    std::lock_guard<std::mutex> lk(g_cam_path_map_mutex);
+    auto it = g_label_to_unique_path.find(display_label);
+    return (it != g_label_to_unique_path.end()) ? it->second : "";
+}
+
+std::vector<std::string> DesktopCameraCapture::enumerateCameraNames() const {
+    std::vector<std::string> names;
+    std::unordered_map<std::string, int> seen_counts;
+    std::unordered_map<std::string, std::string> new_map;
+#ifdef _WIN32
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    MFStartup(MF_VERSION);
+    IMFAttributes* attrs = nullptr;
+    if (SUCCEEDED(MFCreateAttributes(&attrs, 1))) {
+        attrs->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+        IMFActivate** devices = nullptr;
+        UINT32 count = 0;
+        if (SUCCEEDED(MFEnumDeviceSources(attrs, &devices, &count))) {
+            for (UINT32 i = 0; i < count; ++i) {
+                wchar_t* fname = nullptr;
+                wchar_t* slink = nullptr;
+                UINT32 flen = 0, slen = 0;
+                std::string friendly, sym;
+                if (SUCCEEDED(devices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &fname, &flen))) {
+                    friendly = wideToUtf8(fname);
+                    CoTaskMemFree(fname);
+                }
+                if (SUCCEEDED(devices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &slink, &slen))) {
+                    sym = wideToUtf8(slink);
+                    CoTaskMemFree(slink);
+                }
+                if (!friendly.empty()) {
+                    int port_idx = ++seen_counts[friendly];
+                    std::string label = friendly + " [USB #" + std::to_string(port_idx) + "]";
+                    names.push_back(label);
+                    if (!sym.empty()) new_map[label] = sym;
+                }
+                devices[i]->Release();
+            }
+            CoTaskMemFree(devices);
+        }
+        attrs->Release();
+    }
+    MFShutdown();
+    if (SUCCEEDED(hrCom)) CoUninitialize();
+#elif defined(__linux__)
+    for (int i = 0; i < 16; ++i) {
+        std::string dev = "/dev/video" + std::to_string(i);
+        int fd = ::open(dev.c_str(), O_RDWR | O_NONBLOCK);
+        if (fd < 0) continue;
+        v4l2_capability cap{};
+        if (::ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0 && (cap.capabilities & V4L2_CAP_VIDEO_CAPTURE)) {
+            std::string card(reinterpret_cast<const char*>(cap.card));
+            int port_idx = ++seen_counts[card];
+            std::string label = card + " [USB #" + std::to_string(port_idx) + " · " + dev + "]";
+            names.push_back(label);
+            new_map[label] = dev;
+        }
+        ::close(fd);
+    }
+#endif
+    {
+        std::lock_guard<std::mutex> lk(g_cam_path_map_mutex);
+        g_label_to_unique_path = std::move(new_map);
+    }
+    return names;
+}
+
+bool DesktopCameraCapture::start(int target_fps) {
+    if (running_.load()) return true;
+    target_fps_ = std::clamp(target_fps, 5, 60);
+    frames_delivered_.store(0);
+    measured_fps_.store(0.0);
+    running_.store(true);
+    worker_ = std::thread(&DesktopCameraCapture::captureLoop, this);
+    return true;
+}
+
+void DesktopCameraCapture::stop() {
+    if (!running_.exchange(false)) return;
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    status_summary_ = "IDLE";
+}
+
+void DesktopCameraCapture::captureLoop() {
+#ifdef _WIN32
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(MFStartup(MF_VERSION))) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        status_summary_ = "MF_INIT_FAILED";
+        running_.store(false);
+        if (SUCCEEDED(hrCom)) CoUninitialize();
+        return;
+    }
+
+    IMFAttributes* attrs = nullptr;
+    IMFActivate** devices = nullptr;
+    UINT32 count = 0;
+    IMFMediaSource* source = nullptr;
+    IMFSourceReader* reader = nullptr;
+
+    std::string hint;
+    std::string exact_override;
+    core::CameraIntrinsics fallback_intr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        hint = toLowerCopy(preferred_hint_);
+        exact_override = exact_camera_override_;
+        fallback_intr = fallback_intrinsics_;
+    }
+
+    if (SUCCEEDED(MFCreateAttributes(&attrs, 1))) {
+        attrs->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+        if (SUCCEEDED(MFEnumDeviceSources(attrs, &devices, &count)) && count > 0) {
+            const std::string target_sym = resolveSymbolicLinkForLabel(exact_override);
+            // Score every enumerated UVC camera so unique USB path matches 100% identically,
+            // and auto-select prefers Orbbec Gemini 336L RGB / Color over Depth/IR/Front
+            auto scoreCameraName = [&](const std::string& rawName, const std::string& symLink) -> int {
+                if (!target_sym.empty() && symLink == target_sym) {
+                    return 200000;
+                }
+                if (!exact_override.empty() &&
+                    (rawName == exact_override || exact_override.rfind(rawName + " [USB #", 0) == 0)) {
+                    return 100000;
+                }
+                std::string nl = toLowerCopy(rawName);
+                int score = 0;
+                // Strictly penalize Depth / IR / Infrared endpoints (Orbbec exposes separate Depth/IR/RGB UVC devices)
+                if (nl.find("depth") != std::string::npos ||
+                    nl.find("infrared") != std::string::npos ||
+                    nl.find(" ir") != std::string::npos ||
+                    nl.find("ir ") != std::string::npos ||
+                    nl.find("_ir") != std::string::npos) {
+                    score -= 1000;
+                }
+                if (!hint.empty() && nl.find(hint) != std::string::npos) score += 100;
+                if (nl.find("orbbec") != std::string::npos) score += 90;
+                if (nl.find("gemini") != std::string::npos) score += 90;
+                if (nl.find("336") != std::string::npos) score += 90;
+                if (nl.find("rgb") != std::string::npos || nl.find("color") != std::string::npos) score += 60;
+                if (nl.find("surface") != std::string::npos || nl.find("integrated") != std::string::npos) score -= 20;
+                return score;
+            };
+
+            UINT32 chosen = 0;
+            int best_score = -100000;
+            std::string chosen_name;
+            for (UINT32 i = 0; i < count; ++i) {
+                wchar_t* fname = nullptr;
+                wchar_t* slink = nullptr;
+                UINT32 flen = 0, slen = 0;
+                std::string n, sym;
+                if (SUCCEEDED(devices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &fname, &flen))) {
+                    n = wideToUtf8(fname);
+                    CoTaskMemFree(fname);
+                }
+                if (SUCCEEDED(devices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &slink, &slen))) {
+                    sym = wideToUtf8(slink);
+                    CoTaskMemFree(slink);
+                }
+                int sc = scoreCameraName(n, sym);
+                if (sc > best_score) {
+                    best_score = sc;
+                    chosen = i;
+                    chosen_name = exact_override.empty() ? n : exact_override;
+                }
+            }
+            if (SUCCEEDED(devices[chosen]->ActivateObject(IID_PPV_ARGS(&source)))) {
+                IMFAttributes* rAttrs = nullptr;
+                MFCreateAttributes(&rAttrs, 1);
+                if (rAttrs) rAttrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+                if (SUCCEEDED(MFCreateSourceReaderFromMediaSource(source, rAttrs, &reader))) {
+                    // Request RGB32 first; if UVC driver rejects it, fall back cleanly to YUY2 or NV12
+                    const GUID preferredSubtypes[3] = { MFVideoFormat_RGB32, MFVideoFormat_YUY2, MFVideoFormat_NV12 };
+                    for (const GUID& sub : preferredSubtypes) {
+                        IMFMediaType* outType = nullptr;
+                        if (SUCCEEDED(MFCreateMediaType(&outType))) {
+                            outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                            outType->SetGUID(MF_MT_SUBTYPE, sub);
+                            HRESULT setHr = reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType);
+                            outType->Release();
+                            if (SUCCEEDED(setHr)) break;
+                        }
+                    }
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    active_camera_name_ = chosen_name;
+                    status_summary_ = "LIVE: " + chosen_name;
+                }
+                if (rAttrs) rAttrs->Release();
+            }
+            for (UINT32 i = 0; i < count; ++i) devices[i]->Release();
+            CoTaskMemFree(devices);
+        }
+        attrs->Release();
+    }
+
+    if (!reader) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        status_summary_ = "NO_CAMERA (LiDAR-only mode active)";
+        if (source) source->Release();
+        MFShutdown();
+        if (SUCCEEDED(hrCom)) CoUninitialize();
+        running_.store(false);
+        return;
+    }
+
+    UINT32 frameW = 640, frameH = 480;
+    GUID actualSubtype = MFVideoFormat_RGB32;
+    IMFMediaType* curType = nullptr;
+    if (SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &curType))) {
+        MFGetAttributeSize(curType, MF_MT_FRAME_SIZE, &frameW, &frameH);
+        curType->GetGUID(MF_MT_SUBTYPE, &actualSubtype);
+        curType->Release();
+    }
+    const bool isRgb32 = (actualSubtype == MFVideoFormat_RGB32 || actualSubtype == MFVideoFormat_ARGB32);
+    const bool isYuy2  = (actualSubtype == MFVideoFormat_YUY2);
+    const bool isNv12  = (actualSubtype == MFVideoFormat_NV12);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const char* fmtTag = isRgb32 ? "RGB32" : (isYuy2 ? "YUY2" : (isNv12 ? "NV12" : "RAW"));
+        status_summary_ = std::string("LIVE [") + fmtTag + " " + std::to_string(frameW) + "x" +
+                          std::to_string(frameH) + "]: " + active_camera_name_;
+    }
+
+    double fps_window_start = steadyNowSec();
+    uint64_t fps_window_frames = 0;
+    uint64_t seq = 0;
+
+    while (running_.load()) {
+        DWORD streamIdx = 0, flags = 0;
+        LONGLONG llTs = 0;
+        IMFSample* sample = nullptr;
+        HRESULT hr = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIdx, &flags, &llTs, &sample);
+        if (FAILED(hr) || !sample) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
+        }
+
+        IMFMediaBuffer* buf = nullptr;
+        if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf))) {
+            BYTE* raw = nullptr;
+            DWORD maxLen = 0, curLen = 0;
+            const size_t minBytes = isRgb32 ? (static_cast<size_t>(frameW) * frameH * 4)
+                                  : (isYuy2 ? (static_cast<size_t>(frameW) * frameH * 2)
+                                            : (static_cast<size_t>(frameW) * frameH * 3 / 2));
+            if (SUCCEEDED(buf->Lock(&raw, &maxLen, &curLen)) && raw && curLen >= minBytes) {
+                int scale = (frameW >= 1280) ? 4 : ((frameW >= 640) ? 2 : 1);
+                int dstW = static_cast<int>(frameW) / scale;
+                int dstH = static_cast<int>(frameH) / scale;
+
+                core::RgbFrame rf;
+                rf.frame_id = ++seq;
+                rf.timestamp_sec = steadyNowSec();
+                rf.intrinsics.width = dstW;
+                rf.intrinsics.height = dstH;
+                double fx_src = (fallback_intr.fx > 10.0 && fallback_intr.width > 0)
+                    ? fallback_intr.fx * (static_cast<double>(frameW) / fallback_intr.width)
+                    : static_cast<double>(frameW) * 0.78;
+                rf.intrinsics.fx = fx_src / scale;
+                rf.intrinsics.fy = rf.intrinsics.fx;
+                rf.intrinsics.cx = dstW * 0.5;
+                rf.intrinsics.cy = dstH * 0.5;
+                rf.rgb_bytes.resize(static_cast<size_t>(dstW * dstH * 3));
+                rf.gray_bytes.resize(static_cast<size_t>(dstW * dstH));
+
+                if (isRgb32) {
+                    const size_t stride = static_cast<size_t>(frameW) * 4;
+                    for (int y = 0; y < dstH; ++y) {
+                        const BYTE* row = raw + static_cast<size_t>(y * scale) * stride;
+                        for (int x = 0; x < dstW; ++x) {
+                            const BYTE* px = row + static_cast<size_t>(x * scale) * 4;
+                            uint8_t b = px[0], g = px[1], r = px[2];
+                            size_t idx = static_cast<size_t>(y * dstW + x);
+                            rf.rgb_bytes[idx * 3 + 0] = r;
+                            rf.rgb_bytes[idx * 3 + 1] = g;
+                            rf.rgb_bytes[idx * 3 + 2] = b;
+                            rf.gray_bytes[idx] = static_cast<uint8_t>((77 * r + 150 * g + 29 * b) >> 8);
+                        }
+                    }
+                } else if (isYuy2) {
+                    const size_t stride = static_cast<size_t>(frameW) * 2;
+                    for (int y = 0; y < dstH; ++y) {
+                        const BYTE* row = raw + static_cast<size_t>(y * scale) * stride;
+                        for (int x = 0; x < dstW; ++x) {
+                            int sx = (x * scale) & ~1;  // align to 4-byte Y0 U Y1 V macropixel
+                            const BYTE* p = row + static_cast<size_t>(sx) * 2;
+                            int y0 = p[0], u = p[1] - 128, v = p[3] - 128;
+                            int r = std::clamp(static_cast<int>(y0 + 1.402 * v), 0, 255);
+                            int g = std::clamp(static_cast<int>(y0 - 0.344136 * u - 0.714136 * v), 0, 255);
+                            int bl = std::clamp(static_cast<int>(y0 + 1.772 * u), 0, 255);
+                            size_t idx = static_cast<size_t>(y * dstW + x);
+                            rf.gray_bytes[idx] = static_cast<uint8_t>(y0);
+                            rf.rgb_bytes[idx * 3 + 0] = static_cast<uint8_t>(r);
+                            rf.rgb_bytes[idx * 3 + 1] = static_cast<uint8_t>(g);
+                            rf.rgb_bytes[idx * 3 + 2] = static_cast<uint8_t>(bl);
+                        }
+                    }
+                } else {
+                    // NV12 bi-planar fallback
+                    const BYTE* yPlane = raw;
+                    const BYTE* uvPlane = raw + static_cast<size_t>(frameW) * frameH;
+                    for (int y = 0; y < dstH; ++y) {
+                        int sy = y * scale;
+                        const BYTE* yRow = yPlane + static_cast<size_t>(sy) * frameW;
+                        const BYTE* uvRow = uvPlane + static_cast<size_t>(sy / 2) * frameW;
+                        for (int x = 0; x < dstW; ++x) {
+                            int sx = x * scale;
+                            int y0 = yRow[sx];
+                            int u = uvRow[(sx & ~1) + 0] - 128;
+                            int v = uvRow[(sx & ~1) + 1] - 128;
+                            int r = std::clamp(static_cast<int>(y0 + 1.402 * v), 0, 255);
+                            int g = std::clamp(static_cast<int>(y0 - 0.344136 * u - 0.714136 * v), 0, 255);
+                            int bl = std::clamp(static_cast<int>(y0 + 1.772 * u), 0, 255);
+                            size_t idx = static_cast<size_t>(y * dstW + x);
+                            rf.gray_bytes[idx] = static_cast<uint8_t>(y0);
+                            rf.rgb_bytes[idx * 3 + 0] = static_cast<uint8_t>(r);
+                            rf.rgb_bytes[idx * 3 + 1] = static_cast<uint8_t>(g);
+                            rf.rgb_bytes[idx * 3 + 2] = static_cast<uint8_t>(bl);
+                        }
+                    }
+                }
+                buf->Unlock();
+
+                frames_delivered_.fetch_add(1);
+                fps_window_frames++;
+                double now = steadyNowSec();
+                if (now - fps_window_start >= 1.0) {
+                    measured_fps_.store(static_cast<double>(fps_window_frames) / (now - fps_window_start));
+                    fps_window_start = now;
+                    fps_window_frames = 0;
+                }
+
+                FrameCallback cb;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    cb = on_frame_;
+                }
+                if (cb) cb(rf);
+            }
+            buf->Release();
+        }
+        sample->Release();
+    }
+
+    reader->Release();
+    if (source) source->Release();
+    MFShutdown();
+    if (SUCCEEDED(hrCom)) CoUninitialize();
+
+#elif defined(__linux__)
+    // Native Linux / Jetson V4L2 YUYV capture (Orbbec Gemini 336L RGB endpoint or any UVC camera)
+    std::string chosen_dev;
+    std::string chosen_name;
+    std::string hint;
+    core::CameraIntrinsics fallback_intr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        hint = toLowerCopy(preferred_hint_);
+        fallback_intr = fallback_intrinsics_;
+    }
+
+    int best_v4l2_score = -100000;
+    for (int i = 0; i < 12; ++i) {
+        std::string dev = "/dev/video" + std::to_string(i);
+        int fd = ::open(dev.c_str(), O_RDWR | O_NONBLOCK);
+        if (fd < 0) continue;
+        v4l2_capability cap{};
+        if (::ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0 && (cap.capabilities & V4L2_CAP_VIDEO_CAPTURE)) {
+            std::string card(reinterpret_cast<const char*>(cap.card));
+            std::string cl = toLowerCopy(card);
+            int sc = 0;
+            if (cl.find("depth") != std::string::npos || cl.find("infrared") != std::string::npos ||
+                cl.find(" ir") != std::string::npos || cl.find("_ir") != std::string::npos) {
+                sc -= 1000;
+            }
+            if (!hint.empty() && cl.find(hint) != std::string::npos) sc += 100;
+            if (cl.find("orbbec") != std::string::npos || cl.find("gemini") != std::string::npos || cl.find("336") != std::string::npos) sc += 90;
+            if (cl.find("rgb") != std::string::npos || cl.find("color") != std::string::npos) sc += 60;
+            if (sc > best_v4l2_score) {
+                best_v4l2_score = sc;
+                chosen_dev = dev;
+                chosen_name = card;
+            }
+        }
+        ::close(fd);
+    }
+
+    if (chosen_dev.empty()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        status_summary_ = "NO_CAMERA (LiDAR-only mode active)";
+        running_.store(false);
+        return;
+    }
+
+    int fd = ::open(chosen_dev.c_str(), O_RDWR);
+    if (fd < 0) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        status_summary_ = "CAMERA_OPEN_FAILED";
+        running_.store(false);
+        return;
+    }
+
+    v4l2_format fmt{};
+    fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    fmt.fmt.pix.width = 640;
+    fmt.fmt.pix.height = 480;
+    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
+    fmt.fmt.pix.field = V4L2_FIELD_NONE;
+    ::ioctl(fd, VIDIOC_S_FMT, &fmt);
+    int frameW = static_cast<int>(fmt.fmt.pix.width);
+    int frameH = static_cast<int>(fmt.fmt.pix.height);
+
+    v4l2_requestbuffers req{};
+    req.count = 4;
+    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    req.memory = V4L2_MEMORY_MMAP;
+    if (::ioctl(fd, VIDIOC_REQBUFS, &req) < 0 || req.count == 0) {
+        ::close(fd);
+        running_.store(false);
+        return;
+    }
+
+    struct MmapBuf { void* ptr{nullptr}; size_t len{0}; };
+    std::vector<MmapBuf> bufs(req.count);
+    for (unsigned i = 0; i < req.count; ++i) {
+        v4l2_buffer b{};
+        b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        b.memory = V4L2_MEMORY_MMAP;
+        b.index = i;
+        ::ioctl(fd, VIDIOC_QUERYBUF, &b);
+        bufs[i].len = b.length;
+        bufs[i].ptr = ::mmap(nullptr, b.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, b.m.offset);
+        ::ioctl(fd, VIDIOC_QBUF, &b);
+    }
+
+    v4l2_buf_type btype = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    ::ioctl(fd, VIDIOC_STREAMON, &btype);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        active_camera_name_ = chosen_name;
+        status_summary_ = "LIVE (V4L2): " + chosen_name;
+    }
+
+    uint64_t seq = 0;
+    double fps_t0 = steadyNowSec();
+    uint64_t fps_cnt = 0;
+    while (running_.load()) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(fd, &fds);
+        timeval tv{0, 100000};
+        if (::select(fd + 1, &fds, nullptr, nullptr, &tv) <= 0) continue;
+
+        v4l2_buffer b{};
+        b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        b.memory = V4L2_MEMORY_MMAP;
+        if (::ioctl(fd, VIDIOC_DQBUF, &b) < 0) continue;
+
+        const uint8_t* yuyv = static_cast<const uint8_t*>(bufs[b.index].ptr);
+        int dstW = frameW / 2;
+        int dstH = frameH / 2;
+        core::RgbFrame rf;
+        rf.frame_id = ++seq;
+        rf.timestamp_sec = steadyNowSec();
+        rf.intrinsics.width = dstW;
+        rf.intrinsics.height = dstH;
+        rf.intrinsics.fx = dstW * 0.78;
+        rf.intrinsics.fy = rf.intrinsics.fx;
+        rf.intrinsics.cx = dstW * 0.5;
+        rf.intrinsics.cy = dstH * 0.5;
+        rf.rgb_bytes.resize(static_cast<size_t>(dstW * dstH * 3));
+        rf.gray_bytes.resize(static_cast<size_t>(dstW * dstH));
+
+        for (int y = 0; y < dstH; ++y) {
+            const uint8_t* row = yuyv + static_cast<size_t>(y * 2) * static_cast<size_t>(frameW * 2);
+            for (int x = 0; x < dstW; ++x) {
+                const uint8_t* p = row + static_cast<size_t>(x * 2) * 2;
+                int y0 = p[0], u = p[1] - 128, v = p[3] - 128;
+                int r = std::clamp(static_cast<int>(y0 + 1.402 * v), 0, 255);
+                int g = std::clamp(static_cast<int>(y0 - 0.344136 * u - 0.714136 * v), 0, 255);
+                int bl = std::clamp(static_cast<int>(y0 + 1.772 * u), 0, 255);
+                size_t idx = static_cast<size_t>(y * dstW + x);
+                rf.gray_bytes[idx] = static_cast<uint8_t>(y0);
+                rf.rgb_bytes[idx * 3 + 0] = static_cast<uint8_t>(r);
+                rf.rgb_bytes[idx * 3 + 1] = static_cast<uint8_t>(g);
+                rf.rgb_bytes[idx * 3 + 2] = static_cast<uint8_t>(bl);
+            }
+        }
+        ::ioctl(fd, VIDIOC_QBUF, &b);
+
+        frames_delivered_.fetch_add(1);
+        fps_cnt++;
+        double now = steadyNowSec();
+        if (now - fps_t0 >= 1.0) {
+            measured_fps_.store(static_cast<double>(fps_cnt) / (now - fps_t0));
+            fps_t0 = now;
+            fps_cnt = 0;
+        }
+        FrameCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            cb = on_frame_;
+        }
+        if (cb) cb(rf);
+    }
+
+    ::ioctl(fd, VIDIOC_STREAMOFF, &btype);
+    for (auto& mb : bufs) {
+        if (mb.ptr) ::munmap(mb.ptr, mb.len);
+    }
+    ::close(fd);
+#endif
+}
+
+}  // namespace desktop
+}  // namespace avscan

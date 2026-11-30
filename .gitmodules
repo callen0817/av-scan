@@ -1,0 +1,4 @@
+[submodule "third_party/av-slam"]
+	path = third_party/av-slam
+	url = https://github.com/callen0817/av-slam.git
+	branch = feature/sensor-agnostic-slam

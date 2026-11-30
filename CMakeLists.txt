@@ -1,74 +1,182 @@
-cmake_minimum_required(VERSION 3.22)
-project(av_scan VERSION 1.0.0 LANGUAGES C CXX)
+cmake_minimum_required(VERSION 3.20)
+project(AVScan VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Enable compiler warnings
-if(MSVC)
-    add_compile_options(/W4)
+option(AVSCAN_BUILD_DESKTOP_APP "Build native Windows / Linux / Jetson AV Scan Desktop GUI" ON)
+option(AVSCAN_BUILD_IOS_APP "Build native iOS / iPadOS AV Scan application target" OFF)
+set(AV_SLAM_LOCAL_DIR "" CACHE PATH "Optional local path to av-slam repository (overrides submodule/FetchContent)")
+
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(AVSCAN_BUILD_IOS_APP ON)
+    set(AVSCAN_BUILD_DESKTOP_APP OFF)
+    enable_language(OBJCXX)
+endif()
+
+# ---------------------------------------------------------------------------
+# Resolve proprietary C++17 AV SLAM Core Engine (callen0817/av-slam)
+# Priority:
+#   1. -DAV_SLAM_LOCAL_DIR=<path> (for fast local co-development)
+#   2. third_party/av-slam (git submodule)
+#   3. FetchContent from https://github.com/callen0817/av-slam.git
+# ---------------------------------------------------------------------------
+set(AVSLAM_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(AVSLAM_BUILD_IOS_APP OFF CACHE BOOL "" FORCE)
+set(AVSLAM_BUILD_DESKTOP_APP OFF CACHE BOOL "" FORCE)
+set(AVSLAM_BUILD_AB_BENCHMARK OFF CACHE BOOL "" FORCE)
+
+if(AV_SLAM_LOCAL_DIR AND EXISTS "${AV_SLAM_LOCAL_DIR}/CMakeLists.txt")
+    message(STATUS "AV Scan: Using local AV SLAM engine at ${AV_SLAM_LOCAL_DIR}")
+    set(AV_SLAM_ROOT "${AV_SLAM_LOCAL_DIR}")
+    add_subdirectory("${AV_SLAM_LOCAL_DIR}" "${CMAKE_BINARY_DIR}/av_slam_core" EXCLUDE_FROM_ALL)
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/av-slam/CMakeLists.txt")
+    message(STATUS "AV Scan: Using AV SLAM submodule at third_party/av-slam")
+    set(AV_SLAM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/av-slam")
+    add_subdirectory("${AV_SLAM_ROOT}" "${CMAKE_BINARY_DIR}/av_slam_core" EXCLUDE_FROM_ALL)
 else()
-    add_compile_options(-Wall -Wextra -Wpedantic)
+    include(FetchContent)
+    message(STATUS "AV Scan: Fetching AV SLAM engine from https://github.com/callen0817/av-slam.git")
+    FetchContent_Declare(
+        av_slam
+        GIT_REPOSITORY https://github.com/callen0817/av-slam.git
+        GIT_TAG feature/sensor-agnostic-slam
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(av_slam)
+    set(AV_SLAM_ROOT "${av_slam_SOURCE_DIR}")
 endif()
 
-# Locate Qt5
-find_package(Qt5 REQUIRED COMPONENTS Core Gui Quick Qml)
+# ---------------------------------------------------------------------------
+# Native Windows / Linux / Jetson Desktop Application (GLFW + OpenGL + ImGui)
+# ---------------------------------------------------------------------------
+if(AVSCAN_BUILD_DESKTOP_APP AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    include(FetchContent)
+    find_package(OpenGL REQUIRED)
 
-# Locate nlohmann_json
-find_package(nlohmann_json QUIET)
-if(NOT nlohmann_json_FOUND)
-    # Check standard system include path
-    find_path(NLOHMANN_JSON_INCLUDE_DIR nlohmann/json.hpp PATHS /usr/include /usr/local/include)
-    if(NLOHMANN_JSON_INCLUDE_DIR)
-        message(STATUS "Found nlohmann_json headers in ${NLOHMANN_JSON_INCLUDE_DIR}")
-        add_library(nlohmann_json INTERFACE)
-        target_include_directories(nlohmann_json INTERFACE ${NLOHMANN_JSON_INCLUDE_DIR})
-    else()
-        message(FATAL_ERROR "nlohmann_json not found!")
+    set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+    set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        glfw
+        GIT_REPOSITORY https://github.com/glfw/glfw.git
+        GIT_TAG 3.4
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_Declare(
+        imgui
+        GIT_REPOSITORY https://github.com/ocornut/imgui.git
+        GIT_TAG v1.91.5
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(glfw imgui)
+
+    add_executable(AVScanDesktop
+        desktop/AVSlamDesktopApp.cpp
+        desktop/DesktopSessionController.cpp
+        desktop/DesktopCameraCapture.cpp
+        desktop/DesktopDepthCapture.cpp
+        desktop/DesktopImuCapture.cpp
+        desktop/DesktopInertialSenseCapture.cpp
+        desktop/DesktopHardwareManager.cpp
+        ${imgui_SOURCE_DIR}/imgui.cpp
+        ${imgui_SOURCE_DIR}/imgui_draw.cpp
+        ${imgui_SOURCE_DIR}/imgui_tables.cpp
+        ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl2.cpp
+    )
+
+    target_include_directories(AVScanDesktop PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/desktop
+        ${imgui_SOURCE_DIR}
+        ${imgui_SOURCE_DIR}/backends
+    )
+
+    target_link_libraries(AVScanDesktop PRIVATE
+        avslam_core
+        glfw
+        OpenGL::GL
+    )
+
+    # Optional OrbbecSDK v2 (Apache-2.0) for native 200Hz Gemini 336L IMU
+    set(AVSLAM_ORBBEC_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/_deps/orbbec_sdk" CACHE PATH "Path to OrbbecSDK v2")
+    if(EXISTS "${AVSLAM_ORBBEC_SDK_DIR}/include/libobsensor/ObSensor.hpp")
+        message(STATUS "AV Scan: Enabling native OrbbecSDK v2 IMU support from ${AVSLAM_ORBBEC_SDK_DIR}")
+        target_compile_definitions(AVScanDesktop PRIVATE AVSLAM_HAS_ORBBEC_SDK=1)
+        target_include_directories(AVScanDesktop PRIVATE "${AVSLAM_ORBBEC_SDK_DIR}/include")
+        if(WIN32 AND EXISTS "${AVSLAM_ORBBEC_SDK_DIR}/lib/OrbbecSDK.lib")
+            target_link_libraries(AVScanDesktop PRIVATE "${AVSLAM_ORBBEC_SDK_DIR}/lib/OrbbecSDK.lib")
+        elseif(UNIX AND NOT APPLE)
+            find_library(ORBBEC_SDK_LIB NAMES OrbbecSDK PATHS "${AVSLAM_ORBBEC_SDK_DIR}/lib" NO_DEFAULT_PATH)
+            if(ORBBEC_SDK_LIB)
+                target_link_libraries(AVScanDesktop PRIVATE ${ORBBEC_SDK_LIB})
+                set_target_properties(AVScanDesktop PROPERTIES BUILD_RPATH "${AVSLAM_ORBBEC_SDK_DIR}/lib")
+            endif()
+        endif()
+    endif()
+
+    if(WIN32)
+        target_link_libraries(AVScanDesktop PRIVATE
+            mf mfplat mfreadwrite mfuuid ole32 sensorsapi portabledeviceguids winhttp setupapi)
+    elseif(UNIX AND NOT APPLE)
+        target_link_libraries(AVScanDesktop PRIVATE pthread dl)
     endif()
 endif()
 
-# Locate Eigen3
-find_package(Eigen3 QUIET)
-if(NOT Eigen3_FOUND)
-    find_path(EIGEN3_INCLUDE_DIR Eigen/Dense PATHS /usr/include/eigen3 /usr/local/include/eigen3)
-    if(EIGEN3_INCLUDE_DIR)
-        message(STATUS "Found Eigen3 headers in ${EIGEN3_INCLUDE_DIR}")
-        add_library(Eigen3::Eigen INTERFACE IMPORTED)
-        set_target_properties(Eigen3::Eigen PROPERTIES
-            INTERFACE_INCLUDE_DIRECTORIES "${EIGEN3_INCLUDE_DIR}"
-        )
-    endif()
+# ---------------------------------------------------------------------------
+# Native iOS / iPadOS Application Target
+# ---------------------------------------------------------------------------
+if(AVSCAN_BUILD_IOS_APP)
+    set(AVSCAN_IOS_SOURCES
+        ios/AVScan/main.mm
+        ios/AVScan/AppDelegate.mm
+        ios/AVScan/Bridge/AVScanCoreBridge.mm
+        ios/AVScan/Sensors/CameraCaptureManager.mm
+        ios/AVScan/Sensors/MultipeerCollabTransport.mm
+        ios/AVScan/Rendering/MetalPointCloudRenderer.mm
+        ios/AVScan/UI/MainScannerViewController.mm
+        ios/AVScan/UI/DiagnosticsViewController.mm
+        ios/AVScan/UI/CalibrationViewController.mm
+        ios/AVScan/UI/FloorPlanView.mm
+        ios/AVScan/UI/AppleGlassTheme.mm
+        ios/AVScan/UI/AppleGlassSplashScreenView.mm
+    )
+
+    add_executable(AVScan MACOSX_BUNDLE ${AVSCAN_IOS_SOURCES})
+
+    target_include_directories(AVScan PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/ios/AVScan
+    )
+
+    target_compile_options(AVScan PRIVATE -fobjc-arc)
+
+    target_link_libraries(AVScan PRIVATE
+        avslam_core
+        "-framework UIKit"
+        "-framework Foundation"
+        "-framework Metal"
+        "-framework MetalKit"
+        "-framework AVFoundation"
+        "-framework ARKit"
+        "-framework CoreMotion"
+        "-framework CoreMedia"
+        "-framework CoreVideo"
+        "-framework CoreGraphics"
+        "-framework QuartzCore"
+        "-framework Network"
+        "-framework MultipeerConnectivity"
+        "-framework SystemConfiguration"
+        "-framework UniformTypeIdentifiers"
+        "-lsqlite3"
+    )
+
+    set_target_properties(AVScan PROPERTIES
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/ios/AVScan/Info.plist"
+        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "com.artificialvision.avscan"
+        XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
+        XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET "16.0"
+    )
 endif()
-
-# Locate PCL (Milestone 9: Point Cloud Registration)
-find_package(PCL REQUIRED COMPONENTS common io registration features filters)
-if(PCL_FOUND)
-    message(STATUS "Found PCL ${PCL_VERSION}")
-    include_directories(${PCL_INCLUDE_DIRS})
-    link_directories(${PCL_LIBRARY_DIRS})
-    add_definitions(${PCL_DEFINITIONS})
-endif()
-
-# Locate OpenMP
-find_package(OpenMP)
-
-# Locate JPEG and ZLIB (Structured E57 / AV Walkthrough Panoramas & Depth/KeyPlan PNGs)
-find_package(JPEG REQUIRED)
-find_package(ZLIB REQUIRED)
-
-include_directories(${CMAKE_CURRENT_SOURCE_DIR})
-add_compile_definitions(AV_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-set(CMAKE_BUILD_RPATH "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lib")
-set(CMAKE_INSTALL_RPATH "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lib")
-
-# Enable testing before subdirectories
-enable_testing()
-
-# Subdirectories
-add_subdirectory(core)
-add_subdirectory(platform)
-add_subdirectory(gui)
-add_subdirectory(app)
-add_subdirectory(tests)
