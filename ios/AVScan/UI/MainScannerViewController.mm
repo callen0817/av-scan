@@ -2,6 +2,234 @@
 #import "DiagnosticsViewController.h"
 #import "CalibrationViewController.h"
 
+// Native iPad/iOS Multi-Sensor & Smart Optimize Control Sheet (Parity with Desktop AV Scan)
+@interface AVSensorControlSheetViewController : UIViewController
+- (instancetype)initWithBridge:(AVScanCoreBridge *)bridge;
+@end
+
+@implementation AVSensorControlSheetViewController {
+    AVScanCoreBridge *_bridge;
+    UILabel *_summaryLabel;
+    UISegmentedControl *_primaryGeomSeg;
+    UISwitch *_lidarSwitch;
+    UISwitch *_secLidarSwitch;
+    UISwitch *_camSwitch;
+    UISwitch *_dualCamSwitch;
+    UISwitch *_depthSwitch;
+    UISwitch *_imuSwitch;
+    UISwitch *_rtkSwitch;
+    UIButton *_camSourceBtn;
+}
+
+- (instancetype)initWithBridge:(AVScanCoreBridge *)bridge {
+    self = [super init];
+    if (self) { _bridge = bridge; }
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Sensors & Multi-Rig Controls";
+    self.view.backgroundColor = [UIColor colorWithRed:14.0/255.0 green:16.0/255.0 blue:22.0/255.0 alpha:1.0];
+    self.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                      target:self
+                                                      action:@selector(onDoneTapped)];
+
+    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+    scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:scroll];
+
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 14.0;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:stack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:18.0],
+        [stack.leadingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.leadingAnchor constant:20.0],
+        [stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor constant:-20.0],
+        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-24.0]
+    ]];
+
+    _summaryLabel = [[UILabel alloc] init];
+    _summaryLabel.textColor = [AppleGlassTheme goldBright];
+    _summaryLabel.font = [UIFont monospacedSystemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    _summaryLabel.numberOfLines = 2;
+    [stack addArrangedSubview:_summaryLabel];
+
+    // Smart Optimize Row
+    UIStackView *optRow = [[UIStackView alloc] init];
+    optRow.axis = UILayoutConstraintAxisHorizontal;
+    optRow.distribution = UIStackViewDistributionFillEqually;
+    optRow.spacing = 10.0;
+    UIButton *optAll = [AppleGlassTheme createGlassButtonWithTitle:@"Optimize All"
+                                                         baseColor:[AppleGlassTheme statusOk]
+                                                      cornerRadius:10.0];
+    [optAll addTarget:self action:@selector(onOptimizeAll) forControlEvents:UIControlEventTouchUpInside];
+    [optAll.heightAnchor constraintEqualToConstant:42.0].active = YES;
+
+    UIButton *optRem = [AppleGlassTheme createGlassButtonWithTitle:@"Optimize Remaining"
+                                                         baseColor:[AppleGlassTheme goldPrimary]
+                                                      cornerRadius:10.0];
+    [optRem addTarget:self action:@selector(onOptimizeRemaining) forControlEvents:UIControlEventTouchUpInside];
+    [optRem.heightAnchor constraintEqualToConstant:42.0].active = YES;
+
+    [optRow addArrangedSubview:optAll];
+    [optRow addArrangedSubview:optRem];
+    [stack addArrangedSubview:optRow];
+
+    // Primary Geometry Mode
+    UILabel *primLbl = [[UILabel alloc] init];
+    primLbl.text = @"PRIMARY GEOMETRY ENGINE";
+    primLbl.textColor = [AppleGlassTheme goldPrimary];
+    primLbl.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightBold];
+    [stack addArrangedSubview:primLbl];
+
+    _primaryGeomSeg = [[UISegmentedControl alloc] initWithItems:@[@"Auto", @"LiDAR", @"Depth", @"Mono"]];
+    _primaryGeomSeg.selectedSegmentIndex = _bridge.primaryGeometryMode;
+    [_primaryGeomSeg addTarget:self action:@selector(onPrimaryGeomChanged) forControlEvents:UIControlEventValueChanged];
+    [stack addArrangedSubview:_primaryGeomSeg];
+
+    // Sensor Switch Helper
+    __weak AVSensorControlSheetViewController *weakSelf = self;
+    UISwitch *(^addSwitchRow)(NSString *, NSString *, BOOL, SEL) = ^UISwitch *(NSString *title, NSString *sub, BOOL initial, SEL action) {
+        UIView *row = [[UIView alloc] init];
+        row.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
+        row.layer.cornerRadius = 10.0;
+
+        UILabel *tLbl = [[UILabel alloc] init];
+        tLbl.text = title;
+        tLbl.textColor = [UIColor whiteColor];
+        tLbl.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
+        tLbl.translatesAutoresizingMaskIntoConstraints = NO;
+
+        UILabel *sLbl = [[UILabel alloc] init];
+        sLbl.text = sub;
+        sLbl.textColor = [UIColor colorWithWhite:0.72 alpha:1.0];
+        sLbl.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightRegular];
+        sLbl.translatesAutoresizingMaskIntoConstraints = NO;
+
+        UISwitch *sw = [[UISwitch alloc] init];
+        sw.on = initial;
+        sw.onTintColor = [AppleGlassTheme goldPrimary];
+        sw.translatesAutoresizingMaskIntoConstraints = NO;
+        [sw addTarget:weakSelf action:action forControlEvents:UIControlEventValueChanged];
+
+        [row addSubview:tLbl];
+        [row addSubview:sLbl];
+        [row addSubview:sw];
+        [NSLayoutConstraint activateConstraints:@[
+            [row.heightAnchor constraintEqualToConstant:58.0],
+            [tLbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:14.0],
+            [tLbl.topAnchor constraintEqualToAnchor:row.topAnchor constant:10.0],
+            [tLbl.trailingAnchor constraintLessThanOrEqualToAnchor:sw.leadingAnchor constant:-10.0],
+            [sLbl.leadingAnchor constraintEqualToAnchor:tLbl.leadingAnchor],
+            [sLbl.topAnchor constraintEqualToAnchor:tLbl.bottomAnchor constant:2.0],
+            [sLbl.trailingAnchor constraintLessThanOrEqualToAnchor:sw.leadingAnchor constant:-10.0],
+            [sw.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-14.0],
+            [sw.centerYAnchor constraintEqualToAnchor:row.centerYAnchor]
+        ]];
+        [stack addArrangedSubview:row];
+        return sw;
+    };
+
+    _lidarSwitch = addSwitchRow(@"Primary LiDAR (Ethernet Airy)", @"Metric 360° LiDAR sweep ingestion", _bridge.lidarEnabled, @selector(onToggleChanged));
+    _secLidarSwitch = addSwitchRow(@"Secondary LiDAR (Dual-LiDAR Fusion)", [NSString stringWithFormat:@"%@ : %u (Real-time GICP Auto-Align)", _bridge.secondaryLidarIp, _bridge.secondaryLidarMsopPort], _bridge.secondaryLidarEnabled, @selector(onToggleChanged));
+    _camSwitch = addSwitchRow(@"Primary RGB Camera", @"Point cloud colorization & visual tracking", _bridge.primaryCameraEnabled, @selector(onToggleChanged));
+
+    _camSourceBtn = [AppleGlassTheme createGlassButtonWithTitle:@"Camera Source: Auto ▾"
+                                                      baseColor:[UIColor colorWithWhite:0.25 alpha:1.0]
+                                                   cornerRadius:10.0];
+    [_camSourceBtn addTarget:self action:@selector(onPickCameraSource) forControlEvents:UIControlEventTouchUpInside];
+    [_camSourceBtn.heightAnchor constraintEqualToConstant:40.0].active = YES;
+    [stack addArrangedSubview:_camSourceBtn];
+
+    NSString *dualSub = [_bridge isDualFrontRearSupported]
+        ? @"Simultaneous Front + Rear MultiCam (faster 360° color & panos)"
+        : @"Not supported on this device model";
+    _dualCamSwitch = addSwitchRow(@"Dual Front + Rear Cameras", dualSub, _bridge.dualFrontRearCameraEnabled, @selector(onToggleChanged));
+    _dualCamSwitch.enabled = [_bridge isDualFrontRearSupported];
+
+    _depthSwitch = addSwitchRow(@"Depth Sensor (ARKit / Stereo RGB-D)", @"Dense metric depth fusion & fallback", _bridge.depthEnabled, @selector(onToggleChanged));
+    _imuSwitch = addSwitchRow(@"IMU (Airy 200Hz / Host)", @"High-rate inertial deskew & gravity lock", _bridge.imuEnabled, @selector(onToggleChanged));
+    _rtkSwitch = addSwitchRow(@"GPS / Dual-Antenna RTK", @"Georeferenced global positioning prior", _bridge.gnssRtkEnabled, @selector(onToggleChanged));
+
+    [self refreshUi];
+}
+
+- (void)refreshUi {
+    _lidarSwitch.on = _bridge.lidarEnabled;
+    _secLidarSwitch.on = _bridge.secondaryLidarEnabled;
+    _camSwitch.on = _bridge.primaryCameraEnabled;
+    _dualCamSwitch.on = _bridge.dualFrontRearCameraEnabled;
+    _depthSwitch.on = _bridge.depthEnabled;
+    _imuSwitch.on = _bridge.imuEnabled;
+    _rtkSwitch.on = _bridge.gnssRtkEnabled;
+    _primaryGeomSeg.selectedSegmentIndex = _bridge.primaryGeometryMode;
+    NSString *src = (_bridge.selectedCameraSource.length > 0) ? _bridge.selectedCameraSource : @"Auto";
+    [_camSourceBtn setTitle:[NSString stringWithFormat:@"Camera Source: %@ ▾", src] forState:UIControlStateNormal];
+    _summaryLabel.text = [NSString stringWithFormat:@"Active: %@", [_bridge sensorConfigSummary]];
+}
+
+- (void)onPrimaryGeomChanged {
+    _bridge.primaryGeometryMode = _primaryGeomSeg.selectedSegmentIndex;
+    [self refreshUi];
+}
+
+- (void)onToggleChanged {
+    _bridge.lidarEnabled = _lidarSwitch.on;
+    _bridge.secondaryLidarEnabled = _secLidarSwitch.on;
+    _bridge.primaryCameraEnabled = _camSwitch.on;
+    _bridge.dualFrontRearCameraEnabled = _dualCamSwitch.on;
+    _bridge.depthEnabled = _depthSwitch.on;
+    _bridge.imuEnabled = _imuSwitch.on;
+    _bridge.gnssRtkEnabled = _rtkSwitch.on;
+    [self refreshUi];
+}
+
+- (void)onOptimizeAll {
+    NSString *msg = [_bridge optimizeSensorsPreserveDisabled:NO];
+    [self refreshUi];
+    _summaryLabel.text = msg;
+}
+
+- (void)onOptimizeRemaining {
+    NSString *msg = [_bridge optimizeSensorsPreserveDisabled:YES];
+    [self refreshUi];
+    _summaryLabel.text = msg;
+}
+
+- (void)onPickCameraSource {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Select Camera Source"
+                                                                   message:@"Choose built-in or connected USB-C camera:"
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    sheet.popoverPresentationController.sourceView = _camSourceBtn;
+    __weak AVSensorControlSheetViewController *weakSelf = self;
+    void (^addOpt)(NSString *) = ^(NSString *name) {
+        [sheet addAction:[UIAlertAction actionWithTitle:name style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            (void)a;
+            AVSensorControlSheetViewController *s = weakSelf;
+            if (!s) return;
+            s->_bridge.selectedCameraSource = name;
+            [s refreshUi];
+        }]];
+    };
+    addOpt(@"Auto");
+    addOpt(@"Built-in Rear");
+    for (NSString *ext in [_bridge connectedExternalUsbCameras]) {
+        addOpt(ext);
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)onDoneTapped {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+@end
+
 @implementation MainScannerViewController {
     AVScanCoreBridge *_bridge;
     MTKView *_mtkView;
@@ -23,6 +251,7 @@
     UISegmentedControl *_colorModeControl;
     UIBarButtonItem *_glassOpacityItem;
     UIBarButtonItem *_deviceProfileItem;
+    UIBarButtonItem *_sensorsItem;
     UIBarButtonItem *_projectPickerItem;
     UIBarButtonItem *_cslamConnectItem;
 
@@ -31,9 +260,24 @@
     NSInteger _glassOpacityPct; // 0, 12, 25, 50, 80
 }
 
+- (BOOL)prefersStatusBarHidden {
+    return YES;
+}
+
+- (BOOL)prefersHomeIndicatorAutoHidden {
+    return YES;
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    _mtkView.frame = self.view.bounds;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"AV SLAM — Proprietary Engine";
+    self.title = @"AV Scan";
+    self.edgesForExtendedLayout = UIRectEdgeAll;
+    self.extendedLayoutIncludesOpaqueBars = YES;
     self.view.backgroundColor = [UIColor blackColor];
     _glassOpacityPct = 12; // Default 12% matching scanarMini / AppWindow.qml
 
@@ -176,7 +420,11 @@
                                                                   style:UIBarButtonItemStylePlain
                                                                  target:self
                                                                 action:@selector(openCalibration)];
-    self.navigationItem.rightBarButtonItems = @[calibItem, diagItem, _deviceProfileItem, _glassOpacityItem];
+    _sensorsItem = [[UIBarButtonItem alloc] initWithTitle:@"Sensors ▾"
+                                                    style:UIBarButtonItemStylePlain
+                                                   target:self
+                                                   action:@selector(openSensorsControlSheet)];
+    self.navigationItem.rightBarButtonItems = @[calibItem, diagItem, _sensorsItem, _deviceProfileItem, _glassOpacityItem];
 
     // 3. Apple Glass Status HUD Card (Frosted Glass Card)
     CGFloat topOffset = 96.0;
@@ -276,7 +524,7 @@
                                               cornerRadius:12.0];
     [_saveBtn addTarget:self action:@selector(onSaveTapped) forControlEvents:UIControlEventTouchUpInside];
 
-    _exportBtn = [AppleGlassTheme createGlassButtonWithTitle:@"Export PLY/E57"
+    _exportBtn = [AppleGlassTheme createGlassButtonWithTitle:@"Export All"
                                                    baseColor:[UIColor colorWithRed:139.0/255.0 green:92.0/255.0 blue:246.0/255.0 alpha:1.0]
                                                 cornerRadius:12.0];
     [_exportBtn addTarget:self action:@selector(onExportTapped) forControlEvents:UIControlEventTouchUpInside];
@@ -890,6 +1138,15 @@
         shareVC.popoverPresentationController.sourceView = _exportBtn;
         [self presentViewController:shareVC animated:YES completion:nil];
     }
+}
+
+- (void)openSensorsControlSheet {
+    AVSensorControlSheetViewController *vc = [[AVSensorControlSheetViewController alloc] initWithBridge:_bridge];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+    nav.navigationBar.barStyle = UIBarStyleBlack;
+    nav.navigationBar.tintColor = [AppleGlassTheme goldBright];
+    [self presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)openDiagnostics {

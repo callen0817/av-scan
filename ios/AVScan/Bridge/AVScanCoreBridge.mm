@@ -139,6 +139,19 @@ void rebuildLiveVoxelIndex(
         _isCslamEnabled = NO;
         _cslamBeaconRunning = false;
 
+        // Multi-sensor defaults (parity with Windows/Linux AV Scan)
+        _lidarEnabled = YES;
+        _secondaryLidarEnabled = NO;
+        _secondaryLidarIp = @"192.168.1.201";
+        _secondaryLidarMsopPort = 6699;
+        _primaryCameraEnabled = YES;
+        _dualFrontRearCameraEnabled = NO;
+        _depthEnabled = YES;
+        _imuEnabled = YES;
+        _gnssRtkEnabled = YES;
+        _selectedCameraSource = @"Auto";
+        _primaryGeometryMode = 0; // Auto (LiDAR > Depth > Mono)
+
         NSString *devName = [[UIDevice currentDevice] name] ?: @"AV-SLAM-Node";
         NSString *agentId = [[[[UIDevice currentDevice] identifierForVendor] UUIDString] substringToIndex:8] ?: @"avslam_node";
         _cslamEngine = std::make_unique<avscan::cslam::CollaborativeSlamEngine>(
@@ -181,7 +194,7 @@ void rebuildLiveVoxelIndex(
     _udpReceiver->setCallbacks(
         [weakSelf](const avscan::core::LidarFrame &frame) {
             AVScanCoreBridge *strongSelf = weakSelf;
-            if (!strongSelf) return;
+            if (!strongSelf || !strongSelf->_lidarEnabled) return;
             double nowSec = CACurrentMediaTime();
             if (!strongSelf->_isTerrestrialStationActive) {
                 strongSelf->_synchronizer.pushLidarFrame(frame, nowSec);
@@ -196,7 +209,7 @@ void rebuildLiveVoxelIndex(
         },
         [weakSelf](const avscan::core::ImuMeasurement &imu) {
             AVScanCoreBridge *strongSelf = weakSelf;
-            if (!strongSelf) return;
+            if (!strongSelf || !strongSelf->_imuEnabled) return;
             double nowSec = CACurrentMediaTime();
             if (!strongSelf->_isTerrestrialStationActive) {
                 strongSelf->_synchronizer.pushImu(imu, nowSec);
@@ -230,7 +243,7 @@ void rebuildLiveVoxelIndex(
 
     [_cameraManager setFrameCallback:[weakSelf](const avscan::core::RgbFrame &rgbFrame) {
         AVScanCoreBridge *strongSelf = weakSelf;
-        if (!strongSelf) return;
+        if (!strongSelf || !strongSelf->_primaryCameraEnabled) return;
         if (!strongSelf->_isTerrestrialStationActive) {
             strongSelf->_synchronizer.pushRgbFrame(rgbFrame);
             return;
@@ -530,13 +543,80 @@ void rebuildLiveVoxelIndex(
 
 - (AVCameraAcquisitionMode)preferredCameraModeForActiveProfileUseArkit:(BOOL)useArkit {
     const auto active = avscan::core::DeviceProfileRegistry::instance().activeProfile();
+    if (_dualFrontRearCameraEnabled && [CameraCaptureManager isDualFrontRearSupported]) {
+        return AVCameraAcquisitionModeDualFrontRear;
+    }
+    if (_selectedCameraSource.length > 0 &&
+        ![_selectedCameraSource isEqualToString:@"Auto"] &&
+        ![_selectedCameraSource isEqualToString:@"Built-in Rear"]) {
+        [_cameraManager setPreferredExternalCameraName:_selectedCameraSource fallbackIntrinsics:active.default_intrinsics];
+        return AVCameraAcquisitionModeExternalUsbUvc;
+    }
+    if ([_selectedCameraSource isEqualToString:@"Built-in Rear"]) {
+        return (useArkit && _depthEnabled) ? AVCameraAcquisitionModeARKitSession : AVCameraAcquisitionModeAVFoundationPure;
+    }
     if (active.uses_external_usb_camera) {
         NSString *hint = [NSString stringWithUTF8String:active.preferred_usb_camera_name.c_str()];
         [_cameraManager setPreferredExternalCameraName:hint fallbackIntrinsics:active.default_intrinsics];
         // ScanAR external rig: NEVER open the built-in iPad camera or ARKit
         return AVCameraAcquisitionModeExternalUsbUvc;
     }
-    return useArkit ? AVCameraAcquisitionModeARKitSession : AVCameraAcquisitionModeAVFoundationPure;
+    return (useArkit && _depthEnabled) ? AVCameraAcquisitionModeARKitSession : AVCameraAcquisitionModeAVFoundationPure;
+}
+
+- (BOOL)isDualFrontRearSupported {
+    return [CameraCaptureManager isDualFrontRearSupported];
+}
+
+- (NSString *)optimizeSensorsPreserveDisabled:(BOOL)preserveDisabled {
+    NSArray<NSString *> *extCams = [self connectedExternalUsbCameras];
+    if (!preserveDisabled) {
+        _lidarEnabled = YES;
+        _primaryCameraEnabled = YES;
+        _depthEnabled = YES;
+        _imuEnabled = YES;
+        _gnssRtkEnabled = YES;
+    }
+    if (extCams.count > 0 && _primaryCameraEnabled) {
+        _selectedCameraSource = extCams.firstObject;
+        _dualFrontRearCameraEnabled = NO;
+    } else if (_primaryCameraEnabled) {
+        _selectedCameraSource = @"Auto";
+        if ([CameraCaptureManager isDualFrontRearSupported]) {
+            _dualFrontRearCameraEnabled = YES;
+        }
+    }
+    _primaryGeometryMode = _lidarEnabled ? 0 : (_depthEnabled ? 2 : 3);
+    if (_isScanning) {
+        if (!_primaryCameraEnabled) {
+            [_cameraManager stopCapture];
+        } else {
+            AVCameraAcquisitionMode mode = [self preferredCameraModeForActiveProfileUseArkit:_depthEnabled];
+            [_cameraManager startCaptureWithMode:mode];
+        }
+    }
+    return [NSString stringWithFormat:@"Optimized: %@", [self sensorConfigSummary]];
+}
+
+- (NSString *)sensorConfigSummary {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (_lidarEnabled) {
+        [parts addObject:_secondaryLidarEnabled ? @"Dual-LiDAR" : @"LiDAR"];
+    }
+    if (_primaryCameraEnabled) {
+        if (_dualFrontRearCameraEnabled) {
+            [parts addObject:@"Dual Cam (Front+Rear)"];
+        } else if (_selectedCameraSource.length > 0 && ![_selectedCameraSource isEqualToString:@"Auto"]) {
+            [parts addObject:_selectedCameraSource];
+        } else {
+            [parts addObject:@"RGB"];
+        }
+    }
+    if (_depthEnabled) [parts addObject:@"Depth"];
+    if (_imuEnabled) [parts addObject:@"IMU"];
+    if (_gnssRtkEnabled) [parts addObject:@"RTK/GPS"];
+    if (parts.count == 0) return @"All Sensors OFF";
+    return [parts componentsJoinedByString:@" + "];
 }
 
 - (void)resetAutoCalibration {

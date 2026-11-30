@@ -139,4 +139,21 @@ typedef NS_ENUM(NSInteger, AVMotorVerificationStatus) {
 - (NSArray<NSString *> *)connectedExternalUsbCameras;
 - (avscan::processing::CleanupStats)lastCleanupStats;
 
+// Multi-Sensor Selection, Per-Sensor On/Off Toggles & Smart Optimize (Parity with Desktop AV Scan)
+@property (nonatomic, assign) BOOL lidarEnabled;
+@property (nonatomic, assign) BOOL secondaryLidarEnabled;
+@property (nonatomic, copy) NSString *secondaryLidarIp;
+@property (nonatomic, assign) uint16_t secondaryLidarMsopPort;
+@property (nonatomic, assign) BOOL primaryCameraEnabled;
+@property (nonatomic, assign) BOOL dualFrontRearCameraEnabled;
+@property (nonatomic, assign) BOOL depthEnabled;
+@property (nonatomic, assign) BOOL imuEnabled;
+@property (nonatomic, assign) BOOL gnssRtkEnabled;
+@property (nonatomic, copy) NSString *selectedCameraSource; // @"Auto", @"Built-in Rear", or exact USB-C camera name
+@property (nonatomic, assign) NSInteger primaryGeometryMode; // 0=Auto, 1=LiDAR, 2=Depth, 3=Mono
+
+- (NSString *)optimizeSensorsPreserveDisabled:(BOOL)preserveDisabled;
+- (NSString *)sensorConfigSummary;
+- (BOOL)isDualFrontRearSupported;
+
 @end
