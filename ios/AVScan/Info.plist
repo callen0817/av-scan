@@ -5,15 +5,15 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>AV SLAM</string>
+    <string>AV Scan</string>
     <key>CFBundleExecutable</key>
-    <string>AVSlam</string>
+    <string>AVScan</string>
     <key>CFBundleIdentifier</key>
-    <string>com.artificialvision.avslam</string>
+    <string>com.artificialvision.avscan</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>AVSlam</string>
+    <string>AVScan</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -76,13 +76,13 @@
         <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
     <key>NSCameraUsageDescription</key>
-    <string>AV SLAM uses the built-in or external USB-C camera (such as the ScanAR Orbbec Gemini 336L) for real-time LiDAR-visual-inertial SLAM fusion, point-cloud RGB colorization, and targetless sensor calibration.</string>
+    <string>AV Scan uses the built-in or external USB-C camera (such as the ScanAR Orbbec Gemini 336L) for real-time LiDAR-visual-inertial SLAM fusion, point-cloud RGB colorization, and targetless sensor calibration.</string>
     <key>NSCameraUseExternalDeviceType</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>AV SLAM communicates over wired USB-C Ethernet with external LiDAR sensors (RoboSense Airy, Livox Mid-360, Ouster OS0/OS1) and discovers nearby C-SLAM devices (iOS, Jetson, Windows) over Wi-Fi for real-time collaborative mapping.</string>
+    <string>AV Scan communicates over wired USB-C Ethernet with external LiDAR sensors (RoboSense Airy, Livox Mid-360, Ouster OS0/OS1) and discovers nearby C-SLAM devices (iOS, Jetson, Windows) over Wi-Fi for real-time collaborative mapping.</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>AV SLAM uses Bluetooth for peer-to-peer C-SLAM device discovery and motorized terrestrial head control.</string>
+    <string>AV Scan uses Bluetooth for peer-to-peer C-SLAM device discovery and motorized terrestrial head control.</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_avcslam._tcp</string>

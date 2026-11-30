@@ -1,19 +1,20 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Builds, Bundles, and Signs AVSlam.ipa for iOS/iPadOS ARM64 on Windows
+    Builds, Bundles, and Signs AVScan.ipa for iOS/iPadOS ARM64 on Windows
 .DESCRIPTION
-    Executes the CMake + LLVM/Clang iOS ARM64 cross-compilation pipeline for the
-    100% proprietary AV-SLAM engine (com.artificialvision.avslam), constructs the
-    AVSlam.app bundle with Info.plist and Metal shaders, and signs AVSlam.ipa
-    using zsign so it installs side-by-side alongside AVScan.ipa on the same device.
+    Executes the CMake + LLVM/Clang iOS ARM64 cross-compilation pipeline for
+    AV Scan (com.artificialvision.avscan, powered by AV SLAM), constructs the
+    AVScan.app bundle with Info.plist, AV Logo assets, and Metal shaders, and
+    signs AVScan.ipa using zsign.
 #>
 
 param(
     [string]$SdkRoot = $env:IOS_SDK_ROOT,
     [string]$CertP12 = $env:IOS_SIGN_CERT_P12,
     [string]$CertPass = $env:IOS_SIGN_CERT_PASS,
-    [string]$ProvisionProfile = $env:IOS_PROVISION_PROFILE
+    [string]$ProvisionProfile = $env:IOS_PROVISION_PROFILE,
+    [string]$ZsignPath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,27 +30,31 @@ if (-not $AuditJson.ios_cross_compile_ready) {
     exit 2
 }
 
+$ToolchainFile = Join-Path $RepoRoot "third_party\av-slam\cmake\ios.toolchain.cmake"
+if (-not (Test-Path $ToolchainFile)) {
+    $ToolchainFile = Join-Path $RepoRoot "cmake\ios.toolchain.cmake"
+}
+
 $IosBuildDir = Join-Path $RepoRoot "build\ios_arm64"
 $StagingDir = Join-Path $RepoRoot "build\staging"
 if (Test-Path $StagingDir) { Remove-Item $StagingDir -Recurse -Force }
 $StagingPayload = Join-Path $StagingDir "Payload"
-$AppBundleDir = Join-Path $StagingPayload "AVSlam.app"
+$AppBundleDir = Join-Path $StagingPayload "AVScan.app"
 New-Item -ItemType Directory -Path $AppBundleDir -Force | Out-Null
 
 & $AuditJson.tools.cmake -S $RepoRoot -B $IosBuildDir `
     -G "Ninja" `
-    -DCMAKE_TOOLCHAIN_FILE="$RepoRoot\cmake\ios.toolchain.cmake" `
+    -DCMAKE_TOOLCHAIN_FILE="$ToolchainFile" `
     -DCMAKE_BUILD_TYPE=Release `
-    -DAVSLAM_BUILD_IOS_APP=ON `
-    -DAVSLAM_BUILD_TESTS=OFF `
-    -DAVSLAM_BUILD_AB_BENCHMARK=OFF
+    -DAVSCAN_BUILD_IOS_APP=ON `
+    -DAVSCAN_BUILD_DESKTOP_APP=OFF
 
 if ($LASTEXITCODE -ne 0) {
     Write-Error "CMake iOS configuration failed."
     exit $LASTEXITCODE
 }
 
-& $AuditJson.tools.cmake --build $IosBuildDir --config Release
+& $AuditJson.tools.cmake --build $IosBuildDir --target AVScan --config Release
 if ($LASTEXITCODE -ne 0) {
     Write-Error "CMake iOS compilation failed."
     exit $LASTEXITCODE
@@ -64,27 +69,28 @@ if (Test-Path $AssetsDir) {
     }
 }
 
-$BuiltExe = Join-Path $IosBuildDir "AVSlam.app\AVSlam"
+$BuiltExe = Join-Path $IosBuildDir "AVScan.app\AVScan"
 if (-not (Test-Path $BuiltExe)) {
-    $BuiltExe = Join-Path $IosBuildDir "AVSlam"
+    $BuiltExe = Join-Path $IosBuildDir "AVScan"
 }
 if (Test-Path $BuiltExe) {
-    Copy-Item $BuiltExe (Join-Path $AppBundleDir "AVSlam") -Force
+    Copy-Item $BuiltExe (Join-Path $AppBundleDir "AVScan") -Force
 }
 
-$IpaOut = Join-Path $RepoRoot "build\AVSlam.ipa"
-if ($AuditJson.tools.codesign_tool -and $CertP12 -and $ProvisionProfile) {
-    & $AuditJson.tools.codesign_tool -f -k $CertP12 -p $CertPass -m $ProvisionProfile -o $IpaOut -z 9 $AppBundleDir
+$CodesignTool = if ($ZsignPath) { $ZsignPath } elseif ($AuditJson.tools.codesign_tool) { $AuditJson.tools.codesign_tool } else { "" }
+$IpaOut = Join-Path $RepoRoot "build\AVScan.ipa"
+if ($CodesignTool -and $CertP12 -and $ProvisionProfile) {
+    & $CodesignTool -f -k $CertP12 -p $CertPass -m $ProvisionProfile -o $IpaOut -z 9 $AppBundleDir
     if ($LASTEXITCODE -ne 0) {
         Write-Error "Code signing failed."
         exit $LASTEXITCODE
     }
-    Write-Host "Successfully built and signed installable AVSlam IPA: $IpaOut" -ForegroundColor Green
-} elseif ($AuditJson.tools.codesign_tool) {
-    & $AuditJson.tools.codesign_tool -f -a -o $IpaOut -z 9 $AppBundleDir
-    Write-Host "Built ad-hoc signed IPA: $IpaOut (Installs side-by-side with AVScan on Sideloadly / AltStore / TrollStore)" -ForegroundColor Green
+    Write-Host "Successfully built and signed installable AVScan IPA: $IpaOut" -ForegroundColor Green
+} elseif ($CodesignTool) {
+    & $CodesignTool -f -a -o $IpaOut -z 9 $AppBundleDir
+    Write-Host "Built ad-hoc signed IPA: $IpaOut" -ForegroundColor Green
 } else {
-    $UnsignedIpa = Join-Path $RepoRoot "build\AVSlam_unsigned.ipa"
+    $UnsignedIpa = Join-Path $RepoRoot "build\AVScan_unsigned.ipa"
     if (Test-Path $UnsignedIpa) { Remove-Item $UnsignedIpa -Force }
     Add-Type -AssemblyName "System.IO.Compression.FileSystem"
     [System.IO.Compression.ZipFile]::CreateFromDirectory($StagingPayload, $UnsignedIpa, [System.IO.Compression.CompressionLevel]::Optimal, $true)
