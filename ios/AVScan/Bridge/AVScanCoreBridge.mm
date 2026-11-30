@@ -1,5 +1,7 @@
 #import "AVScanCoreBridge.h"
 #import <UIKit/UIKit.h>
+#import <CoreMotion/CoreMotion.h>
+#include "avscan/slam/SensorAgnosticSlamEngine.hpp"
 #include <sys/utsname.h>
 #include <algorithm>
 #include <atomic>
@@ -71,6 +73,20 @@ void rebuildLiveVoxelIndex(
 
     avscan::sync::TimeSynchronizer _synchronizer;
     avscan::slam::AvSlamEngine _slamEngine;
+    avscan::slam::SensorAgnosticSlamEngine _agnosticEngine;
+    CMMotionManager *_motionManager;
+    NSOperationQueue *_imuQueue;
+    std::mutex _visualQueueMutex;
+    std::vector<avscan::core::ImuMeasurement> _hostImuBuffer;
+    avscan::core::RgbFrame _latestVisualRgb;
+    avscan::core::RgbFrame _latestSecondaryRgb;
+    bool _hasNewVisualRgb;
+    bool _hasNewSecondaryRgb;
+    std::atomic<double> _lastLidarArrivalSec;
+    std::atomic<bool> _usingVisualOnlyMode;
+    uint64_t _visualFrameCount;
+    avscan::math::Vec3d _lastVisualKeyframePos;
+    bool _hasVisualKeyframePos;
     avscan::backend::ScanContextDatabase _scDatabase;
     avscan::backend::GicpVerifier _gicpVerifier;
     avscan::backend::PoseGraphOptimizer _poseGraph;
@@ -151,6 +167,16 @@ void rebuildLiveVoxelIndex(
         _gnssRtkEnabled = YES;
         _selectedCameraSource = @"Auto";
         _primaryGeometryMode = 0; // Auto (LiDAR > Depth > Mono)
+        _hasNewVisualRgb = false;
+        _hasNewSecondaryRgb = false;
+        _lastLidarArrivalSec.store(0.0);
+        _usingVisualOnlyMode.store(false);
+        _visualFrameCount = 0;
+        _lastVisualKeyframePos = avscan::math::Vec3d(0.0, 0.0, 0.0);
+        _hasVisualKeyframePos = false;
+        _motionManager = [[CMMotionManager alloc] init];
+        _imuQueue = [[NSOperationQueue alloc] init];
+        _imuQueue.maxConcurrentOperationCount = 1;
 
         NSString *devName = [[UIDevice currentDevice] name] ?: @"AV-SLAM-Node";
         NSString *agentId = [[[[UIDevice currentDevice] identifierForVendor] UUIDString] substringToIndex:8] ?: @"avslam_node";
@@ -196,6 +222,7 @@ void rebuildLiveVoxelIndex(
             AVScanCoreBridge *strongSelf = weakSelf;
             if (!strongSelf || !strongSelf->_lidarEnabled) return;
             double nowSec = CACurrentMediaTime();
+            strongSelf->_lastLidarArrivalSec.store(nowSec);
             if (!strongSelf->_isTerrestrialStationActive) {
                 strongSelf->_synchronizer.pushLidarFrame(frame, nowSec);
             } else if (strongSelf->_stationManager) {
@@ -244,6 +271,11 @@ void rebuildLiveVoxelIndex(
     [_cameraManager setFrameCallback:[weakSelf](const avscan::core::RgbFrame &rgbFrame) {
         AVScanCoreBridge *strongSelf = weakSelf;
         if (!strongSelf || !strongSelf->_primaryCameraEnabled) return;
+        {
+            std::lock_guard<std::mutex> vlock(strongSelf->_visualQueueMutex);
+            strongSelf->_latestVisualRgb = rgbFrame;
+            strongSelf->_hasNewVisualRgb = true;
+        }
         if (!strongSelf->_isTerrestrialStationActive) {
             strongSelf->_synchronizer.pushRgbFrame(rgbFrame);
             return;
@@ -297,6 +329,15 @@ void rebuildLiveVoxelIndex(
         AVScanCoreBridge *strongSelf = weakSelf;
         if (!strongSelf || !strongSelf->_autoCalibActive.load()) return;
         strongSelf->_autoCalibrator.pushCameraPose(timestampSec, pose);
+    }];
+
+    // Secondary Front Camera callback (Dual Front + Rear MultiCam mode)
+    [_cameraManager setSecondaryFrameCallback:[weakSelf](const avscan::core::RgbFrame &frontFrame) {
+        AVScanCoreBridge *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf->_primaryCameraEnabled || !strongSelf->_dualFrontRearCameraEnabled) return;
+        std::lock_guard<std::mutex> vlock(strongSelf->_visualQueueMutex);
+        strongSelf->_latestSecondaryRgb = frontFrame;
+        strongSelf->_hasNewSecondaryRgb = true;
     }];
 }
 
@@ -706,6 +747,7 @@ void rebuildLiveVoxelIndex(
         std::lock_guard<std::mutex> lock(_stateMutex);
         // Clean session state so previous scan velocity, poses, and stale voxels never bleed into a new scan
         _slamEngine.reset();
+        _agnosticEngine.reset();
         _synchronizer.reset();
         _poseGraph.clear();
         _scDatabase.clear();
@@ -718,6 +760,16 @@ void rebuildLiveVoxelIndex(
         _lastLoopKeyframeId = 0;
         _prevOdomPos = avscan::math::Vec3d(0.0, 0.0, 0.0);
         _hasPrevOdomPos = false;
+        _visualFrameCount = 0;
+        _hasVisualKeyframePos = false;
+        _usingVisualOnlyMode.store(!_lidarEnabled);
+        _lastLidarArrivalSec.store(_lidarEnabled ? CACurrentMediaTime() : 0.0);
+        {
+            std::lock_guard<std::mutex> vlock(_visualQueueMutex);
+            _hostImuBuffer.clear();
+            _hasNewVisualRgb = false;
+            _hasNewSecondaryRgb = false;
+        }
 
         _projectStore.initializeProject(
             _activeProjectDir.UTF8String,
@@ -740,7 +792,33 @@ void rebuildLiveVoxelIndex(
     _cameraWatchdogKicked = NO;
 
     AVCameraAcquisitionMode camMode = [self preferredCameraModeForActiveProfileUseArkit:useArkit];
-    [_cameraManager startCaptureWithMode:camMode];
+    if (_primaryCameraEnabled) {
+        [_cameraManager startCaptureWithMode:camMode];
+    }
+
+    // Start 100Hz iPad/iPhone built-in CoreMotion IMU so camera-only (LiDAR-less) VIO works standalone!
+    if (_imuEnabled && _motionManager.isDeviceMotionAvailable) {
+        _motionManager.deviceMotionUpdateInterval = 0.01; // 100 Hz
+        AVScanCoreBridge * __weak weakSelf = self;
+        [_motionManager startDeviceMotionUpdatesToQueue:_imuQueue withHandler:^(CMDeviceMotion *motion, NSError *error) {
+            AVScanCoreBridge *strongSelf = weakSelf;
+            if (!strongSelf || !motion || error || !strongSelf->_imuEnabled) return;
+            avscan::core::ImuMeasurement imu;
+            imu.timestamp_sec = CACurrentMediaTime();
+            imu.gyro_rads = avscan::math::Vec3d(
+                motion.rotationRate.x, motion.rotationRate.y, motion.rotationRate.z);
+            imu.accel_mps2 = avscan::math::Vec3d(
+                (motion.gravity.x + motion.userAcceleration.x) * 9.80665,
+                (motion.gravity.y + motion.userAcceleration.y) * 9.80665,
+                (motion.gravity.z + motion.userAcceleration.z) * 9.80665);
+            std::lock_guard<std::mutex> vlock(strongSelf->_visualQueueMutex);
+            if (strongSelf->_hostImuBuffer.size() > 400) {
+                strongSelf->_hostImuBuffer.erase(strongSelf->_hostImuBuffer.begin(),
+                                                 strongSelf->_hostImuBuffer.begin() + 200);
+            }
+            strongSelf->_hostImuBuffer.push_back(imu);
+        }];
+    }
 
     _isScanning = YES;
     _workerRunning.store(true);
@@ -757,6 +835,9 @@ void rebuildLiveVoxelIndex(
         if (_slamWorkerThread.joinable()) {
             _slamWorkerThread.join();
         }
+    }
+    if (_motionManager.isDeviceMotionActive) {
+        [_motionManager stopDeviceMotionUpdates];
     }
     [_cameraManager stopCapture];
     _udpReceiver->stopRawRecording();
@@ -783,10 +864,91 @@ void rebuildLiveVoxelIndex(
         }
 
         avscan::sync::SyncBundle bundle;
-        if (!_synchronizer.popSyncBundle(bundle)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        bool hasLidarBundle = _lidarEnabled && _synchronizer.popSyncBundle(bundle);
+        if (!hasLidarBundle) {
+            // Standalone iOS Visual-Inertial SLAM fallback when LiDAR is OFF or disconnected > 1.5 s
+            const double nowSec = CACurrentMediaTime();
+            const bool lidarAbsent = (!_lidarEnabled) || ((nowSec - _lastLidarArrivalSec.load()) > 1.5);
+            if (lidarAbsent && _primaryCameraEnabled) {
+                avscan::slam::UniversalSensorBundle agBundle;
+                bool gotRgb = false;
+                {
+                    std::lock_guard<std::mutex> vlock(_visualQueueMutex);
+                    if (_hasNewVisualRgb && (!_latestVisualRgb.rgb_bytes.empty() || !_latestVisualRgb.gray_bytes.empty())) {
+                        avscan::core::RgbFrame rgbCopy = _latestVisualRgb;
+                        if (rgbCopy.gray_bytes.empty() && rgbCopy.rgb_bytes.size() >= 3) {
+                            const size_t nPx = rgbCopy.rgb_bytes.size() / 3;
+                            rgbCopy.gray_bytes.resize(nPx);
+                            for (size_t i = 0; i < nPx; ++i) {
+                                rgbCopy.gray_bytes[i] = static_cast<uint8_t>(
+                                    (77u * rgbCopy.rgb_bytes[i * 3 + 0] +
+                                     150u * rgbCopy.rgb_bytes[i * 3 + 1] +
+                                     29u * rgbCopy.rgb_bytes[i * 3 + 2]) >> 8);
+                            }
+                        }
+                        agBundle.timestamp_sec = rgbCopy.timestamp_sec;
+                        agBundle.rgb_frame = std::move(rgbCopy);
+                        _hasNewVisualRgb = false;
+                        gotRgb = true;
+                        if (_dualFrontRearCameraEnabled && _hasNewSecondaryRgb && !_latestSecondaryRgb.rgb_bytes.empty()) {
+                            avscan::slam::ExtrinsicRgbInput extraCam;
+                            extraCam.sensor_id = "ios_front_cam";
+                            extraCam.frame = _latestSecondaryRgb;
+                            // Front camera faces opposite (-180 deg yaw) from Rear camera
+                            extraCam.T_cam_lidar = avscan::math::SE3d(
+                                avscan::math::SO3d::exp(avscan::math::Vec3d(0.0, 0.0, 3.14159265358979323846)),
+                                avscan::math::Vec3d(0.0, 0.0, 0.0));
+                            agBundle.extra_rgb_frames.push_back(std::move(extraCam));
+                            _hasNewSecondaryRgb = false;
+                        }
+                        if (!_hostImuBuffer.empty()) {
+                            agBundle.imu_measurements = std::move(_hostImuBuffer);
+                            _hostImuBuffer.clear();
+                        }
+                    }
+                }
+                if (gotRgb) {
+                    _usingVisualOnlyMode.store(true);
+                    avscan::core::LidarFrame deskewedBody;
+                    avscan::core::LidarFrame worldFrame;
+                    avscan::slam::EstimatorMetrics metrics;
+                    std::lock_guard<std::mutex> lock(_stateMutex);
+                    if (_agnosticEngine.processUniversalBundle(agBundle, deskewedBody, worldFrame, metrics)) {
+                        auto state = _agnosticEngine.getCurrentState();
+                        if (_hasPrevOdomPos) {
+                            const double stepDist = (state.T_world_body.t - _prevOdomPos).norm();
+                            if (stepDist < 1.5) {
+                                _totalTraveledDistM += stepDist;
+                                _unclosedTrajectoryDistM += stepDist;
+                            }
+                        }
+                        _prevOdomPos = state.T_world_body.t;
+                        _hasPrevOdomPos = true;
+                        _latestQuality = _qualityMonitor.evaluateFrameQuality(state, metrics, _unclosedTrajectoryDistM);
+                        mergePointsIntoLiveCloud(worldFrame.points, 1, _cachedGlobalCloud, _liveDisplayVoxelIndex);
+
+                        ++_visualFrameCount;
+                        const double kfDist = _hasVisualKeyframePos ? (state.T_world_body.t - _lastVisualKeyframePos).norm() : 10.0;
+                        if (kfDist >= 0.35 || (_visualFrameCount % 15 == 0)) {
+                            avscan::core::KeyframeSubmap submap;
+                            submap.keyframe_id = _nextKeyframeId++;
+                            submap.timestamp_sec = agBundle.timestamp_sec;
+                            submap.T_world_keyframe = state.T_world_body;
+                            submap.local_points = deskewedBody.points;
+                            _poseGraph.addKeyframeSubmap(submap);
+                            _lastVisualKeyframePos = state.T_world_body.t;
+                            _hasVisualKeyframePos = true;
+                            _latestFloorPlan = avscan::quality::QualityMonitor::generateLiveFloorPlan(
+                                _cachedGlobalCloud, _poseGraph.getSubmaps(), _poseGraph.getFactors(), 0.10);
+                        }
+                    }
+                    continue;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
             continue;
         }
+        _usingVisualOnlyMode.store(false);
 
         avscan::core::LidarFrame deskewedBody;
         avscan::core::LidarFrame worldFrame;
@@ -1022,8 +1184,11 @@ void rebuildLiveVoxelIndex(
             }
         }
         if (!cleaned.empty()) {
-            _cachedGlobalCloud = std::move(cleaned);
-            rebuildLiveVoxelIndex(_cachedGlobalCloud, _liveDisplayVoxelIndex);
+            // Preserve sparse camera-only VIO clouds if LiDAR-tuned SOR over-pruned them
+            if (_cachedGlobalCloud.size() >= 25000 || cleaned.size() >= _cachedGlobalCloud.size() / 2) {
+                _cachedGlobalCloud = std::move(cleaned);
+                rebuildLiveVoxelIndex(_cachedGlobalCloud, _liveDisplayVoxelIndex);
+            }
         }
     } else if (!_cachedGlobalCloud.empty()) {
         avscan::processing::CleanupConfig cleanupCfg;
@@ -1032,8 +1197,11 @@ void rebuildLiveVoxelIndex(
         _lastCleanupStats = avscan::processing::PointCloudCleanup::runCloudCleanupPipeline(
             _cachedGlobalCloud, cleaned, cleanupCfg);
         if (!cleaned.empty()) {
-            _cachedGlobalCloud = std::move(cleaned);
-            rebuildLiveVoxelIndex(_cachedGlobalCloud, _liveDisplayVoxelIndex);
+            // Preserve sparse camera-only VIO clouds if LiDAR-tuned SOR over-pruned them
+            if (_cachedGlobalCloud.size() >= 25000 || cleaned.size() >= _cachedGlobalCloud.size() / 2) {
+                _cachedGlobalCloud = std::move(cleaned);
+                rebuildLiveVoxelIndex(_cachedGlobalCloud, _liveDisplayVoxelIndex);
+            }
         }
     }
     _latestFloorPlan = avscan::quality::QualityMonitor::generateLiveFloorPlan(
@@ -1091,7 +1259,7 @@ void rebuildLiveVoxelIndex(
     config.target_av_showcase_dir = "";
 
     // Trajectory frames -> evenly spaced virtual scan stations every 3.0 m (auto-renders 360° panos)
-    auto states = _slamEngine.getTrajectory();
+    auto states = _usingVisualOnlyMode.load() ? _agnosticEngine.getTrajectory() : _slamEngine.getTrajectory();
     std::vector<avscan::export_bundle::PanoStationRecord> stations =
         avscan::export_bundle::AvSpatialBundleExporter::generateVirtualStationsFromTrajectory(states, 3.0, 24);
     if (stations.empty()) {
@@ -1257,7 +1425,7 @@ void rebuildLiveVoxelIndex(
 
 - (avscan::core::SlamState)currentSlamState {
     std::lock_guard<std::mutex> lock(_stateMutex);
-    return _slamEngine.getCurrentState();
+    return _usingVisualOnlyMode.load() ? _agnosticEngine.getCurrentState() : _slamEngine.getCurrentState();
 }
 
 - (avscan::slam::AvSlamRuntimeStats)currentAvSlamStats {
@@ -1314,7 +1482,7 @@ void rebuildLiveVoxelIndex(
 
 - (std::vector<avscan::core::SlamState>)currentTrajectory {
     std::lock_guard<std::mutex> lock(_stateMutex);
-    auto traj = _slamEngine.getTrajectory();
+    auto traj = _usingVisualOnlyMode.load() ? _agnosticEngine.getTrajectory() : _slamEngine.getTrajectory();
     if (_isCslamEnabled && _cslamEngine) {
         auto peerTraj = _cslamEngine->getAlignedPeerTrajectories();
         if (!peerTraj.empty()) {
