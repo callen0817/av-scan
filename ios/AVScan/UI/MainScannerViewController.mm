@@ -10,6 +10,8 @@
 @implementation AVSensorControlSheetViewController {
     AVScanCoreBridge *_bridge;
     UILabel *_summaryLabel;
+    UILabel *_airyModeLabel;
+    UISegmentedControl *_envModeSeg;
     UISegmentedControl *_primaryGeomSeg;
     UISwitch *_lidarSwitch;
     UISwitch *_secLidarSwitch;
@@ -79,6 +81,24 @@
     [optRow addArrangedSubview:optAll];
     [optRow addArrangedSubview:optRem];
     [stack addArrangedSubview:optRow];
+
+    // Environment & Airy LiDAR Mode (Live UCWP 10Hz/20Hz & Single/Dual Return)
+    UILabel *envLbl = [[UILabel alloc] init];
+    envLbl.text = @"ENVIRONMENT & AIRY LIDAR MODE";
+    envLbl.textColor = [AppleGlassTheme goldPrimary];
+    envLbl.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightBold];
+    [stack addArrangedSubview:envLbl];
+
+    _envModeSeg = [[UISegmentedControl alloc] initWithItems:@[@"Indoor 10Hz", @"Outdoor Dual", @"Drone 20Hz"]];
+    _envModeSeg.selectedSegmentIndex = [_bridge airyEnvironmentMode];
+    [_envModeSeg addTarget:self action:@selector(onEnvModeChanged) forControlEvents:UIControlEventValueChanged];
+    [stack addArrangedSubview:_envModeSeg];
+
+    _airyModeLabel = [[UILabel alloc] init];
+    _airyModeLabel.textColor = [UIColor colorWithWhite:0.75 alpha:1.0];
+    _airyModeLabel.font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightRegular];
+    _airyModeLabel.numberOfLines = 2;
+    [stack addArrangedSubview:_airyModeLabel];
 
     // Primary Geometry Mode
     UILabel *primLbl = [[UILabel alloc] init];
@@ -168,9 +188,16 @@
     _imuSwitch.on = _bridge.imuEnabled;
     _rtkSwitch.on = _bridge.gnssRtkEnabled;
     _primaryGeomSeg.selectedSegmentIndex = _bridge.primaryGeometryMode;
+    _envModeSeg.selectedSegmentIndex = [_bridge airyEnvironmentMode];
+    _airyModeLabel.text = [_bridge liveAiryModeSummary];
     NSString *src = (_bridge.selectedCameraSource.length > 0) ? _bridge.selectedCameraSource : @"Auto";
     [_camSourceBtn setTitle:[NSString stringWithFormat:@"Camera Source: %@ ▾", src] forState:UIControlStateNormal];
     _summaryLabel.text = [NSString stringWithFormat:@"Active: %@", [_bridge sensorConfigSummary]];
+}
+
+- (void)onEnvModeChanged {
+    NSString *status = [_bridge applyAiryEnvironmentMode:_envModeSeg.selectedSegmentIndex];
+    _airyModeLabel.text = status;
 }
 
 - (void)onPrimaryGeomChanged {

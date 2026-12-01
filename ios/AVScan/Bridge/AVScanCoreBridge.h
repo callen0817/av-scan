@@ -156,4 +156,9 @@ typedef NS_ENUM(NSInteger, AVMotorVerificationStatus) {
 - (NSString *)sensorConfigSummary;
 - (BOOL)isDualFrontRearSupported;
 
+// Airy Live Environment Mode (0=Indoor 10Hz Strongest, 1=Outdoor 10Hz Dual Return, 2=Drone 20Hz Strongest)
+- (NSInteger)airyEnvironmentMode;
+- (NSString *)applyAiryEnvironmentMode:(NSInteger)mode;
+- (NSString *)liveAiryModeSummary;
+
 @end

@@ -162,12 +162,15 @@ public:
     slam::AgnosticSlamStatus currentAgnosticStatus() const;
     bool injectNmeaGnssSentence(const std::string& nmea_gga);
 
-    // Airy Ethernet Diagnostics
+    // Airy Ethernet Diagnostics & Live Hardware Environment Mode (UCWP 10Hz/20Hz & Single/Dual Return)
     sensors::AiryNetworkConfig currentNetworkConfig() const;
     void updateNetworkConfig(const sensors::AiryNetworkConfig& cfg);
     sensors::AiryDiscoveryReport runAiryDiagnostics();
     sensors::AiryPacketStats currentPacketStats() const;
     sync::SyncDiagnostics currentSyncDiagnostics() const;
+    std::string setAiryEnvironmentMode(sensors::AiryEnvironmentMode mode);
+    sensors::AiryEnvironmentMode airyEnvironmentMode() const;
+    std::string liveAiryModeSummary() const;
 
     // Mobile SLAM Lifecycle
     bool startScanning();

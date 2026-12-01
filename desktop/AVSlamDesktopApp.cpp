@@ -479,6 +479,25 @@ int main(int argc, char** argv) {
                 ImGui::EndMenu();
             }
 
+            if (ImGui::BeginMenu("Env Mode")) {
+                auto cur_env = controller.airyEnvironmentMode();
+                ImGui::TextDisabled("%s", controller.liveAiryModeSummary().c_str());
+                ImGui::Separator();
+                if (ImGui::MenuItem("Indoor / Survey (10 Hz Strongest - Max Accuracy)", nullptr,
+                                    cur_env == avscan::sensors::AiryEnvironmentMode::INDOOR_SURVEY)) {
+                    export_status = controller.setAiryEnvironmentMode(avscan::sensors::AiryEnvironmentMode::INDOOR_SURVEY);
+                }
+                if (ImGui::MenuItem("Outdoor / Foliage (10 Hz Dual Return - 1.72M pts/s)", nullptr,
+                                    cur_env == avscan::sensors::AiryEnvironmentMode::OUTDOOR_FOLIAGE)) {
+                    export_status = controller.setAiryEnvironmentMode(avscan::sensors::AiryEnvironmentMode::OUTDOOR_FOLIAGE);
+                }
+                if (ImGui::MenuItem("Drone / High-Speed (20 Hz Strongest - Low Blur)", nullptr,
+                                    cur_env == avscan::sensors::AiryEnvironmentMode::DRONE_HIGH_SPEED)) {
+                    export_status = controller.setAiryEnvironmentMode(avscan::sensors::AiryEnvironmentMode::DRONE_HIGH_SPEED);
+                }
+                ImGui::EndMenu();
+            }
+
             {
                 auto tog = controller.sensorToggles();
                 if (ImGui::BeginMenu("Primary")) {

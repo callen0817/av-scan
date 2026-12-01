@@ -813,6 +813,22 @@ sensors::AiryDiscoveryReport DesktopSessionController::runAiryDiagnostics() { re
 sensors::AiryPacketStats DesktopSessionController::currentPacketStats() const { return udp_receiver_->getPacketStats(); }
 sync::SyncDiagnostics DesktopSessionController::currentSyncDiagnostics() const { return synchronizer_.getDiagnostics(); }
 
+std::string DesktopSessionController::setAiryEnvironmentMode(sensors::AiryEnvironmentMode mode) {
+    std::string status = "Airy receiver unavailable";
+    if (udp_receiver_) {
+        udp_receiver_->applyEnvironmentMode(mode, status);
+    }
+    return status;
+}
+
+sensors::AiryEnvironmentMode DesktopSessionController::airyEnvironmentMode() const {
+    return udp_receiver_ ? udp_receiver_->environmentMode() : sensors::AiryEnvironmentMode::INDOOR_SURVEY;
+}
+
+std::string DesktopSessionController::liveAiryModeSummary() const {
+    return udp_receiver_ ? udp_receiver_->liveAiryModeSummary() : "Indoor/Survey";
+}
+
 bool DesktopSessionController::startScanning() {
     if (is_scanning_.load()) return true;
 

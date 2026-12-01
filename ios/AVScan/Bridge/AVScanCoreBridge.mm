@@ -614,6 +614,26 @@ void rebuildLiveVoxelIndex(
     return [CameraCaptureManager isDualFrontRearSupported];
 }
 
+- (NSInteger)airyEnvironmentMode {
+    if (!_udpReceiver) return 0;
+    return static_cast<NSInteger>(_udpReceiver->environmentMode());
+}
+
+- (NSString *)applyAiryEnvironmentMode:(NSInteger)mode {
+    if (!_udpReceiver) return @"Airy offline";
+    auto m = avscan::sensors::AiryEnvironmentMode::INDOOR_SURVEY;
+    if (mode == 1) m = avscan::sensors::AiryEnvironmentMode::OUTDOOR_FOLIAGE;
+    else if (mode == 2) m = avscan::sensors::AiryEnvironmentMode::DRONE_HIGH_SPEED;
+    std::string status;
+    _udpReceiver->applyEnvironmentMode(m, status);
+    return [NSString stringWithUTF8String:status.c_str()];
+}
+
+- (NSString *)liveAiryModeSummary {
+    if (!_udpReceiver) return @"Indoor/Survey";
+    return [NSString stringWithUTF8String:_udpReceiver->liveAiryModeSummary().c_str()];
+}
+
 - (NSString *)optimizeSensorsPreserveDisabled:(BOOL)preserveDisabled {
     NSArray<NSString *> *extCams = [self connectedExternalUsbCameras];
     if (!preserveDisabled) {
