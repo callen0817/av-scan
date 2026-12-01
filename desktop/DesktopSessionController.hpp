@@ -58,12 +58,20 @@ enum class PrimaryGeometrySensorMode {
     FORCE_MONOCULAR = 3   // Force Monocular RGB Camera as primary pose estimator
 };
 
+struct DetectedDepthInfo {
+    std::string id;              // e.g. "orbbec_336l_depth", "viture_carina_stereo_depth"
+    std::string display_name;
+    int priority{0};             // higher = preferred when auto-selecting
+    bool stereo_monochrome{false};
+};
+
 struct DesktopSensorToggles {
     PrimaryGeometrySensorMode primary_geometry{PrimaryGeometrySensorMode::AUTO_BEST};
     SensorSelectionMode lidar_mode{SensorSelectionMode::AUTO};
     SensorSelectionMode rgb_mode{SensorSelectionMode::AUTO};
     std::string rgb_device_name;
     SensorSelectionMode depth_mode{SensorSelectionMode::AUTO};
+    std::string depth_source_id;
     SensorSelectionMode imu_mode{SensorSelectionMode::AUTO};
     std::string imu_source_id;
     SensorSelectionMode gnss_mode{SensorSelectionMode::AUTO};
@@ -207,10 +215,11 @@ public:
     size_t loopClosureCount() const { return pose_graph_.numLoopClosures(); }
     std::string cameraStatusSummary() const { return camera_.statusSummary(); }
     double cameraMeasuredFps() const { return camera_.measuredFps(); }
-    std::string depthStatusSummary() const { return depth_capture_.statusSummary(); }
+    std::string depthStatusSummary() const;
     std::string imuStatusSummary() const;
     // Cached device lists (NEVER re-enumerate COM/MF/OrbbecSDK at 60 FPS inside ImGui!)
     std::vector<std::string> availableCameraNames() const;
+    std::vector<DetectedDepthInfo> availableDepthSources() const;
     std::vector<DetectedImuInfo> availableImuSources() const;
     void refreshCachedSensorLists();
     void selectCameraOverride(const std::string& exact_name);
@@ -222,7 +231,7 @@ public:
     std::string primaryGeometryStatusSummary() const;
     void setLidarSelection(SensorSelectionMode mode) { sensor_toggles_.lidar_mode = mode; }
     void setRgbSelection(SensorSelectionMode mode, const std::string& exact_name = "");
-    void setDepthSelection(SensorSelectionMode mode) { sensor_toggles_.depth_mode = mode; }
+    void setDepthSelection(SensorSelectionMode mode, const std::string& depth_id = "");
     void setImuSelection(SensorSelectionMode mode, const std::string& imu_id = "");
     void setGnssSelection(SensorSelectionMode mode) { sensor_toggles_.gnss_mode = mode; }
 
@@ -295,6 +304,7 @@ private:
     DesktopSensorToggles sensor_toggles_{};
     mutable std::mutex device_cache_mutex_;
     std::vector<std::string> cached_camera_names_;
+    std::vector<DetectedDepthInfo> cached_depth_sources_;
     std::vector<DetectedImuInfo> cached_imu_sources_;
 
     sync::TimeSynchronizer synchronizer_;
@@ -334,6 +344,7 @@ private:
 
     std::mutex mono_rgb_mutex_;
     std::deque<core::RgbFrame> standalone_rgb_queue_;
+    std::optional<core::RgbFrame> latest_standalone_rgb_;
     std::deque<sensors::DepthFrame> standalone_depth_queue_;
     std::deque<core::ImuMeasurement> standalone_imu_queue_;
     std::optional<sensors::GnssRtkMeasurement> pending_gnss_fix_;
@@ -351,6 +362,8 @@ private:
     std::vector<ExtraGnssRtkConfig> extra_gnss_configs_;
     std::vector<std::unique_ptr<DesktopInertialSenseCapture>> extra_gnss_captures_;
     double last_lidar_arrival_sec_{0.0};
+    double last_depth_arrival_sec_{0.0};
+    bool applied_depth_rig_fallback_{false};
     uint64_t universal_seq_id_{0};
 
     DesktopAcquisitionMode acquisition_mode_{DesktopAcquisitionMode::MOBILE_SLAM};

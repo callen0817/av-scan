@@ -13,6 +13,8 @@
 #include <mferror.h>
 #elif defined(__linux__)
 #include <fcntl.h>
+#include <filesystem>
+#include <fstream>
 #include <linux/videodev2.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -39,6 +41,55 @@ double steadyNowSec() {
     using namespace std::chrono;
     return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
+
+// Resolve true pinhole focal length for the opened RGB camera so Orbbec Gemini 336L's
+// ultra-wide 0.476*W focal length is NEVER erroneously applied to VITURE Central RGB (0.820*W)
+// or standard UVC cameras (0.80*W), preventing colorization compression/misalignment.
+double resolveCameraFocalPx(const std::string& cam_name,
+                            int frameW,
+                            const core::CameraIntrinsics& fallback_intr) {
+    const std::string nl = toLowerCopy(cam_name);
+    const bool is_orbbec = (nl.find("orbbec") != std::string::npos ||
+                            nl.find("gemini") != std::string::npos ||
+                            nl.find("336") != std::string::npos);
+    if (is_orbbec && fallback_intr.fx > 10.0 && fallback_intr.width > 0) {
+        return fallback_intr.fx * (static_cast<double>(frameW) / static_cast<double>(fallback_intr.width));
+    }
+    if (nl.find("viture") != std::string::npos || nl.find("luma") != std::string::npos) {
+        // Measured VITURE Luma Ultra Central RGB (0C45:636B): f = 525.0 px @ 640x480 (62.7 deg HFOV)
+        return static_cast<double>(frameW) * 0.8203125;
+    }
+    return static_cast<double>(frameW) * 0.80;
+}
+
+#ifdef __linux__
+bool isLinuxVitureCentralRgbDevice(int video_idx) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path uev = fs::path("/sys/class/video4linux") / ("video" + std::to_string(video_idx)) / "device" / "uevent";
+    std::ifstream fu(uev);
+    std::string line;
+    bool is_0c45_636b = false;
+    while (std::getline(fu, line)) {
+        if (line.find("c45/636b") != std::string::npos || line.find("0c45/636b") != std::string::npos ||
+            line.find("C45/636B") != std::string::npos) {
+            is_0c45_636b = true;
+            break;
+        }
+    }
+    if (!is_0c45_636b) return false;
+    // Confirm VITURE XR headset (VID 35CA) is present on USB bus
+    for (const auto& entry : fs::directory_iterator("/sys/bus/usb/devices", ec)) {
+        if (!entry.is_directory()) continue;
+        std::ifstream fv(entry.path() / "idVendor");
+        std::string vid;
+        if (std::getline(fv, vid) && (vid.find("35ca") != std::string::npos || vid.find("35CA") != std::string::npos)) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
 
 #ifdef _WIN32
 std::string wideToUtf8(const wchar_t* wstr) {
@@ -145,6 +196,9 @@ std::vector<std::string> DesktopCameraCapture::enumerateCameraNames() const {
             const uint32_t dev_caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
             if (dev_caps & V4L2_CAP_VIDEO_CAPTURE) {
                 std::string card(reinterpret_cast<const char*>(cap.card));
+                if (isLinuxVitureCentralRgbDevice(i)) {
+                    card = "VITURE Luma Ultra Central RGB (Color)";
+                }
                 int port_idx = ++seen_counts[card];
                 std::string label = card + " [USB #" + std::to_string(port_idx) + " · " + dev + "]";
                 names.push_back(label);
@@ -353,9 +407,7 @@ void DesktopCameraCapture::captureLoop() {
                 rf.timestamp_sec = steadyNowSec();
                 rf.intrinsics.width = dstW;
                 rf.intrinsics.height = dstH;
-                double fx_src = (fallback_intr.fx > 10.0 && fallback_intr.width > 0)
-                    ? fallback_intr.fx * (static_cast<double>(frameW) / fallback_intr.width)
-                    : static_cast<double>(frameW) * 0.78;
+                double fx_src = resolveCameraFocalPx(active_camera_name_, static_cast<int>(frameW), fallback_intr);
                 rf.intrinsics.fx = fx_src / scale;
                 rf.intrinsics.fy = rf.intrinsics.fx;
                 rf.intrinsics.cx = dstW * 0.5;
@@ -472,6 +524,9 @@ void DesktopCameraCapture::captureLoop() {
             const uint32_t dev_caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
             if (dev_caps & V4L2_CAP_VIDEO_CAPTURE) {
                 std::string card(reinterpret_cast<const char*>(cap.card));
+                if (isLinuxVitureCentralRgbDevice(i)) {
+                    card = "VITURE Luma Ultra Central RGB (Color)";
+                }
                 std::string cl = toLowerCopy(card);
                 int sc = 0;
                 if (!target_dev.empty() && dev == target_dev) {
@@ -603,9 +658,7 @@ void DesktopCameraCapture::captureLoop() {
         rf.timestamp_sec = steadyNowSec();
         rf.intrinsics.width = dstW;
         rf.intrinsics.height = dstH;
-        double fx_src = (fallback_intr.fx > 10.0 && fallback_intr.width > 0)
-            ? fallback_intr.fx * (static_cast<double>(frameW) / fallback_intr.width)
-            : static_cast<double>(frameW) * 0.78;
+        double fx_src = resolveCameraFocalPx(chosen_name, frameW, fallback_intr);
         rf.intrinsics.fx = fx_src / scale;
         rf.intrinsics.fy = rf.intrinsics.fx;
         rf.intrinsics.cx = dstW * 0.5;

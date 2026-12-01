@@ -1,10 +1,15 @@
 #include "DesktopImuCapture.hpp"
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <memory>
 #include <sstream>
 #include <vector>
 
@@ -167,6 +172,496 @@ std::string getLinuxExeDir() {
 }
 #endif
 
+// Zero-dependency pure C++17 stereo depth engine for VITURE Luma Ultra XR (VID 35CA:1104).
+// Consumes the Carina SDK monochrome 640x480 temple tracking pair (l0 = cam0 Left, r0 = cam1 Right),
+// rectifies via factory EEPROM FOV-distortion + level Bouguet rectification (B = 135.82 mm),
+// computes separable 7x7 ZSAD disparity with uniqueness + Left-Right consistency + subpixel refinement,
+// and 3D-warps the metric depth map into the physically separated Central RGB camera's pinhole frame
+// (t_rgb_rectL = -67.91 mm X, RotX(-14.93 deg), f_rgb = 262.5 px @ 320x240) so RGB colorization aligns 1:1.
+class VitureCarinaStereoDepth {
+public:
+    static constexpr int kSrcW = 640;
+    static constexpr int kSrcH = 480;
+    static constexpr int kW = 320;
+    static constexpr int kH = 240;
+    static constexpr float kFRect = 150.0f;
+    static constexpr float kCxRect = 160.0f;
+    static constexpr float kCyRect = 120.0f;
+    static constexpr float kBaselineM = 0.135822f;
+    static constexpr float kFocalBaseline = kFRect * kBaselineM;  // 20.3733 m*px
+    static constexpr int kMinDisp = 4;
+    static constexpr int kMaxDisp = 58;
+    static constexpr int kNumDisp = kMaxDisp - kMinDisp + 1;      // 55 disparities -> [0.35..5.09 m]
+    static constexpr int kRad = 3;                                // 7x7 ZSAD window
+
+    // Measured Central RGB pinhole intrinsics at 320x240 (0.820 * W, 62.7 deg HFOV)
+    static constexpr float kFRgb = 262.5f;
+    static constexpr float kCxRgb = 160.0f;
+    static constexpr float kCyRgb = 120.0f;
+    // Left temple (cam0) -> Central nose-bridge RGB: +67.91 mm right, +14.93 deg upward pitch
+    static constexpr float kHalfBaselineM = 0.5f * kBaselineM;    // 0.067911 m
+    static constexpr float kCosPitch = 0.966240f;                 // cos(-14.93 deg)
+    static constexpr float kSinPitch = -0.257642f;                // sin(-14.93 deg)
+
+    VitureCarinaStereoDepth() {
+        buildRectifyLut(lut_l_,
+                        217.1433095629145, 217.1619297695851,
+                        328.3815573574569, 250.5849456785803,
+                        0.9194334009082962,
+                        {{ { 0.98050767,  0.00955716, -0.19624822 },
+                           {-0.00794330,  0.99992787,  0.00900901 },
+                           { 0.19632017, -0.00727455,  0.98051286 } }});
+        buildRectifyLut(lut_r_,
+                        216.5958226267567, 216.6021814373433,
+                        310.4416526453775, 228.2460512266956,
+                        0.9159155611487626,
+                        {{ { 0.97930566, -0.02569548,  0.20074900 },
+                           { 0.02807383,  0.99956525, -0.00900901 },
+                           {-0.20043024,  0.01445837,  0.97960128 } }});
+
+        const size_t n = static_cast<size_t>(kW * kH);
+        rect_l_.resize(n);
+        rect_r_.resize(n);
+        zm_l_.resize(n);
+        zm_r_.resize(n);
+        tex_l_.resize(n);
+        tmp_i32_.resize(n);
+        hsum_u16_.resize(n);
+        cost_vol_.resize(static_cast<size_t>(kNumDisp) * n);
+        best_r_cost_.resize(n);
+        best_r_disp_.resize(n);
+        disp_raw_.resize(n);
+        conf_raw_.resize(n);
+        disp_med_.resize(n);
+    }
+
+    size_t computeDepthFrame(const uint8_t* raw_l0, const uint8_t* raw_r0,
+                             uint64_t frame_id, double timestamp_sec,
+                             sensors::DepthFrame& out) {
+        if (!raw_l0 || !raw_r0) return 0;
+        const size_t n = static_cast<size_t>(kW * kH);
+
+        // 1. Rectify monochrome fisheye l0 (Left) & r0 (Right) to 320x240 level epipolar images
+        remapBilinear(raw_l0, lut_l_, rect_l_);
+        remapBilinear(raw_r0, lut_r_, rect_r_);
+
+        // 2. Adaptive low-light contrast stretch (2nd..98th percentile -> 0..255) so dim rooms match cleanly
+        adaptiveContrastStretch(rect_l_);
+        adaptiveContrastStretch(rect_r_);
+
+        // 3. Separable 7x7 box mean & local texture energy for illumination-invariant ZSAD
+        computeZeroMeanAndTexture(rect_l_, zm_l_, &tex_l_);
+        computeZeroMeanAndTexture(rect_r_, zm_r_, nullptr);
+
+        // 4. Separable 7x7 ZSAD cost volume over d in [kMinDisp..kMaxDisp] + Right-view WTA for L-R check
+        std::fill(best_r_cost_.begin(), best_r_cost_.end(), uint16_t{65535});
+        std::fill(best_r_disp_.begin(), best_r_disp_.end(), uint8_t{0});
+
+        for (int d_idx = 0; d_idx < kNumDisp; ++d_idx) {
+            const int d = kMinDisp + d_idx;
+            uint16_t* cost_slice = cost_vol_.data() + static_cast<size_t>(d_idx) * n;
+            std::fill(cost_slice, cost_slice + n, uint16_t{65535});
+
+            // Horizontal 7-tap sliding sum of |zm_l(x,y) - zm_r(x-d,y)|
+            for (int y = 0; y < kH; ++y) {
+                const int16_t* row_l = zm_l_.data() + y * kW;
+                const int16_t* row_r = zm_r_.data() + y * kW;
+                uint16_t* hrow = hsum_u16_.data() + y * kW;
+                const int x_start = d + kRad;
+                const int x_end = kW - 1 - kRad;
+                if (x_start > x_end) continue;
+
+                int acc = 0;
+                for (int k = -kRad; k <= kRad; ++k) {
+                    acc += std::abs(static_cast<int>(row_l[x_start + k]) - static_cast<int>(row_r[x_start + k - d]));
+                }
+                hrow[x_start] = static_cast<uint16_t>(acc);
+                for (int x = x_start + 1; x <= x_end; ++x) {
+                    acc += std::abs(static_cast<int>(row_l[x + kRad]) - static_cast<int>(row_r[x + kRad - d]));
+                    acc -= std::abs(static_cast<int>(row_l[x - kRad - 1]) - static_cast<int>(row_r[x - kRad - 1 - d]));
+                    hrow[x] = static_cast<uint16_t>(acc);
+                }
+            }
+
+            // Vertical 7-tap sliding sum -> cost_slice & simultaneous Right-view min update
+            const int x_start = d + kRad;
+            const int x_end = kW - 1 - kRad;
+            for (int x = x_start; x <= x_end; ++x) {
+                int acc = 0;
+                for (int y = 0; y <= 2 * kRad; ++y) {
+                    acc += hsum_u16_[static_cast<size_t>(y * kW + x)];
+                }
+                for (int y = kRad; y < kH - kRad; ++y) {
+                    if (y > kRad) {
+                        acc += hsum_u16_[static_cast<size_t>((y + kRad) * kW + x)];
+                        acc -= hsum_u16_[static_cast<size_t>((y - kRad - 1) * kW + x)];
+                    }
+                    const uint16_t c = static_cast<uint16_t>(std::min(acc, 65534));
+                    const size_t idx_l = static_cast<size_t>(y * kW + x);
+                    cost_slice[idx_l] = c;
+                    const size_t idx_r = static_cast<size_t>(y * kW + (x - d));
+                    if (c < best_r_cost_[idx_r]) {
+                        best_r_cost_[idx_r] = c;
+                        best_r_disp_[idx_r] = static_cast<uint8_t>(d);
+                    }
+                }
+            }
+        }
+
+        // 5. Left WTA + texture gate + uniqueness ratio + Left-Right consistency + parabolic subpixel
+        std::fill(disp_raw_.begin(), disp_raw_.end(), 0.0f);
+        std::fill(conf_raw_.begin(), conf_raw_.end(), 0.0f);
+
+        for (int y = kRad + 1; y < kH - kRad - 1; ++y) {
+            for (int x = kMinDisp + kRad + 1; x < kW - kRad - 1; ++x) {
+                const size_t idx = static_cast<size_t>(y * kW + x);
+                if (!lut_l_[idx].valid || tex_l_[idx] < 6) continue;
+
+                const int max_d_here = std::min(kMaxDisp, x - kRad);
+                const int max_di = max_d_here - kMinDisp;
+                if (max_di < 2) continue;
+
+                uint16_t best_c = 65535;
+                int best_di = -1;
+                for (int di = 0; di <= max_di; ++di) {
+                    uint16_t c = cost_vol_[static_cast<size_t>(di) * n + idx];
+                    if (c < best_c) {
+                        best_c = c;
+                        best_di = di;
+                    }
+                }
+                if (best_di < 0 || best_c >= 49 * 55) continue;
+
+                // Uniqueness margin check against all disparities |d - best_d| >= 2
+                uint16_t second_c = 65535;
+                for (int di = 0; di <= max_di; ++di) {
+                    if (std::abs(di - best_di) < 2) continue;
+                    uint16_t c = cost_vol_[static_cast<size_t>(di) * n + idx];
+                    if (c < second_c) second_c = c;
+                }
+                if (second_c < 65535 && static_cast<int>(best_c) * 100 > static_cast<int>(second_c) * 90) {
+                    continue;
+                }
+
+                // Left-Right consistency check (|dL - dR| <= 1)
+                const int best_d = kMinDisp + best_di;
+                const size_t idx_r = static_cast<size_t>(y * kW + (x - best_d));
+                if (std::abs(static_cast<int>(best_r_disp_[idx_r]) - best_d) > 1) continue;
+
+                // Parabolic subpixel disparity refinement
+                float d_sub = static_cast<float>(best_d);
+                if (best_di > 0 && best_di < max_di) {
+                    const float c_prev = static_cast<float>(cost_vol_[static_cast<size_t>(best_di - 1) * n + idx]);
+                    const float c_curr = static_cast<float>(best_c);
+                    const float c_next = static_cast<float>(cost_vol_[static_cast<size_t>(best_di + 1) * n + idx]);
+                    const float denom = 2.0f * (c_prev - 2.0f * c_curr + c_next);
+                    if (denom > 1.0f) {
+                        const float delta = std::clamp((c_prev - c_next) / denom, -0.5f, 0.5f);
+                        d_sub += delta;
+                    }
+                }
+                if (d_sub < 3.8f) continue;
+                disp_raw_[idx] = d_sub;
+                const float margin = (second_c > best_c)
+                    ? std::clamp(static_cast<float>(second_c - best_c) / static_cast<float>(std::max<uint16_t>(second_c, 1)), 0.0f, 1.0f)
+                    : 0.25f;
+                conf_raw_[idx] = std::clamp(0.45f + 1.2f * margin, 0.45f, 0.98f);
+            }
+        }
+
+        // 6. 3x3 median speckle filter on rectified stereo disparity (requires >= 5 valid neighbors)
+        std::fill(disp_med_.begin(), disp_med_.end(), 0.0f);
+        float neigh[9];
+        for (int y = kRad + 2; y < kH - kRad - 2; ++y) {
+            for (int x = kMinDisp + kRad + 2; x < kW - kRad - 2; ++x) {
+                const size_t idx = static_cast<size_t>(y * kW + x);
+                if (disp_raw_[idx] <= 0.0f) continue;
+                int cnt = 0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        float v = disp_raw_[static_cast<size_t>((y + dy) * kW + (x + dx))];
+                        if (v > 0.0f) neigh[cnt++] = v;
+                    }
+                }
+                if (cnt >= 5) {
+                    std::nth_element(neigh, neigh + cnt / 2, neigh + cnt);
+                    disp_med_[idx] = neigh[cnt / 2];
+                }
+            }
+        }
+
+        // 7. 3D-warp metric depth from monochrome Left temple frame (rectL) into physically separated
+        //    Central RGB camera frame (320x240, f_rgb=262.5) with 2x2 Z-buffered splatting so every
+        //    depth pixel aligns 1-to-1 with the Central RGB color stream.
+        out = sensors::DepthFrame{};
+        out.frame_id = frame_id;
+        out.timestamp_sec = timestamp_sec;
+        out.width = kW;
+        out.height = kH;
+        out.depth_data.assign(n, 0.0f);
+        out.confidence_data.assign(n, 0.0f);
+        out.intrinsics.width = kW;
+        out.intrinsics.height = kH;
+        out.intrinsics.fx = kFRgb;
+        out.intrinsics.fy = kFRgb;
+        out.intrinsics.cx = kCxRgb;
+        out.intrinsics.cy = kCyRgb;
+        out.provider_type = sensors::DepthProviderType::STEREO_CAMERA;
+        out.measurement_class = sensors::DepthMeasurementClass::MEASURED;
+        out.units = sensors::DepthUnits::METERS;
+        out.metric_scale = 1.0;
+        out.metric_shift = 0.0;
+        out.is_metric_anchored = true;
+
+        for (int y = kRad + 2; y < kH - kRad - 2; ++y) {
+            for (int x = kMinDisp + kRad + 2; x < kW - kRad - 2; ++x) {
+                const size_t idx = static_cast<size_t>(y * kW + x);
+                const float d = disp_med_[idx];
+                if (d <= 0.0f) continue;
+
+                const float z_l = kFocalBaseline / d;
+                if (z_l < 0.32f || z_l > 5.00f) continue;
+                const float x_l = (static_cast<float>(x) - kCxRect) * z_l / kFRect;
+                const float y_l = (static_cast<float>(y) - kCyRect) * z_l / kFRect;
+
+                // Shift from Left temple (cam0) to Center nose-bridge RGB (+67.91 mm right) and pitch +14.93 deg
+                const float px = x_l - kHalfBaselineM;
+                const float py = y_l;
+                const float pz = z_l;
+                const float x_rgb = px;
+                const float y_rgb = kCosPitch * py - kSinPitch * pz;
+                const float z_rgb = kSinPitch * py + kCosPitch * pz;
+                if (z_rgb < 0.32f || z_rgb > 5.00f) continue;
+
+                const int ur = static_cast<int>(std::floor(kFRgb * x_rgb / z_rgb + kCxRgb));
+                const int vr = static_cast<int>(std::floor(kFRgb * y_rgb / z_rgb + kCyRgb));
+                const float cf = conf_raw_[idx];
+
+                // Splat 2x2 (matches 1.75x focal ratio f_rgb/f_rect) with nearest-Z occlusion buffer
+                for (int dv = 0; dv <= 1; ++dv) {
+                    const int vv = vr + dv;
+                    if (vv < 0 || vv >= kH) continue;
+                    for (int du = 0; du <= 1; ++du) {
+                        const int uu = ur + du;
+                        if (uu < 0 || uu >= kW) continue;
+                        const size_t oidx = static_cast<size_t>(vv * kW + uu);
+                        if (out.depth_data[oidx] <= 0.0f || z_rgb < out.depth_data[oidx]) {
+                            out.depth_data[oidx] = z_rgb;
+                            out.confidence_data[oidx] = cf;
+                        }
+                    }
+                }
+            }
+        }
+
+        size_t valid_cnt = 0;
+        double conf_sum = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (out.depth_data[i] > 0.0f) {
+                valid_cnt++;
+                conf_sum += out.confidence_data[i];
+            }
+        }
+        out.mean_confidence = (valid_cnt > 0) ? static_cast<float>(conf_sum / static_cast<double>(valid_cnt)) : 0.0f;
+        return valid_cnt;
+    }
+
+private:
+    struct LutEntry {
+        int16_t ix{0};
+        int16_t iy{0};
+        uint8_t wx{0};
+        uint8_t wy{0};
+        uint8_t valid{0};
+    };
+
+    static void buildRectifyLut(std::vector<LutEntry>& lut,
+                                double fx, double fy, double cx, double cy, double w_fov,
+                                const std::array<std::array<double, 3>, 3>& R_rect) {
+        lut.assign(static_cast<size_t>(kW * kH), LutEntry{});
+        const double two_tan_half_w = 2.0 * std::tan(w_fov * 0.5);
+        for (int v = 0; v < kH; ++v) {
+            const double yn = (static_cast<double>(v) - kCyRect) / kFRect;
+            for (int u = 0; u < kW; ++u) {
+                const double xn = (static_cast<double>(u) - kCxRect) / kFRect;
+                // Row-vector multiply: ray_cam = [xn, yn, 1] * R_rect
+                const double X = xn * R_rect[0][0] + yn * R_rect[1][0] + R_rect[2][0];
+                const double Y = xn * R_rect[0][1] + yn * R_rect[1][1] + R_rect[2][1];
+                const double Z = xn * R_rect[0][2] + yn * R_rect[1][2] + R_rect[2][2];
+                if (Z <= 1e-4) continue;
+                const double mx = X / Z;
+                const double my = Y / Z;
+                const double ru = std::sqrt(mx * mx + my * my);
+                const double scale = (ru > 1e-6) ? (std::atan(ru * two_tan_half_w) / (w_fov * ru)) : 1.0;
+                const double us = fx * mx * scale + cx;
+                const double vs = fy * my * scale + cy;
+                const int ix = static_cast<int>(std::floor(us));
+                const int iy = static_cast<int>(std::floor(vs));
+                if (ix < 0 || iy < 0 || ix >= kSrcW - 1 || iy >= kSrcH - 1) continue;
+                LutEntry e;
+                e.ix = static_cast<int16_t>(ix);
+                e.iy = static_cast<int16_t>(iy);
+                e.wx = static_cast<uint8_t>(std::clamp(static_cast<int>((us - ix) * 256.0 + 0.5), 0, 255));
+                e.wy = static_cast<uint8_t>(std::clamp(static_cast<int>((vs - iy) * 256.0 + 0.5), 0, 255));
+                e.valid = 1;
+                lut[static_cast<size_t>(v * kW + u)] = e;
+            }
+        }
+    }
+
+    static void remapBilinear(const uint8_t* src, const std::vector<LutEntry>& lut, std::vector<uint8_t>& dst) {
+        const size_t n = lut.size();
+        for (size_t i = 0; i < n; ++i) {
+            const auto& e = lut[i];
+            if (!e.valid) {
+                dst[i] = 0;
+                continue;
+            }
+            const size_t sidx = static_cast<size_t>(e.iy) * kSrcW + static_cast<size_t>(e.ix);
+            const uint32_t p00 = src[sidx];
+            const uint32_t p10 = src[sidx + 1];
+            const uint32_t p01 = src[sidx + kSrcW];
+            const uint32_t p11 = src[sidx + kSrcW + 1];
+            const uint32_t wx = e.wx;
+            const uint32_t wy = e.wy;
+            const uint32_t top = (p00 * (256u - wx) + p10 * wx) >> 8;
+            const uint32_t bot = (p01 * (256u - wx) + p11 * wx) >> 8;
+            dst[i] = static_cast<uint8_t>((top * (256u - wy) + bot * wy) >> 8);
+        }
+    }
+
+    static void adaptiveContrastStretch(std::vector<uint8_t>& img) {
+        uint32_t hist[256]{};
+        for (uint8_t v : img) hist[v]++;
+        const uint32_t total = static_cast<uint32_t>(img.size());
+        const uint32_t lo_target = total / 50;       // 2nd percentile
+        const uint32_t hi_target = total - total / 50; // 98th percentile
+        uint32_t acc = 0;
+        int p_lo = 0, p_hi = 255;
+        for (int i = 0; i < 256; ++i) {
+            acc += hist[i];
+            if (acc >= lo_target) { p_lo = i; break; }
+        }
+        acc = 0;
+        for (int i = 0; i < 256; ++i) {
+            acc += hist[i];
+            if (acc >= hi_target) { p_hi = i; break; }
+        }
+        const int span = std::max(24, p_hi - p_lo);
+        uint8_t map_lut[256];
+        for (int i = 0; i < 256; ++i) {
+            int scaled = ((i - p_lo) * 255) / span;
+            map_lut[i] = static_cast<uint8_t>(std::clamp(scaled, 0, 255));
+        }
+        for (uint8_t& v : img) v = map_lut[v];
+    }
+
+    void computeZeroMeanAndTexture(const std::vector<uint8_t>& img,
+                                   std::vector<int16_t>& out_zm,
+                                   std::vector<uint8_t>* out_tex) {
+        const int win = 2 * kRad + 1;
+        const int area = win * win;
+        std::fill(tmp_i32_.begin(), tmp_i32_.end(), 0);
+        for (int y = 0; y < kH; ++y) {
+            const uint8_t* row = img.data() + y * kW;
+            int32_t* trow = tmp_i32_.data() + y * kW;
+            int acc = 0;
+            for (int x = 0; x < win; ++x) acc += row[x];
+            trow[kRad] = acc;
+            for (int x = kRad + 1; x < kW - kRad; ++x) {
+                acc += row[x + kRad] - row[x - kRad - 1];
+                trow[x] = acc;
+            }
+        }
+        std::fill(out_zm.begin(), out_zm.end(), int16_t{0});
+        for (int x = kRad; x < kW - kRad; ++x) {
+            int acc = 0;
+            for (int y = 0; y < win; ++y) acc += tmp_i32_[static_cast<size_t>(y * kW + x)];
+            for (int y = kRad; y < kH - kRad; ++y) {
+                if (y > kRad) {
+                    acc += tmp_i32_[static_cast<size_t>((y + kRad) * kW + x)];
+                    acc -= tmp_i32_[static_cast<size_t>((y - kRad - 1) * kW + x)];
+                }
+                const size_t idx = static_cast<size_t>(y * kW + x);
+                const int mean = acc / area;
+                out_zm[idx] = static_cast<int16_t>(static_cast<int>(img[idx]) - mean);
+            }
+        }
+        if (out_tex) {
+            std::fill(tmp_i32_.begin(), tmp_i32_.end(), 0);
+            for (int y = kRad; y < kH - kRad; ++y) {
+                const int16_t* row = out_zm.data() + y * kW;
+                int32_t* trow = tmp_i32_.data() + y * kW;
+                int acc = 0;
+                for (int x = 0; x < win; ++x) acc += std::abs(static_cast<int>(row[x]));
+                trow[kRad] = acc;
+                for (int x = kRad + 1; x < kW - kRad; ++x) {
+                    acc += std::abs(static_cast<int>(row[x + kRad])) - std::abs(static_cast<int>(row[x - kRad - 1]));
+                    trow[x] = acc;
+                }
+            }
+            std::fill(out_tex->begin(), out_tex->end(), uint8_t{0});
+            for (int x = kRad; x < kW - kRad; ++x) {
+                int acc = 0;
+                for (int y = 0; y < win; ++y) acc += tmp_i32_[static_cast<size_t>(y * kW + x)];
+                for (int y = kRad; y < kH - kRad; ++y) {
+                    if (y > kRad) {
+                        acc += tmp_i32_[static_cast<size_t>((y + kRad) * kW + x)];
+                        acc -= tmp_i32_[static_cast<size_t>((y - kRad - 1) * kW + x)];
+                    }
+                    (*out_tex)[static_cast<size_t>(y * kW + x)] =
+                        static_cast<uint8_t>(std::min(255, acc / area));
+                }
+            }
+        }
+    }
+
+    std::vector<LutEntry> lut_l_, lut_r_;
+    std::vector<uint8_t> rect_l_, rect_r_, tex_l_, best_r_disp_;
+    std::vector<int16_t> zm_l_, zm_r_;
+    std::vector<int32_t> tmp_i32_;
+    std::vector<uint16_t> hsum_u16_, cost_vol_, best_r_cost_;
+    std::vector<float> disp_raw_, conf_raw_, disp_med_;
+};
+
+struct VitureStereoAsyncWorker {
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::vector<uint8_t> pending_l;
+    std::vector<uint8_t> pending_r;
+    double pending_ts{0.0};
+    double last_enqueue_sec{0.0};
+    bool has_pending{false};
+    bool stop_req{false};
+    std::thread thread;
+
+    void enqueueNonBlocking(const char* l0, const char* r0, int w, int h, double ts_sec) {
+        if (!l0 || !r0 || w != VitureCarinaStereoDepth::kSrcW || h != VitureCarinaStereoDepth::kSrcH) return;
+        std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
+        if (!lk.owns_lock() || stop_req) return;
+        if ((ts_sec - last_enqueue_sec) < 0.085) return;  // ~10-11 Hz stereo depth rate
+        last_enqueue_sec = ts_sec;
+        const size_t bytes = static_cast<size_t>(w * h);
+        pending_l.resize(bytes);
+        pending_r.resize(bytes);
+        std::memcpy(pending_l.data(), l0, bytes);
+        std::memcpy(pending_r.data(), r0, bytes);
+        pending_ts = ts_sec;
+        has_pending = true;
+        lk.unlock();
+        cv.notify_one();
+    }
+
+    void stopAndJoin() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop_req = true;
+        }
+        cv.notify_all();
+        if (thread.joinable()) thread.join();
+    }
+};
+
 }  // namespace
 
 DesktopImuCapture::~DesktopImuCapture() {
@@ -178,9 +673,35 @@ void DesktopImuCapture::setImuCallback(ImuCallback cb) {
     on_imu_ = std::move(cb);
 }
 
+void DesktopImuCapture::setDepthCallback(DepthCallback cb) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    on_depth_ = std::move(cb);
+}
+
 std::string DesktopImuCapture::statusSummary() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return status_summary_;
+}
+
+std::string DesktopImuCapture::depthStatusSummary() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return depth_status_summary_;
+}
+
+bool DesktopImuCapture::hasVitureStereoDepth() const {
+#ifdef _WIN32
+    auto path = findVitureHidDevicePath();
+    if (!path.empty()) {
+        int pid = parseViturePidFromWinPath(path);
+        return (pid == 0x1104 || pid == 0x1101);
+    }
+    return false;
+#elif defined(__linux__)
+    int pid = findVitureLinuxUsbPid();
+    return (pid == 0x1104 || pid == 0x1101);
+#else
+    return false;
+#endif
 }
 
 std::vector<DetectedImuInfo> DesktopImuCapture::enumerateAvailableImus() const {
@@ -280,6 +801,8 @@ bool DesktopImuCapture::start(const std::string& preferred_imu_id) {
     if (running_.load()) return true;
     if (worker_.joinable()) worker_.join();
     samples_delivered_.store(0);
+    depth_frames_delivered_.store(0);
+    stereo_depth_active_.store(false);
     running_.store(true);
     worker_ = std::thread(&DesktopImuCapture::captureLoop, this, preferred_imu_id);
     return true;
@@ -288,8 +811,10 @@ bool DesktopImuCapture::start(const std::string& preferred_imu_id) {
 void DesktopImuCapture::stop() {
     running_.store(false);
     if (worker_.joinable()) worker_.join();
+    stereo_depth_active_.store(false);
     std::lock_guard<std::mutex> lock(mutex_);
     status_summary_ = "IDLE";
+    depth_status_summary_ = "IDLE";
 }
 
 void DesktopImuCapture::captureLoop(std::string preferred_imu_id) {
@@ -455,31 +980,90 @@ void DesktopImuCapture::captureLoop(std::string preferred_imu_id) {
 
                         bool started_ok = false;
                         bool used_raw_imu = false;
+                        static std::atomic<VitureStereoAsyncWorker*> s_stereo_worker{nullptr};
+                        std::unique_ptr<VitureStereoAsyncWorker> stereo_worker;
 
                         if (dev_type == 2 && fnRegCarina) {
                             // Carina (VITURE Luma Ultra): set 6-DoF & register callbacks BEFORE initialize!
                             if (fnSetDof) fnSetDof(prov, 1);
+
+                            // Launch asynchronous stereo depth worker for the 135.8mm monochrome temple pair (l0/r0)
+                            stereo_worker = std::make_unique<VitureStereoAsyncWorker>();
+                            VitureStereoAsyncWorker* sw_raw = stereo_worker.get();
+                            s_stereo_worker.store(sw_raw);
+                            sw_raw->thread = std::thread([this, sw_raw]() {
+                                VitureCarinaStereoDepth engine;
+                                std::vector<uint8_t> local_l, local_r;
+                                uint64_t depth_seq = 0;
+                                while (true) {
+                                    double ts_sec = 0.0;
+                                    {
+                                        std::unique_lock<std::mutex> lk(sw_raw->mtx);
+                                        sw_raw->cv.wait(lk, [&]() { return sw_raw->stop_req || sw_raw->has_pending; });
+                                        if (sw_raw->stop_req) break;
+                                        local_l.swap(sw_raw->pending_l);
+                                        local_r.swap(sw_raw->pending_r);
+                                        ts_sec = sw_raw->pending_ts;
+                                        sw_raw->has_pending = false;
+                                    }
+                                    if (!running_.load()) break;
+                                    if (local_l.size() < static_cast<size_t>(VitureCarinaStereoDepth::kSrcW * VitureCarinaStereoDepth::kSrcH) ||
+                                        local_r.size() < static_cast<size_t>(VitureCarinaStereoDepth::kSrcW * VitureCarinaStereoDepth::kSrcH)) {
+                                        continue;
+                                    }
+                                    sensors::DepthFrame df;
+                                    const size_t valid_px = engine.computeDepthFrame(
+                                        local_l.data(), local_r.data(), ++depth_seq, ts_sec, df);
+                                    if (valid_px >= 300) {
+                                        depth_frames_delivered_.fetch_add(1);
+                                        stereo_depth_active_.store(true);
+                                        DepthCallback dcb;
+                                        {
+                                            std::lock_guard<std::mutex> lock(mutex_);
+                                            depth_status_summary_ =
+                                                "DEPTH [320x240]: VITURE Stereo 136mm -> Central RGB";
+                                            dcb = on_depth_;
+                                        }
+                                        if (dcb) dcb(df);
+                                    }
+                                }
+                            });
+
                             CbPose poseStub = [](float*, double) {};
                             CbVsync vsyncStub = [](double) {};
-                            CbCam camStub = [](char*, char*, char*, char*, double, int, int) {};
+                            CbCam camCb = [](char* l0, char* r0, char* /*l1*/, char* /*r1*/,
+                                             double /*ts*/, int w, int h) {
+                                auto* sw = s_stereo_worker.load();
+                                if (sw && l0 && r0) {
+                                    sw->enqueueNonBlocking(l0, r0, w, h, nowSteadySec());
+                                }
+                            };
                             static auto* s_dispatch = &dispatchVitureImu;
                             CbImu imuCb = [](float* imu, double /*ts*/) {
                                 if (!imu) return;
-                                // Use host steady clock so Carina IMU timestamps align directly with V4L2/MF RGB frames.
-                                // Verified on live VITURE Luma Ultra (0x1104): imu[0..2] is already Z-up gravity (+9.81 m/s^2 on imu[2])
-                                // and imu[3..5] is gyro rad/s.
-                                (*s_dispatch)(static_cast<double>(imu[0]),
-                                              static_cast<double>(imu[1]),
+                                // Exact factory EEPROM Carina IMU -> AV-SLAM FLU body frame transform
+                                // (verified against T_cam_imu in factory_calibration_raw.yaml & live gravity/roll):
+                                // Carina raw: +X = LEFT, +Y = BACKWARD, +Z = UP
+                                // AV-SLAM FLU: +X_fwd = -Y_carina, +Y_left = +X_carina, +Z_up = +Z_carina
+                                (*s_dispatch)(-static_cast<double>(imu[1]),
+                                              static_cast<double>(imu[0]),
                                               static_cast<double>(imu[2]),
+                                              -static_cast<double>(imu[4]),
                                               static_cast<double>(imu[3]),
-                                              static_cast<double>(imu[4]),
                                               static_cast<double>(imu[5]),
                                               nowSteadySec());
                             };
-                            if (fnRegCarina(prov, poseStub, vsyncStub, imuCb, camStub) == 0 &&
+                            if (fnRegCarina(prov, poseStub, vsyncStub, imuCb, camCb) == 0 &&
                                 fnInit(prov, nullptr, nullptr) == 0 &&
                                 fnStart(prov) == 0) {
                                 started_ok = true;
+                                stereo_depth_active_.store(true);
+                                std::lock_guard<std::mutex> lock(mutex_);
+                                depth_status_summary_ = "DEPTH [320x240]: VITURE Stereo 136mm (Initializing...)";
+                            } else {
+                                s_stereo_worker.store(nullptr);
+                                stereo_worker->stopAndJoin();
+                                stereo_worker.reset();
                             }
                         } else if (fnRegRaw && fnOpenImu) {
                             // VITURE Gen1 / Gen2 (One / Pro / Luma / Luma Pro): [gx, gy, gz, ax, ay, az, ...]
@@ -518,12 +1102,23 @@ void DesktopImuCapture::captureLoop(std::string preferred_imu_id) {
                             if (fnStop) fnStop(prov);
                             if (fnShutdown) fnShutdown(prov);
                             if (fnDestroy) fnDestroy(prov);
+                            s_stereo_worker.store(nullptr);
                             s_viture_self.store(nullptr);
+                            if (stereo_worker) {
+                                stereo_worker->stopAndJoin();
+                                stereo_worker.reset();
+                            }
+                            stereo_depth_active_.store(false);
                             closeSdk();
                             return;
                         }
                         if (fnDestroy) fnDestroy(prov);
+                        s_stereo_worker.store(nullptr);
                         s_viture_self.store(nullptr);
+                        if (stereo_worker) {
+                            stereo_worker->stopAndJoin();
+                            stereo_worker.reset();
+                        }
                     }
                 }
                 closeSdk();

@@ -517,7 +517,7 @@ int main(int argc, char** argv) {
                 }
 
                 if (ImGui::BeginMenu("Camera")) {
-                    if (ImGui::MenuItem("Auto-Select (Prefer Orbbec 336L RGB)", nullptr, tog.rgb_mode == avscan::desktop::SensorSelectionMode::AUTO)) {
+                    if (ImGui::MenuItem("Auto-Select (Prefer Orbbec 336L / VITURE Central RGB)", nullptr, tog.rgb_mode == avscan::desktop::SensorSelectionMode::AUTO)) {
                         controller.setRgbSelection(avscan::desktop::SensorSelectionMode::AUTO);
                     }
                     if (ImGui::MenuItem("None (Off)", nullptr, tog.rgb_mode == avscan::desktop::SensorSelectionMode::DISABLED_NONE)) {
@@ -538,17 +538,28 @@ int main(int argc, char** argv) {
                 }
 
                 if (ImGui::BeginMenu("Depth")) {
-                    if (ImGui::MenuItem("Auto (Orbbec Gemini 336L Depth)", nullptr, tog.depth_mode == avscan::desktop::SensorSelectionMode::AUTO)) {
+                    if (ImGui::MenuItem("Auto (Best: Orbbec 336L / VITURE Stereo 136mm)", nullptr, tog.depth_mode == avscan::desktop::SensorSelectionMode::AUTO)) {
                         controller.setDepthSelection(avscan::desktop::SensorSelectionMode::AUTO);
                     }
                     if (ImGui::MenuItem("None (Off)", nullptr, tog.depth_mode == avscan::desktop::SensorSelectionMode::DISABLED_NONE)) {
                         controller.setDepthSelection(avscan::desktop::SensorSelectionMode::DISABLED_NONE);
                     }
+                    auto depth_sources = controller.availableDepthSources();
+                    if (!depth_sources.empty()) {
+                        ImGui::Separator();
+                        for (const auto& ds : depth_sources) {
+                            bool sel = (tog.depth_mode == avscan::desktop::SensorSelectionMode::ENABLED_SPECIFIC &&
+                                        tog.depth_source_id == ds.id);
+                            if (ImGui::MenuItem(ds.display_name.c_str(), nullptr, sel)) {
+                                controller.setDepthSelection(avscan::desktop::SensorSelectionMode::ENABLED_SPECIFIC, ds.id);
+                            }
+                        }
+                    }
                     ImGui::EndMenu();
                 }
 
                 if (ImGui::BeginMenu("IMU")) {
-                    if (ImGui::MenuItem("Auto (Best: uINS-3/IMX-5 > Airy > 336L > Host)", nullptr,
+                    if (ImGui::MenuItem("Auto (Best: uINS-3/IMX-5 > Airy > VITURE > 336L > Host)", nullptr,
                                         tog.imu_mode == avscan::desktop::SensorSelectionMode::AUTO)) {
                         controller.setImuSelection(avscan::desktop::SensorSelectionMode::AUTO);
                     }

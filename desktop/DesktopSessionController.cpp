@@ -125,25 +125,46 @@ std::string DesktopSessionController::autoScanLabelForActiveProfile() const {
     const bool en_rgb   = (sensor_toggles_.rgb_mode != SensorSelectionMode::DISABLED_NONE);
     const bool en_depth = (sensor_toggles_.depth_mode != SensorSelectionMode::DISABLED_NONE);
 
+    bool has_viture = (active_universal_profile_id_ == "viture_luma_ultra_xr") || host_imu_.hasVitureStereoDepth();
+    bool has_orbbec = false;
+    {
+        std::lock_guard<std::mutex> lk(device_cache_mutex_);
+        for (const auto& imu : cached_imu_sources_) {
+            if (imu.id == "orbbec_336l_imu") has_orbbec = true;
+            if (imu.id == "viture_xr_imu") has_viture = true;
+        }
+        for (const auto& dep : cached_depth_sources_) {
+            if (dep.id == "orbbec_336l_depth") has_orbbec = true;
+            if (dep.id == "viture_carina_stereo_depth") has_viture = true;
+        }
+    }
+    const bool use_viture_tag = has_viture &&
+        (active_universal_profile_id_ == "viture_luma_ultra_xr" ||
+         sensor_toggles_.depth_source_id == "viture_carina_stereo_depth" ||
+         !has_orbbec);
+
     std::string cam_tag = "Cam";
     if (sensor_toggles_.rgb_mode == SensorSelectionMode::ENABLED_SPECIFIC) {
         const auto& n = sensor_toggles_.rgb_device_name;
-        if (n.find("Surface") != std::string::npos || n.find("Webcam") != std::string::npos ||
-            (n.find("Gemini") == std::string::npos && n.find("Orbbec") == std::string::npos)) {
-            cam_tag = "Webcam";
-        } else {
+        if (n.find("VITURE") != std::string::npos || n.find("Luma") != std::string::npos) {
+            cam_tag = "Viture";
+        } else if (n.find("Gemini") != std::string::npos || n.find("Orbbec") != std::string::npos) {
             cam_tag = "336L";
+        } else {
+            cam_tag = "Webcam";
         }
+    } else if (use_viture_tag) {
+        cam_tag = "Viture";
     } else if (en_depth) {
         cam_tag = "336L";
     } else {
         cam_tag = "Webcam";
     }
 
-    if (en_lidar && en_depth) return "Scan_Airy_336L";
+    if (en_lidar && en_depth) return use_viture_tag ? "Scan_Airy_Viture" : "Scan_Airy_336L";
     if (en_lidar && en_rgb)   return "Scan_Airy_" + cam_tag;
     if (en_lidar)             return "Scan_Airy_Only";
-    if (en_depth)             return "Scan_336L_Only";
+    if (en_depth)             return use_viture_tag ? "Scan_Viture_Only" : "Scan_336L_Only";
     if (en_rgb)               return "Scan_" + cam_tag + "_Only";
     return "Scan_Agnostic";
 }
@@ -226,8 +247,39 @@ void DesktopSessionController::refreshCachedSensorLists() {
         return a.priority > b.priority;
     });
 
+    // Enumerate available Depth sensors (Orbbec Gemini 336L hardware depth + VITURE Carina monochrome stereo pair)
+    std::vector<DetectedDepthInfo> depths;
+    bool has_orbbec = false;
+    bool has_viture_stereo = host_imu_.hasVitureStereoDepth();
+    for (const auto& imu : host_imus) {
+        if (imu.id == "orbbec_336l_imu") has_orbbec = true;
+    }
+    for (const auto& d : hw_manager_.detectedDevices()) {
+        if (!d.matched_registry) continue;
+        if (d.registry_entry.device_id.find("orbbec") != std::string::npos ||
+            d.fingerprint.vid_pid.rfind("2BC5:", 0) == 0) {
+            has_orbbec = true;
+        }
+        if (d.registry_entry.device_id.find("viture") != std::string::npos ||
+            d.fingerprint.vid_pid == "35CA:1104" || d.fingerprint.vid_pid == "35CA:1101") {
+            has_viture_stereo = true;
+        }
+    }
+    if (has_orbbec) {
+        depths.push_back({"orbbec_336l_depth", "Orbbec Gemini 336L Stereo Depth (USB)", 95, false});
+    }
+    if (has_viture_stereo) {
+        depths.push_back({"viture_carina_stereo_depth",
+                          "VITURE Luma Ultra Stereo Depth (136mm Monochrome Pair -> Central RGB)",
+                          90, true});
+    }
+    std::sort(depths.begin(), depths.end(), [](const DetectedDepthInfo& a, const DetectedDepthInfo& b) {
+        return a.priority > b.priority;
+    });
+
     std::lock_guard<std::mutex> lk(device_cache_mutex_);
     cached_camera_names_ = std::move(cams);
+    cached_depth_sources_ = std::move(depths);
     cached_imu_sources_ = std::move(imus);
 }
 
@@ -292,14 +344,41 @@ void DesktopSessionController::setupCallbacks() {
         if (!is_terrestrial_active_.load()) {
             synchronizer_.pushRgbFrame(rgb);
             std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
+            latest_standalone_rgb_ = rgb;
             standalone_rgb_queue_.push_back(rgb);
             while (standalone_rgb_queue_.size() > 4) standalone_rgb_queue_.pop_front();
         }
     });
 
     depth_capture_.setDepthCallback([this](const sensors::DepthFrame& df) {
+        if (sensor_toggles_.depth_mode == SensorSelectionMode::DISABLED_NONE) return;
+        if (sensor_toggles_.depth_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
+            sensor_toggles_.depth_source_id == "viture_carina_stereo_depth") {
+            return;
+        }
         if (!is_terrestrial_active_.load()) {
             std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
+            last_depth_arrival_sec_ = steadyNowSec();
+            standalone_depth_queue_.push_back(df);
+            while (standalone_depth_queue_.size() > 4) standalone_depth_queue_.pop_front();
+        }
+    });
+
+    host_imu_.setDepthCallback([this](const sensors::DepthFrame& df) {
+        if (sensor_toggles_.depth_mode == SensorSelectionMode::DISABLED_NONE) return;
+        if (sensor_toggles_.primary_geometry == PrimaryGeometrySensorMode::FORCE_MONOCULAR) return;
+        if (sensor_toggles_.depth_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
+            sensor_toggles_.depth_source_id != "viture_carina_stereo_depth") {
+            return;
+        }
+        // In AUTO mode, yield to dedicated Orbbec 336L hardware depth if streaming live
+        if (sensor_toggles_.depth_mode == SensorSelectionMode::AUTO &&
+            depth_capture_.framesDelivered() > 0) {
+            return;
+        }
+        if (!is_terrestrial_active_.load()) {
+            std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
+            last_depth_arrival_sec_ = steadyNowSec();
             standalone_depth_queue_.push_back(df);
             while (standalone_depth_queue_.size() > 4) standalone_depth_queue_.pop_front();
         }
@@ -534,6 +613,11 @@ void DesktopSessionController::setRgbSelection(SensorSelectionMode mode, const s
     camera_.setExactCameraNameOverride(sensor_toggles_.rgb_device_name);
 }
 
+void DesktopSessionController::setDepthSelection(SensorSelectionMode mode, const std::string& depth_id) {
+    sensor_toggles_.depth_mode = mode;
+    sensor_toggles_.depth_source_id = (mode == SensorSelectionMode::ENABLED_SPECIFIC) ? depth_id : "";
+}
+
 void DesktopSessionController::setImuSelection(SensorSelectionMode mode, const std::string& imu_id) {
     sensor_toggles_.imu_mode = mode;
     sensor_toggles_.imu_source_id = (mode == SensorSelectionMode::ENABLED_SPECIFIC) ? imu_id : "";
@@ -544,9 +628,35 @@ std::vector<std::string> DesktopSessionController::availableCameraNames() const 
     return cached_camera_names_;
 }
 
+std::vector<DetectedDepthInfo> DesktopSessionController::availableDepthSources() const {
+    std::lock_guard<std::mutex> lk(device_cache_mutex_);
+    return cached_depth_sources_;
+}
+
 std::vector<DetectedImuInfo> DesktopSessionController::availableImuSources() const {
     std::lock_guard<std::mutex> lk(device_cache_mutex_);
     return cached_imu_sources_;
+}
+
+std::string DesktopSessionController::depthStatusSummary() const {
+    if (sensor_toggles_.depth_mode == SensorSelectionMode::DISABLED_NONE) return "OFF (None)";
+    if (sensor_toggles_.depth_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
+        sensor_toggles_.depth_source_id == "viture_carina_stereo_depth") {
+        if (host_imu_.isStereoDepthActive() || host_imu_.depthFramesDelivered() > 0) {
+            return "MANUAL -> " + host_imu_.depthStatusSummary();
+        }
+        return "MANUAL -> VITURE Stereo 136mm (Monochrome Pair -> Central RGB)";
+    }
+    if (depth_capture_.framesDelivered() > 0 || depth_capture_.isRunning()) {
+        return depth_capture_.statusSummary();
+    }
+    if (host_imu_.isStereoDepthActive() || host_imu_.depthFramesDelivered() > 0) {
+        return host_imu_.depthStatusSummary();
+    }
+    if (host_imu_.hasVitureStereoDepth()) {
+        return "READY: VITURE Stereo 136mm (Monochrome Pair -> Central RGB)";
+    }
+    return depth_capture_.statusSummary();
 }
 
 std::string DesktopSessionController::primaryGeometryStatusSummary() const {
@@ -560,7 +670,8 @@ std::string DesktopSessionController::primaryGeometryStatusSummary() const {
                 (steadyNowSec() - last_lidar_arrival_sec_) <= 0.5) {
                 return "AUTO -> LiDAR (LiDAR > Depth > Mono)";
             }
-            if (sensor_toggles_.depth_mode != SensorSelectionMode::DISABLED_NONE && depth_capture_.isRunning()) {
+            if (sensor_toggles_.depth_mode != SensorSelectionMode::DISABLED_NONE &&
+                (depth_capture_.isRunning() || host_imu_.isStereoDepthActive() || host_imu_.depthFramesDelivered() > 0)) {
                 return "AUTO -> Depth (LiDAR > Depth > Mono)";
             }
             if (sensor_toggles_.rgb_mode != SensorSelectionMode::DISABLED_NONE && camera_.isRunning()) {
@@ -585,7 +696,7 @@ std::string DesktopSessionController::imuStatusSummary() const {
         }
         return host_imu_.isRunning() ? ("MANUAL -> " + host_imu_.statusSummary()) : ("MANUAL -> " + sensor_toggles_.imu_source_id);
     }
-    // AUTO (Best) priority readout: Inertial Sense (120) > Airy (100) > Orbbec 336L (85) > Host (65)
+    // AUTO (Best) priority readout: Inertial Sense (120) > Airy (100) > VITURE (90) > Orbbec 336L (85) > Host (65)
     if (inertial_sense_.isStreamingLive()) {
         return "AUTO -> Inertial Sense uINS-3/IMX-5 (Prio 120)";
     }
@@ -594,9 +705,11 @@ std::string DesktopSessionController::imuStatusSummary() const {
         return "AUTO -> Airy 200Hz IMU (Prio 100)";
     }
     if (host_imu_.isRunning() && host_imu_.samplesDelivered() > 0) {
-        return "AUTO -> " + host_imu_.statusSummary() + " (Prio 85)";
+        const std::string hs = host_imu_.statusSummary();
+        const int prio = (hs.find("VITURE") != std::string::npos) ? 90 : 85;
+        return "AUTO -> " + hs + " (Prio " + std::to_string(prio) + ")";
     }
-    return "AUTO (uINS-3/IMX-5 > Airy > 336L > Host)";
+    return "AUTO (uINS-3/IMX-5 > Airy > VITURE > 336L > Host)";
 }
 
 slam::AgnosticSlamStatus DesktopSessionController::currentAgnosticStatus() const {
@@ -647,6 +760,12 @@ bool DesktopSessionController::startScanning() {
     const bool use_rgb   = (sensor_toggles_.rgb_mode != SensorSelectionMode::DISABLED_NONE);
     const bool use_depth = (sensor_toggles_.depth_mode != SensorSelectionMode::DISABLED_NONE) &&
                            (sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_MONOCULAR);
+    const bool force_viture_depth =
+        use_depth && (sensor_toggles_.depth_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
+                      sensor_toggles_.depth_source_id == "viture_carina_stereo_depth");
+    const bool use_viture_stereo =
+        use_depth && (force_viture_depth ||
+                      (sensor_toggles_.depth_mode == SensorSelectionMode::AUTO && host_imu_.hasVitureStereoDepth()));
     const bool use_inertial_sense = (sensor_toggles_.imu_mode == SensorSelectionMode::AUTO) ||
                                     (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
                                      sensor_toggles_.imu_source_id == "inertial_sense_imu") ||
@@ -654,7 +773,8 @@ bool DesktopSessionController::startScanning() {
     const bool use_host_imu = (sensor_toggles_.imu_mode == SensorSelectionMode::AUTO) ||
                               (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
                                sensor_toggles_.imu_source_id != "airy_imu" &&
-                               sensor_toggles_.imu_source_id != "inertial_sense_imu");
+                               sensor_toggles_.imu_source_id != "inertial_sense_imu") ||
+                              use_viture_stereo;
 
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -673,25 +793,44 @@ bool DesktopSessionController::startScanning() {
         last_loop_kf_id_ = 0;
         has_prev_odom_pos_ = false;
         universal_seq_id_ = 0;
+        applied_depth_rig_fallback_ = false;
+        last_depth_arrival_sec_ = 0.0;
         // Give LiDAR a 2.5s startup window so Depth/Mono fallback never fires before first UDP sweep!
         last_lidar_arrival_sec_ = use_lidar ? steadyNowSec() : 0.0;
         if (use_lidar) {
             if (factory_calib_.valid) {
                 agnostic_engine_.coreEngine().setFactoryCalibration(factory_calib_);
             }
+            agnostic_engine_.setExtrinsicCalibration(calib_profile_);
         } else {
-            // CRITICAL: Never apply Airy's 45-deg T_imu_lidar tilt to 336L Depth or Webcam!
+            // CRITICAL: Never apply Airy's 90-deg T_imu_lidar tilt to 336L / VITURE Depth or Webcam!
+            // When using VITURE RGB-aligned stereo depth, apply the measured -14.93 deg pitch between
+            // the Central RGB optical axis and the Carina IMU brow bar so gravity aligns horizontally.
             auto rgbd_rig = sensors::GenericSensorRigConfig::presetAppleArkitDepth();
-            rgbd_rig.T_imu_lidar = math::SE3d::Identity();
+            if (use_viture_stereo &&
+                (active_universal_profile_id_ == "viture_luma_ultra_xr" || force_viture_depth ||
+                 sensor_toggles_.depth_source_id != "orbbec_336l_depth")) {
+                rgbd_rig.T_imu_lidar = math::SE3d(
+                    math::SO3d::exp(math::Vec3d(0.0, -14.93 * math::kDegToRad, 0.0)),
+                    math::Vec3d(0.0, 0.0, 0.0));
+            } else {
+                rgbd_rig.T_imu_lidar = math::SE3d::Identity();
+            }
             agnostic_engine_.setSensorRigConfig(rgbd_rig);
+            // Depth frames are ALREADY colorized 1:1 with RGB inside LidarAnchoredDepthAligner::backProjectToPointCloud!
+            // Disable Airy-LiDAR re-projection colorization so ScanAR V4's 45-deg Airy T_cam_lidar NEVER overwrites RGB-D colors!
+            auto depth_ext = calib_profile_;
+            depth_ext.verified = false;
+            agnostic_engine_.setExtrinsicCalibration(depth_ext);
+            applied_depth_rig_fallback_ = true;
         }
-        agnostic_engine_.setExtrinsicCalibration(calib_profile_);
         agnostic_engine_.coreEngine().setVisualFusionEnabled(false);
         synchronizer_.setCalibratedCameraTimeOffset(calib_profile_.camera_time_offset_sec);
     }
     {
         std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
         standalone_rgb_queue_.clear();
+        latest_standalone_rgb_.reset();
         standalone_depth_queue_.clear();
         standalone_imu_queue_.clear();
     }
@@ -704,14 +843,20 @@ bool DesktopSessionController::startScanning() {
     if (use_rgb) {
         camera_.start(30);
     }
-    if (use_depth) {
+    if (use_depth && !force_viture_depth) {
         depth_capture_.start();
     }
     if (use_inertial_sense) {
         inertial_sense_.start();
     }
     if (use_host_imu) {
-        host_imu_.start(sensor_toggles_.imu_source_id);
+        const std::string imu_pref =
+            (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
+             sensor_toggles_.imu_source_id != "airy_imu" &&
+             sensor_toggles_.imu_source_id != "inertial_sense_imu")
+            ? sensor_toggles_.imu_source_id
+            : (use_viture_stereo ? std::string("viture_xr_imu") : std::string());
+        host_imu_.start(imu_pref);
     }
 
     // Start any enabled auxiliary LiDARs (Multi-LiDAR fusion) and auxiliary RGB cameras (Multi-Camera 360 colorization)
@@ -835,33 +980,65 @@ void DesktopSessionController::slamWorkerLoop() {
             }
             have_bundle = true;
         } else if ((steadyNowSec() - last_lidar_arrival_sec_) > 2.5) {
-            // Sensor-agnostic fallback: run Depth-only (336L) or Monocular-only (Surface webcam / USB cam),
-            // automatically attaching Host/PC IMU samples when IMU is enabled!
-            std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
-            if (!standalone_depth_queue_.empty()) {
-                u_bundle.sequence_id = ++universal_seq_id_;
-                u_bundle.depth_frame = standalone_depth_queue_.front();
-                u_bundle.timestamp_sec = u_bundle.depth_frame->timestamp_sec;
-                standalone_depth_queue_.pop_front();
-                if (!standalone_rgb_queue_.empty()) {
-                    u_bundle.rgb_frame = standalone_rgb_queue_.back();
+            // Sensor-agnostic fallback: run Depth-only (336L / VITURE Stereo) or Monocular-only,
+            // automatically attaching Host/VITURE/336L IMU samples when IMU is enabled!
+            const double now_s = steadyNowSec();
+            const bool depth_sensor_active =
+                (sensor_toggles_.depth_mode != SensorSelectionMode::DISABLED_NONE) &&
+                (sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_MONOCULAR) &&
+                (depth_capture_.isRunning() || host_imu_.isStereoDepthActive() ||
+                 (last_depth_arrival_sec_ > 0.0 && (now_s - last_depth_arrival_sec_) < 1.5));
+
+            bool entered_depth_fallback = false;
+            {
+                std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
+                if (!standalone_depth_queue_.empty()) {
+                    u_bundle.sequence_id = ++universal_seq_id_;
+                    u_bundle.depth_frame = standalone_depth_queue_.front();
+                    u_bundle.timestamp_sec = u_bundle.depth_frame->timestamp_sec;
+                    standalone_depth_queue_.pop_front();
+                    // Always pair with the freshest Central RGB frame (within 0.5 s) for 100% colorization
+                    if (latest_standalone_rgb_.has_value() &&
+                        std::abs(u_bundle.timestamp_sec - latest_standalone_rgb_->timestamp_sec) < 0.50) {
+                        u_bundle.rgb_frame = latest_standalone_rgb_;
+                    }
                     standalone_rgb_queue_.clear();
+                    if (sensor_toggles_.imu_mode != SensorSelectionMode::DISABLED_NONE && !standalone_imu_queue_.empty()) {
+                        u_bundle.imu_measurements.assign(standalone_imu_queue_.begin(), standalone_imu_queue_.end());
+                        standalone_imu_queue_.clear();
+                    }
+                    have_bundle = true;
+                    entered_depth_fallback = true;
+                } else if (!depth_sensor_active && !standalone_rgb_queue_.empty()) {
+                    // Only enter Monocular LK fallback when NO depth sensor is streaming (never between 10Hz depth frames!)
+                    u_bundle.sequence_id = ++universal_seq_id_;
+                    u_bundle.rgb_frame = standalone_rgb_queue_.front();
+                    u_bundle.timestamp_sec = u_bundle.rgb_frame->timestamp_sec;
+                    standalone_rgb_queue_.pop_front();
+                    if (sensor_toggles_.imu_mode != SensorSelectionMode::DISABLED_NONE && !standalone_imu_queue_.empty()) {
+                        u_bundle.imu_measurements.assign(standalone_imu_queue_.begin(), standalone_imu_queue_.end());
+                        standalone_imu_queue_.clear();
+                    }
+                    have_bundle = true;
                 }
-                if (sensor_toggles_.imu_mode != SensorSelectionMode::DISABLED_NONE && !standalone_imu_queue_.empty()) {
-                    u_bundle.imu_measurements.assign(standalone_imu_queue_.begin(), standalone_imu_queue_.end());
-                    standalone_imu_queue_.clear();
+            }
+            if (entered_depth_fallback && !applied_depth_rig_fallback_) {
+                std::lock_guard<std::mutex> slk(state_mutex_);
+                if (agnostic_engine_.getAgnosticStatus().frames_processed == 0) {
+                    auto rgbd_rig = sensors::GenericSensorRigConfig::presetAppleArkitDepth();
+                    if (host_imu_.depthFramesDelivered() > 0 && depth_capture_.framesDelivered() == 0) {
+                        rgbd_rig.T_imu_lidar = math::SE3d(
+                            math::SO3d::exp(math::Vec3d(0.0, -14.93 * math::kDegToRad, 0.0)),
+                            math::Vec3d(0.0, 0.0, 0.0));
+                    } else {
+                        rgbd_rig.T_imu_lidar = math::SE3d::Identity();
+                    }
+                    agnostic_engine_.setSensorRigConfig(rgbd_rig);
+                    auto depth_ext = calib_profile_;
+                    depth_ext.verified = false;
+                    agnostic_engine_.setExtrinsicCalibration(depth_ext);
                 }
-                have_bundle = true;
-            } else if (!standalone_rgb_queue_.empty()) {
-                u_bundle.sequence_id = ++universal_seq_id_;
-                u_bundle.rgb_frame = standalone_rgb_queue_.front();
-                u_bundle.timestamp_sec = u_bundle.rgb_frame->timestamp_sec;
-                standalone_rgb_queue_.pop_front();
-                if (sensor_toggles_.imu_mode != SensorSelectionMode::DISABLED_NONE && !standalone_imu_queue_.empty()) {
-                    u_bundle.imu_measurements.assign(standalone_imu_queue_.begin(), standalone_imu_queue_.end());
-                    standalone_imu_queue_.clear();
-                }
-                have_bundle = true;
+                applied_depth_rig_fallback_ = true;
             }
         }
 
@@ -1001,46 +1178,62 @@ void DesktopSessionController::slamWorkerLoop() {
 
 bool DesktopSessionController::saveAndRefineSession() {
     stopScanning();
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    for (auto& sm : pose_graph_.getMutableSubmaps()) {
-        if (sm.local_points.empty()) project_store_.loadSubmapFromDisk(sm);
-    }
-    if (!pose_graph_.getSubmaps().empty()) {
-        pose_graph_.optimizeGlobalPoseGraph(40);
-        processing::CleanupConfig cfg;
-        std::vector<core::LidarPointXYZIRT> cleaned;
-        last_cleanup_stats_ = processing::PointCloudCleanup::runPostScanPipeline(
-            pose_graph_.getSubmaps(), cleaned, cfg);
-        if (last_cleanup_stats_.floor_leveled) {
-            const math::SE3d& T_lvl = last_cleanup_stats_.T_level_world;
-            for (auto& sm : pose_graph_.getMutableSubmaps()) {
-                sm.T_world_keyframe = T_lvl * sm.T_world_keyframe;
-            }
+    bool ok = false;
+    bool has_cloud_to_export = false;
+    std::string export_dir;
+    std::string export_base;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        for (auto& sm : pose_graph_.getMutableSubmaps()) {
+            if (sm.local_points.empty()) project_store_.loadSubmapFromDisk(sm);
         }
-        if (!cleaned.empty()) {
-            // Preserve sparse monocular/visual clouds if LiDAR-tuned SOR over-pruned them
-            if (cached_global_cloud_.size() >= 25000 || cleaned.size() >= cached_global_cloud_.size() / 2) {
-                cached_global_cloud_ = std::move(cleaned);
+        if (!pose_graph_.getSubmaps().empty()) {
+            pose_graph_.optimizeGlobalPoseGraph(40);
+            processing::CleanupConfig cfg;
+            std::vector<core::LidarPointXYZIRT> cleaned;
+            last_cleanup_stats_ = processing::PointCloudCleanup::runPostScanPipeline(
+                pose_graph_.getSubmaps(), cleaned, cfg);
+            if (last_cleanup_stats_.floor_leveled) {
+                const math::SE3d& T_lvl = last_cleanup_stats_.T_level_world;
+                for (auto& sm : pose_graph_.getMutableSubmaps()) {
+                    sm.T_world_keyframe = T_lvl * sm.T_world_keyframe;
+                }
             }
+            if (!cleaned.empty()) {
+                // Preserve sparse monocular/visual clouds if LiDAR-tuned SOR over-pruned them
+                if (cached_global_cloud_.size() >= 25000 || cleaned.size() >= cached_global_cloud_.size() / 2) {
+                    cached_global_cloud_ = std::move(cleaned);
+                }
+            }
+            latest_floor_plan_ = quality::QualityMonitor::generateLiveFloorPlan(
+                cached_global_cloud_, pose_graph_.getSubmaps(), pose_graph_.getFactors(), 0.08);
         }
-        latest_floor_plan_ = quality::QualityMonitor::generateLiveFloorPlan(
-            cached_global_cloud_, pose_graph_.getSubmaps(), pose_graph_.getFactors(), 0.08);
+        std::vector<storage::PoiPhotoRecord> empty_pois;
+        ok = project_store_.saveProjectSession(calib_profile_, pose_graph_.getSubmaps(), pose_graph_.getFactors(), empty_pois);
+        if (!cached_global_cloud_.empty() && !active_scan_dir_.empty()) {
+            export_dir = active_scan_dir_;
+            export_base = active_scan_id_.empty() ? ("scan_" + timestampStamp()) : active_scan_id_;
+            has_cloud_to_export = true;
+            exporters::PointCloudExporter::exportToPly(
+                (fs::path(export_dir) / (export_base + ".ply")).string(), cached_global_cloud_, true);
+            // Default native 3D Gaussian Splatting (AV Splat) export alongside every saved scan!
+            fs::path splat_dir = fs::path(export_dir) / "av_splat";
+            std::error_code ec;
+            fs::create_directories(splat_dir, ec);
+            exporters::PointCloudExporter::exportAvSplatPackage(
+                splat_dir.string(), export_base, cached_global_cloud_, pose_graph_.getSubmaps(),
+                core::DeviceProfileRegistry::instance().activeProfile().default_intrinsics);
+        }
+        current_scan_used_ = true;
     }
-    std::vector<storage::PoiPhotoRecord> empty_pois;
-    bool ok = project_store_.saveProjectSession(calib_profile_, pose_graph_.getSubmaps(), pose_graph_.getFactors(), empty_pois);
-    if (!cached_global_cloud_.empty() && !active_scan_dir_.empty()) {
-        std::string base = active_scan_id_.empty() ? ("scan_" + timestampStamp()) : active_scan_id_;
-        exporters::PointCloudExporter::exportToPly(
-            (fs::path(active_scan_dir_) / (base + ".ply")).string(), cached_global_cloud_, true);
-        // Default native 3D Gaussian Splatting (AV Splat) export alongside every saved scan!
-        fs::path splat_dir = fs::path(active_scan_dir_) / "av_splat";
-        std::error_code ec;
-        fs::create_directories(splat_dir, ec);
-        exporters::PointCloudExporter::exportAvSplatPackage(
-            splat_dir.string(), base, cached_global_cloud_, pose_graph_.getSubmaps(),
-            core::DeviceProfileRegistry::instance().activeProfile().default_intrinsics);
+
+    // Complete AV ScanAR / AV Showcase / AV Structure ecosystem deliverable set on every save:
+    // .pcd, .e57, av_walkthrough_bundle.json, cache/lod0.bin, floors/*_keyplan.png, panos/st_*.png
+    if (has_cloud_to_export) {
+        exportPcd((fs::path(export_dir) / (export_base + ".pcd")).string());
+        exportE57((fs::path(export_dir) / (export_base + ".e57")).string());
+        exportSpatialBundle(export_dir);
     }
-    current_scan_used_ = true;
     return ok;
 }
 
@@ -1527,16 +1720,28 @@ SmartOptimizeRecommendation DesktopSessionController::computeOptimalSensorRecomm
 
     auto hw = hw_manager_.detectedDevices();
     bool has_lidar = false, has_depth = false, has_rgb = false;
+    std::string depth_label = "Depth Camera (Orbbec Gemini 336L)";
     for (const auto& d : hw) {
         if (d.matched_registry) {
             if (d.registry_entry.capabilities & slam::SENSOR_LIDAR) has_lidar = true;
-            if (d.registry_entry.capabilities & slam::SENSOR_DEPTH_CAMERA) has_depth = true;
+            if (d.registry_entry.capabilities & slam::SENSOR_DEPTH_CAMERA) {
+                has_depth = true;
+                if (d.registry_entry.device_id.find("viture") != std::string::npos) {
+                    depth_label = "Stereo Depth (VITURE Luma Ultra XR 136mm)";
+                } else {
+                    depth_label = "Depth Camera (" + d.registry_entry.display_name + ")";
+                }
+            }
             if (d.registry_entry.capabilities & slam::SENSOR_RGB_CAMERA) has_rgb = true;
         }
     }
+    if (!has_depth && host_imu_.hasVitureStereoDepth()) {
+        has_depth = true;
+        depth_label = "Stereo Depth (VITURE Luma Ultra XR 136mm)";
+    }
 
     if (lidar_allowed && has_lidar)      rec.recommended_primary = "LiDAR (RoboSense Airy)";
-    else if (depth_allowed && has_depth) rec.recommended_primary = "Depth Camera (Orbbec Gemini 336L)";
+    else if (depth_allowed && has_depth) rec.recommended_primary = depth_label;
     else if (rgb_allowed && has_rgb)     rec.recommended_primary = "Monocular RGB Camera";
     else                                 rec.recommended_primary = "None Enabled";
 
@@ -1577,6 +1782,7 @@ SmartOptimizeRecommendation DesktopSessionController::applySmartSensorOptimizati
         sensor_toggles_.rgb_device_name.clear();
         camera_.setExactCameraNameOverride("");
         sensor_toggles_.depth_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.depth_source_id.clear();
         sensor_toggles_.imu_mode = SensorSelectionMode::AUTO;
         sensor_toggles_.imu_source_id.clear();
         sensor_toggles_.gnss_mode = SensorSelectionMode::AUTO;
