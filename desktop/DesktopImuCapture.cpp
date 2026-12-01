@@ -173,28 +173,29 @@ std::string getLinuxExeDir() {
 #endif
 
 // Zero-dependency pure C++17 stereo depth engine for VITURE Luma Ultra XR (VID 35CA:1104).
-// Consumes the Carina SDK monochrome 640x480 temple tracking pair (l0 = cam0 Left, r0 = cam1 Right),
-// rectifies via factory EEPROM FOV-distortion + level Bouguet rectification (B = 135.82 mm),
-// computes separable 7x7 ZSAD disparity with uniqueness + Left-Right consistency + subpixel refinement,
-// and 3D-warps the metric depth map into the physically separated Central RGB camera's pinhole frame
-// (t_rgb_rectL = -67.91 mm X, RotX(-14.93 deg), f_rgb = 262.5 px @ 320x240) so RGB colorization aligns 1:1.
+// Pipeline:
+//  1) Factory EEPROM FOV-distortion + level Bouguet rectification (B = 135.82 mm, f_rect = 200 px @ 320x240)
+//  2) 3x3 Gaussian pre-denoise + 5x5 Census Transform (24-bit Hamming cost, illumination/vignetting invariant)
+//  3) 3x3 box cost aggregation + 4-path edge-aware Semi-Global Matching (SGM: L->R, R->L, T->B, B->T)
+//  4) Left-Right consistency (|dL-dR|<=1) + uniqueness margin + parabolic subpixel refinement
+//  5) Connected-component speckle removal (< 55 px) + flying-pixel discontinuity filter
+//  6) 3D metric reprojection [0.45..3.60 m] into the separated Central RGB camera (f_rgb = 262.5 @ 320x240)
 class VitureCarinaStereoDepth {
 public:
     static constexpr int kSrcW = 640;
     static constexpr int kSrcH = 480;
     static constexpr int kW = 320;
     static constexpr int kH = 240;
-    static constexpr float kFRect = 150.0f;
+    static constexpr float kFRect = 200.0f;
     static constexpr float kCxRect = 160.0f;
     static constexpr float kCyRect = 120.0f;
     static constexpr float kBaselineM = 0.135822f;
-    static constexpr float kFocalBaseline = kFRect * kBaselineM;  // 20.3733 m*px
-    static constexpr int kMinDisp = 4;
-    static constexpr int kMaxDisp = 58;
-    static constexpr int kNumDisp = kMaxDisp - kMinDisp + 1;      // 55 disparities -> [0.35..5.09 m]
-    static constexpr int kRad = 3;                                // 7x7 ZSAD window
+    static constexpr float kFocalBaseline = kFRect * kBaselineM;  // 27.1644 m*px (+33% sharper than f=150)
+    static constexpr int kMinDisp = 7;
+    static constexpr int kMaxDisp = 62;
+    static constexpr int kNumDisp = kMaxDisp - kMinDisp + 1;      // 56 disparities -> [0.44..3.88 m]
 
-    // Measured Central RGB pinhole intrinsics at 320x240 (0.820 * W, 62.7 deg HFOV)
+    // Measured Central RGB pinhole intrinsics at 320x240 (0.8203 * W, 62.7 deg HFOV)
     static constexpr float kFRgb = 262.5f;
     static constexpr float kCxRgb = 160.0f;
     static constexpr float kCyRgb = 120.0f;
@@ -222,17 +223,21 @@ public:
         const size_t n = static_cast<size_t>(kW * kH);
         rect_l_.resize(n);
         rect_r_.resize(n);
-        zm_l_.resize(n);
-        zm_r_.resize(n);
-        tex_l_.resize(n);
-        tmp_i32_.resize(n);
-        hsum_u16_.resize(n);
-        cost_vol_.resize(static_cast<size_t>(kNumDisp) * n);
+        blur_l_.resize(n);
+        blur_r_.resize(n);
+        census_l_.resize(n);
+        census_r_.resize(n);
+        raw_cost_.resize(n * static_cast<size_t>(kNumDisp));
+        data_cost_.resize(n * static_cast<size_t>(kNumDisp));
+        agg_cost_.resize(n * static_cast<size_t>(kNumDisp));
         best_r_cost_.resize(n);
         best_r_disp_.resize(n);
         disp_raw_.resize(n);
         conf_raw_.resize(n);
-        disp_med_.resize(n);
+        disp_clean_.resize(n);
+        speckle_vis_.resize(n);
+        speckle_q_.reserve(n);
+        speckle_comp_.reserve(4096);
     }
 
     size_t computeDepthFrame(const uint8_t* raw_l0, const uint8_t* raw_r0,
@@ -241,158 +246,268 @@ public:
         if (!raw_l0 || !raw_r0) return 0;
         const size_t n = static_cast<size_t>(kW * kH);
 
-        // 1. Rectify monochrome fisheye l0 (Left) & r0 (Right) to 320x240 level epipolar images
+        // 1. Rectify monochrome fisheye l0 (Left) & r0 (Right) to 320x240 level epipolar images (f_rect = 200)
         remapBilinear(raw_l0, lut_l_, rect_l_);
         remapBilinear(raw_r0, lut_r_, rect_r_);
 
-        // 2. Adaptive low-light contrast stretch (2nd..98th percentile -> 0..255) so dim rooms match cleanly
+        // 2. Adaptive contrast stretch + 3x3 Gaussian denoise to suppress dim-room CMOS shot noise
         adaptiveContrastStretch(rect_l_);
         adaptiveContrastStretch(rect_r_);
+        gaussianBlur3x3(rect_l_, blur_l_);
+        gaussianBlur3x3(rect_r_, blur_r_);
 
-        // 3. Separable 7x7 box mean & local texture energy for illumination-invariant ZSAD
-        computeZeroMeanAndTexture(rect_l_, zm_l_, &tex_l_);
-        computeZeroMeanAndTexture(rect_r_, zm_r_, nullptr);
+        // 3. 5x5 Census Transform (24-bit descriptor, invariant to Left/Right vignetting & gain mismatch)
+        computeCensus5x5(blur_l_, census_l_);
+        computeCensus5x5(blur_r_, census_r_);
 
-        // 4. Separable 7x7 ZSAD cost volume over d in [kMinDisp..kMaxDisp] + Right-view WTA for L-R check
-        std::fill(best_r_cost_.begin(), best_r_cost_.end(), uint16_t{65535});
-        std::fill(best_r_disp_.begin(), best_r_disp_.end(), uint8_t{0});
-
-        for (int d_idx = 0; d_idx < kNumDisp; ++d_idx) {
-            const int d = kMinDisp + d_idx;
-            uint16_t* cost_slice = cost_vol_.data() + static_cast<size_t>(d_idx) * n;
-            std::fill(cost_slice, cost_slice + n, uint16_t{65535});
-
-            // Horizontal 7-tap sliding sum of |zm_l(x,y) - zm_r(x-d,y)|
-            for (int y = 0; y < kH; ++y) {
-                const int16_t* row_l = zm_l_.data() + y * kW;
-                const int16_t* row_r = zm_r_.data() + y * kW;
-                uint16_t* hrow = hsum_u16_.data() + y * kW;
-                const int x_start = d + kRad;
-                const int x_end = kW - 1 - kRad;
-                if (x_start > x_end) continue;
-
-                int acc = 0;
-                for (int k = -kRad; k <= kRad; ++k) {
-                    acc += std::abs(static_cast<int>(row_l[x_start + k]) - static_cast<int>(row_r[x_start + k - d]));
-                }
-                hrow[x_start] = static_cast<uint16_t>(acc);
-                for (int x = x_start + 1; x <= x_end; ++x) {
-                    acc += std::abs(static_cast<int>(row_l[x + kRad]) - static_cast<int>(row_r[x + kRad - d]));
-                    acc -= std::abs(static_cast<int>(row_l[x - kRad - 1]) - static_cast<int>(row_r[x - kRad - 1 - d]));
-                    hrow[x] = static_cast<uint16_t>(acc);
+        // 4. Pixel-major [y][x][d] Census Hamming cost + 3x3 box aggregation -> data_cost_ [0..216]
+        std::fill(raw_cost_.begin(), raw_cost_.end(), uint8_t{24});
+        for (int y = 2; y < kH - 2; ++y) {
+            const uint32_t* cl_row = census_l_.data() + y * kW;
+            const uint32_t* cr_row = census_r_.data() + y * kW;
+            for (int x = kMinDisp + 2; x < kW - 2; ++x) {
+                uint8_t* dst = raw_cost_.data() + static_cast<size_t>(y * kW + x) * kNumDisp;
+                const uint32_t cl = cl_row[x];
+                const int max_di = std::min(kNumDisp - 1, x - 2 - kMinDisp);
+                for (int di = 0; di <= max_di; ++di) {
+                    const uint32_t xr = cl ^ cr_row[x - (kMinDisp + di)];
+                    dst[di] = static_cast<uint8_t>(popcnt32(xr));
                 }
             }
+        }
 
-            // Vertical 7-tap sliding sum -> cost_slice & simultaneous Right-view min update
-            const int x_start = d + kRad;
-            const int x_end = kW - 1 - kRad;
-            for (int x = x_start; x <= x_end; ++x) {
-                int acc = 0;
-                for (int y = 0; y <= 2 * kRad; ++y) {
-                    acc += hsum_u16_[static_cast<size_t>(y * kW + x)];
+        std::fill(data_cost_.begin(), data_cost_.end(), uint8_t{216});
+        for (int y = 3; y < kH - 3; ++y) {
+            for (int x = kMinDisp + 3; x < kW - 3; ++x) {
+                uint8_t* dst = data_cost_.data() + static_cast<size_t>(y * kW + x) * kNumDisp;
+                const uint8_t* r0 = raw_cost_.data() + static_cast<size_t>((y - 1) * kW + (x - 1)) * kNumDisp;
+                const uint8_t* r1 = raw_cost_.data() + static_cast<size_t>((y    ) * kW + (x - 1)) * kNumDisp;
+                const uint8_t* r2 = raw_cost_.data() + static_cast<size_t>((y + 1) * kW + (x - 1)) * kNumDisp;
+                for (int di = 0; di < kNumDisp; ++di) {
+                    const int s =
+                        r0[di] + r0[di + kNumDisp] + r0[di + 2 * kNumDisp] +
+                        r1[di] + r1[di + kNumDisp] + r1[di + 2 * kNumDisp] +
+                        r2[di] + r2[di + kNumDisp] + r2[di + 2 * kNumDisp];
+                    dst[di] = static_cast<uint8_t>(std::min(216, s));
                 }
-                for (int y = kRad; y < kH - kRad; ++y) {
-                    if (y > kRad) {
-                        acc += hsum_u16_[static_cast<size_t>((y + kRad) * kW + x)];
-                        acc -= hsum_u16_[static_cast<size_t>((y - kRad - 1) * kW + x)];
+            }
+        }
+
+        // 5. 4-Path Edge-Aware Semi-Global Matching (L->R, R->L, T->B, B->T)
+        //    Turns noisy passive stereo patches into smooth, flat architectural walls & furniture!
+        std::fill(agg_cost_.begin(), agg_cost_.end(), uint16_t{0});
+        constexpr int kP1 = 24;
+        auto runSgmLine = [&](int x0, int y0, int dx, int dy, int len) {
+            uint16_t prev[kNumDisp];
+            uint16_t curr[kNumDisp];
+            int prev_min = 0;
+            uint8_t prev_img = blur_l_[static_cast<size_t>(y0 * kW + x0)];
+            for (int step = 0; step < len; ++step) {
+                const int x = x0 + step * dx;
+                const int y = y0 + step * dy;
+                const size_t pix = static_cast<size_t>(y * kW + x);
+                const uint8_t* c_ptr = data_cost_.data() + pix * kNumDisp;
+                uint16_t* a_ptr = agg_cost_.data() + pix * kNumDisp;
+                const uint8_t cur_img = blur_l_[pix];
+                if (step == 0) {
+                    prev_min = 65535;
+                    for (int di = 0; di < kNumDisp; ++di) {
+                        prev[di] = c_ptr[di];
+                        a_ptr[di] = static_cast<uint16_t>(a_ptr[di] + prev[di]);
+                        if (prev[di] < prev_min) prev_min = prev[di];
                     }
-                    const uint16_t c = static_cast<uint16_t>(std::min(acc, 65534));
-                    const size_t idx_l = static_cast<size_t>(y * kW + x);
-                    cost_slice[idx_l] = c;
-                    const size_t idx_r = static_cast<size_t>(y * kW + (x - d));
-                    if (c < best_r_cost_[idx_r]) {
-                        best_r_cost_[idx_r] = c;
-                        best_r_disp_[idx_r] = static_cast<uint8_t>(d);
+                } else {
+                    const int grad = std::abs(static_cast<int>(cur_img) - static_cast<int>(prev_img));
+                    const int p2 = std::max(44, 128 - 2 * grad);
+                    const int jump_cost = prev_min + p2;
+                    int cur_min = 65535;
+                    for (int di = 0; di < kNumDisp; ++di) {
+                        int best = prev[di];
+                        if (di > 0) {
+                            int v = static_cast<int>(prev[di - 1]) + kP1;
+                            if (v < best) best = v;
+                        }
+                        if (di + 1 < kNumDisp) {
+                            int v = static_cast<int>(prev[di + 1]) + kP1;
+                            if (v < best) best = v;
+                        }
+                        if (jump_cost < best) best = jump_cost;
+                        const int val = static_cast<int>(c_ptr[di]) + best - prev_min;
+                        curr[di] = static_cast<uint16_t>(val);
+                        a_ptr[di] = static_cast<uint16_t>(a_ptr[di] + val);
+                        if (val < cur_min) cur_min = val;
+                    }
+                    std::memcpy(prev, curr, sizeof(prev));
+                    prev_min = cur_min;
+                }
+                prev_img = cur_img;
+            }
+        };
+
+        for (int y = 3; y < kH - 3; ++y) {
+            runSgmLine(3, y, +1, 0, kW - 6);
+            runSgmLine(kW - 4, y, -1, 0, kW - 6);
+        }
+        for (int x = 3; x < kW - 3; ++x) {
+            runSgmLine(x, 3, 0, +1, kH - 6);
+            runSgmLine(x, kH - 4, 0, -1, kH - 6);
+        }
+
+        // 6. Right-view WTA on SGM aggregated cost volume for strict Left-Right consistency
+        std::fill(best_r_cost_.begin(), best_r_cost_.end(), uint16_t{65535});
+        std::fill(best_r_disp_.begin(), best_r_disp_.end(), uint8_t{0});
+        for (int y = 4; y < kH - 4; ++y) {
+            for (int x = kMinDisp + 4; x < kW - 4; ++x) {
+                const size_t pix = static_cast<size_t>(y * kW + x);
+                const uint16_t* a_ptr = agg_cost_.data() + pix * kNumDisp;
+                const int max_di = std::min(kNumDisp - 1, x - 4 - kMinDisp);
+                for (int di = 0; di <= max_di; ++di) {
+                    const uint16_t c = a_ptr[di];
+                    const int xr = x - (kMinDisp + di);
+                    const size_t ridx = static_cast<size_t>(y * kW + xr);
+                    if (c < best_r_cost_[ridx]) {
+                        best_r_cost_[ridx] = c;
+                        best_r_disp_[ridx] = static_cast<uint8_t>(kMinDisp + di);
                     }
                 }
             }
         }
 
-        // 5. Left WTA + texture gate + uniqueness ratio + Left-Right consistency + parabolic subpixel
+        // 7. Left WTA + Uniqueness + Left-Right Consistency (|dL - dR| <= 1) + Parabolic Subpixel
         std::fill(disp_raw_.begin(), disp_raw_.end(), 0.0f);
         std::fill(conf_raw_.begin(), conf_raw_.end(), 0.0f);
-
-        for (int y = kRad + 1; y < kH - kRad - 1; ++y) {
-            for (int x = kMinDisp + kRad + 1; x < kW - kRad - 1; ++x) {
+        for (int y = 4; y < kH - 4; ++y) {
+            for (int x = kMinDisp + 4; x < kW - 4; ++x) {
                 const size_t idx = static_cast<size_t>(y * kW + x);
-                if (!lut_l_[idx].valid || tex_l_[idx] < 3) continue;
+                if (!lut_l_[idx].valid) continue;
+                const int max_di = std::min(kNumDisp - 1, x - 4 - kMinDisp);
+                if (max_di < 3) continue;
 
-                const int max_d_here = std::min(kMaxDisp, x - kRad);
-                const int max_di = max_d_here - kMinDisp;
-                if (max_di < 2) continue;
-
+                const uint16_t* a_ptr = agg_cost_.data() + idx * kNumDisp;
                 uint16_t best_c = 65535;
                 int best_di = -1;
                 for (int di = 0; di <= max_di; ++di) {
-                    uint16_t c = cost_vol_[static_cast<size_t>(di) * n + idx];
-                    if (c < best_c) {
-                        best_c = c;
+                    if (a_ptr[di] < best_c) {
+                        best_c = a_ptr[di];
                         best_di = di;
                     }
                 }
-                if (best_di < 0 || best_c >= 49 * 72) continue;
+                if (best_di < 0 || best_c > 560) continue;
 
-                // Uniqueness margin check against all disparities |d - best_d| >= 2
+                // Uniqueness margin check for |d - best_d| >= 2
                 uint16_t second_c = 65535;
                 for (int di = 0; di <= max_di; ++di) {
                     if (std::abs(di - best_di) < 2) continue;
-                    uint16_t c = cost_vol_[static_cast<size_t>(di) * n + idx];
-                    if (c < second_c) second_c = c;
+                    if (a_ptr[di] < second_c) second_c = a_ptr[di];
                 }
-                if (second_c < 65535 && static_cast<int>(best_c) * 100 > static_cast<int>(second_c) * 94) {
+                if (second_c < 65535 && static_cast<int>(best_c) * 100 > static_cast<int>(second_c) * 92) {
                     continue;
                 }
 
-                // Left-Right consistency check (|dL - dR| <= 2 tolerates slanted walls while rejecting occlusions)
+                // Strict Left-Right consistency (|dL - dR| <= 1)
                 const int best_d = kMinDisp + best_di;
-                const size_t idx_r = static_cast<size_t>(y * kW + (x - best_d));
-                if (std::abs(static_cast<int>(best_r_disp_[idx_r]) - best_d) > 2) continue;
+                const size_t ridx = static_cast<size_t>(y * kW + (x - best_d));
+                if (std::abs(static_cast<int>(best_r_disp_[ridx]) - best_d) > 1) continue;
 
-                // Parabolic subpixel disparity refinement
                 float d_sub = static_cast<float>(best_d);
                 if (best_di > 0 && best_di < max_di) {
-                    const float c_prev = static_cast<float>(cost_vol_[static_cast<size_t>(best_di - 1) * n + idx]);
+                    const float c_prev = static_cast<float>(a_ptr[best_di - 1]);
                     const float c_curr = static_cast<float>(best_c);
-                    const float c_next = static_cast<float>(cost_vol_[static_cast<size_t>(best_di + 1) * n + idx]);
+                    const float c_next = static_cast<float>(a_ptr[best_di + 1]);
                     const float denom = 2.0f * (c_prev - 2.0f * c_curr + c_next);
                     if (denom > 1.0f) {
-                        const float delta = std::clamp((c_prev - c_next) / denom, -0.5f, 0.5f);
-                        d_sub += delta;
+                        d_sub += std::clamp((c_prev - c_next) / denom, -0.5f, 0.5f);
                     }
                 }
-                if (d_sub < 3.8f) continue;
+                if (d_sub < 7.2f || d_sub > 60.5f) continue;
                 disp_raw_[idx] = d_sub;
                 const float margin = (second_c > best_c)
                     ? std::clamp(static_cast<float>(second_c - best_c) / static_cast<float>(std::max<uint16_t>(second_c, 1)), 0.0f, 1.0f)
                     : 0.25f;
-                conf_raw_[idx] = std::clamp(0.42f + 1.2f * margin, 0.42f, 0.98f);
+                conf_raw_[idx] = std::clamp(0.50f + 1.1f * margin, 0.50f, 0.99f);
             }
         }
 
-        // 6. 3x3 median speckle filter on rectified stereo disparity (requires >= 4 valid neighbors)
-        std::fill(disp_med_.begin(), disp_med_.end(), 0.0f);
+        // 8. Connected-Component Speckle Filter (deletes isolated stereo noise islands < 55 pixels!)
+        std::fill(speckle_vis_.begin(), speckle_vis_.end(), uint8_t{0});
+        constexpr int kMinSpecklePixels = 55;
+        constexpr float kMaxSpeckleDiff = 1.5f;
+        for (int y = 4; y < kH - 4; ++y) {
+            for (int x = kMinDisp + 4; x < kW - 4; ++x) {
+                const size_t seed = static_cast<size_t>(y * kW + x);
+                if (speckle_vis_[seed] || disp_raw_[seed] <= 0.0f) continue;
+
+                speckle_q_.clear();
+                speckle_comp_.clear();
+                speckle_vis_[seed] = 1;
+                speckle_q_.push_back(static_cast<int32_t>(seed));
+                size_t head = 0;
+                while (head < speckle_q_.size()) {
+                    const int32_t cur = speckle_q_[head++];
+                    speckle_comp_.push_back(cur);
+                    const float d_cur = disp_raw_[static_cast<size_t>(cur)];
+                    const int cx = cur % kW;
+                    const int cy = cur / kW;
+                    const int32_t nbrs[4] = {cur - 1, cur + 1, cur - kW, cur + kW};
+                    const bool ok[4] = {cx > 1, cx + 1 < kW, cy > 1, cy + 1 < kH};
+                    for (int k = 0; k < 4; ++k) {
+                        if (!ok[k]) continue;
+                        const size_t ni = static_cast<size_t>(nbrs[k]);
+                        if (speckle_vis_[ni]) continue;
+                        const float dn = disp_raw_[ni];
+                        if (dn > 0.0f && std::abs(dn - d_cur) <= kMaxSpeckleDiff) {
+                            speckle_vis_[ni] = 1;
+                            speckle_q_.push_back(nbrs[k]);
+                        }
+                    }
+                }
+                if (static_cast<int>(speckle_comp_.size()) < kMinSpecklePixels) {
+                    for (int32_t p : speckle_comp_) {
+                        disp_raw_[static_cast<size_t>(p)] = 0.0f;
+                        conf_raw_[static_cast<size_t>(p)] = 0.0f;
+                    }
+                }
+            }
+        }
+
+        // 9. Flying-Pixel Edge Filter + 3x3 Median Polish (kills stretched veil streaks at object boundaries)
+        std::fill(disp_clean_.begin(), disp_clean_.end(), 0.0f);
         float neigh[9];
-        for (int y = kRad + 2; y < kH - kRad - 2; ++y) {
-            for (int x = kMinDisp + kRad + 2; x < kW - kRad - 2; ++x) {
+        for (int y = 5; y < kH - 5; ++y) {
+            for (int x = kMinDisp + 5; x < kW - 5; ++x) {
                 const size_t idx = static_cast<size_t>(y * kW + x);
-                if (disp_raw_[idx] <= 0.0f) continue;
+                const float dc = disp_raw_[idx];
+                if (dc <= 0.0f) continue;
+                bool edge_jump = false;
+                const float n4[4] = {
+                    disp_raw_[idx - 1], disp_raw_[idx + 1],
+                    disp_raw_[idx - kW], disp_raw_[idx + kW]
+                };
+                int valid4 = 0;
+                for (float nv : n4) {
+                    if (nv > 0.0f) {
+                        valid4++;
+                        if (std::abs(nv - dc) > 1.35f) edge_jump = true;
+                    }
+                }
+                if (edge_jump || valid4 < 2) continue;
+
                 int cnt = 0;
                 for (int dy = -1; dy <= 1; ++dy) {
                     for (int dx = -1; dx <= 1; ++dx) {
                         float v = disp_raw_[static_cast<size_t>((y + dy) * kW + (x + dx))];
-                        if (v > 0.0f) neigh[cnt++] = v;
+                        if (v > 0.0f && std::abs(v - dc) <= 1.5f) neigh[cnt++] = v;
                     }
                 }
                 if (cnt >= 4) {
                     std::nth_element(neigh, neigh + cnt / 2, neigh + cnt);
-                    disp_med_[idx] = neigh[cnt / 2];
+                    disp_clean_[idx] = neigh[cnt / 2];
                 }
             }
         }
 
-        // 7. 3D-warp metric depth from monochrome Left temple frame (rectL) into physically separated
-        //    Central RGB camera frame (320x240, f_rgb=262.5) with 2x2 Z-buffered splatting so every
-        //    depth pixel aligns 1-to-1 with the Central RGB color stream.
+        // 10. 3D-warp clean metric depth [0.45..3.60 m] from monochrome Left temple frame (rectL)
+        //     into the physically separated Central RGB camera frame (320x240, f_rgb=262.5)
         out = sensors::DepthFrame{};
         out.frame_id = frame_id;
         out.timestamp_sec = timestamp_sec;
@@ -413,14 +528,14 @@ public:
         out.metric_shift = 0.0;
         out.is_metric_anchored = true;
 
-        for (int y = kRad + 2; y < kH - kRad - 2; ++y) {
-            for (int x = kMinDisp + kRad + 2; x < kW - kRad - 2; ++x) {
+        for (int y = 5; y < kH - 5; ++y) {
+            for (int x = kMinDisp + 5; x < kW - 5; ++x) {
                 const size_t idx = static_cast<size_t>(y * kW + x);
-                const float d = disp_med_[idx];
+                const float d = disp_clean_[idx];
                 if (d <= 0.0f) continue;
 
                 const float z_l = kFocalBaseline / d;
-                if (z_l < 0.32f || z_l > 5.00f) continue;
+                if (z_l < 0.45f || z_l > 3.60f) continue;
                 const float x_l = (static_cast<float>(x) - kCxRect) * z_l / kFRect;
                 const float y_l = (static_cast<float>(y) - kCyRect) * z_l / kFRect;
 
@@ -431,13 +546,13 @@ public:
                 const float x_rgb = px;
                 const float y_rgb = kCosPitch * py - kSinPitch * pz;
                 const float z_rgb = kSinPitch * py + kCosPitch * pz;
-                if (z_rgb < 0.32f || z_rgb > 5.00f) continue;
+                if (z_rgb < 0.45f || z_rgb > 3.60f) continue;
 
                 const int ur = static_cast<int>(std::floor(kFRgb * x_rgb / z_rgb + kCxRgb));
                 const int vr = static_cast<int>(std::floor(kFRgb * y_rgb / z_rgb + kCyRgb));
                 const float cf = conf_raw_[idx];
 
-                // Splat 2x2 (matches 1.75x focal ratio f_rgb/f_rect) with nearest-Z occlusion buffer
+                // Splat 2x2 (covers 1.31x focal ratio f_rgb/f_rect) with nearest-Z occlusion buffer
                 for (int dv = 0; dv <= 1; ++dv) {
                     const int vv = vr + dv;
                     if (vv < 0 || vv >= kH) continue;
@@ -454,8 +569,7 @@ public:
             }
         }
 
-        // 8. Surface-preserving 3x3 hole fill on RGB-warped depth (fills single-pixel warp gaps on continuous walls
-        //    without bridging across depth discontinuities)
+        // 11. Tight surface-preserving 3x3 gap fill (max Z spread < 0.12 m, never bridges edges)
         std::vector<float> fill_z = out.depth_data;
         std::vector<float> fill_c = out.confidence_data;
         for (int y = 1; y < kH - 1; ++y) {
@@ -479,10 +593,10 @@ public:
                         }
                     }
                 }
-                if (cnt >= 4 && (zmax - zmin) < 0.20f) {
+                if (cnt >= 5 && (zmax - zmin) < 0.12f) {
                     std::nth_element(nz, nz + cnt / 2, nz + cnt);
                     fill_z[idx] = nz[cnt / 2];
-                    fill_c[idx] = (nc_sum / static_cast<float>(cnt)) * 0.90f;
+                    fill_c[idx] = (nc_sum / static_cast<float>(cnt)) * 0.92f;
                 }
             }
         }
@@ -510,6 +624,16 @@ private:
         uint8_t valid{0};
     };
 
+    static inline int popcnt32(uint32_t v) {
+#if defined(_MSC_VER)
+        v = v - ((v >> 1) & 0x55555555u);
+        v = (v & 0x33333333u) + ((v >> 2) & 0x33333333u);
+        return static_cast<int>((((v + (v >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24);
+#else
+        return __builtin_popcount(v);
+#endif
+    }
+
     static void buildRectifyLut(std::vector<LutEntry>& lut,
                                 double fx, double fy, double cx, double cy, double w_fov,
                                 const std::array<std::array<double, 3>, 3>& R_rect) {
@@ -519,7 +643,6 @@ private:
             const double yn = (static_cast<double>(v) - kCyRect) / kFRect;
             for (int u = 0; u < kW; ++u) {
                 const double xn = (static_cast<double>(u) - kCxRect) / kFRect;
-                // Row-vector multiply: ray_cam = [xn, yn, 1] * R_rect
                 const double X = xn * R_rect[0][0] + yn * R_rect[1][0] + R_rect[2][0];
                 const double Y = xn * R_rect[0][1] + yn * R_rect[1][1] + R_rect[2][1];
                 const double Z = xn * R_rect[0][2] + yn * R_rect[1][2] + R_rect[2][2];
@@ -569,8 +692,8 @@ private:
         uint32_t hist[256]{};
         for (uint8_t v : img) hist[v]++;
         const uint32_t total = static_cast<uint32_t>(img.size());
-        const uint32_t lo_target = total / 50;       // 2nd percentile
-        const uint32_t hi_target = total - total / 50; // 98th percentile
+        const uint32_t lo_target = total / 50;
+        const uint32_t hi_target = total - total / 50;
         uint32_t acc = 0;
         int p_lo = 0, p_hi = 255;
         for (int i = 0; i < 256; ++i) {
@@ -591,72 +714,48 @@ private:
         for (uint8_t& v : img) v = map_lut[v];
     }
 
-    void computeZeroMeanAndTexture(const std::vector<uint8_t>& img,
-                                   std::vector<int16_t>& out_zm,
-                                   std::vector<uint8_t>* out_tex) {
-        const int win = 2 * kRad + 1;
-        const int area = win * win;
-        std::fill(tmp_i32_.begin(), tmp_i32_.end(), 0);
-        for (int y = 0; y < kH; ++y) {
-            const uint8_t* row = img.data() + y * kW;
-            int32_t* trow = tmp_i32_.data() + y * kW;
-            int acc = 0;
-            for (int x = 0; x < win; ++x) acc += row[x];
-            trow[kRad] = acc;
-            for (int x = kRad + 1; x < kW - kRad; ++x) {
-                acc += row[x + kRad] - row[x - kRad - 1];
-                trow[x] = acc;
+    static void gaussianBlur3x3(const std::vector<uint8_t>& src, std::vector<uint8_t>& dst) {
+        dst = src;
+        for (int y = 1; y < kH - 1; ++y) {
+            const uint8_t* r0 = src.data() + (y - 1) * kW;
+            const uint8_t* r1 = src.data() + y * kW;
+            const uint8_t* r2 = src.data() + (y + 1) * kW;
+            uint8_t* out_row = dst.data() + y * kW;
+            for (int x = 1; x < kW - 1; ++x) {
+                const uint32_t s =
+                    r0[x - 1] + 2u * r0[x] + r0[x + 1] +
+                    2u * r1[x - 1] + 4u * r1[x] + 2u * r1[x + 1] +
+                    r2[x - 1] + 2u * r2[x] + r2[x + 1];
+                out_row[x] = static_cast<uint8_t>((s + 8u) >> 4);
             }
         }
-        std::fill(out_zm.begin(), out_zm.end(), int16_t{0});
-        for (int x = kRad; x < kW - kRad; ++x) {
-            int acc = 0;
-            for (int y = 0; y < win; ++y) acc += tmp_i32_[static_cast<size_t>(y * kW + x)];
-            for (int y = kRad; y < kH - kRad; ++y) {
-                if (y > kRad) {
-                    acc += tmp_i32_[static_cast<size_t>((y + kRad) * kW + x)];
-                    acc -= tmp_i32_[static_cast<size_t>((y - kRad - 1) * kW + x)];
-                }
-                const size_t idx = static_cast<size_t>(y * kW + x);
-                const int mean = acc / area;
-                out_zm[idx] = static_cast<int16_t>(static_cast<int>(img[idx]) - mean);
-            }
-        }
-        if (out_tex) {
-            std::fill(tmp_i32_.begin(), tmp_i32_.end(), 0);
-            for (int y = kRad; y < kH - kRad; ++y) {
-                const int16_t* row = out_zm.data() + y * kW;
-                int32_t* trow = tmp_i32_.data() + y * kW;
-                int acc = 0;
-                for (int x = 0; x < win; ++x) acc += std::abs(static_cast<int>(row[x]));
-                trow[kRad] = acc;
-                for (int x = kRad + 1; x < kW - kRad; ++x) {
-                    acc += std::abs(static_cast<int>(row[x + kRad])) - std::abs(static_cast<int>(row[x - kRad - 1]));
-                    trow[x] = acc;
-                }
-            }
-            std::fill(out_tex->begin(), out_tex->end(), uint8_t{0});
-            for (int x = kRad; x < kW - kRad; ++x) {
-                int acc = 0;
-                for (int y = 0; y < win; ++y) acc += tmp_i32_[static_cast<size_t>(y * kW + x)];
-                for (int y = kRad; y < kH - kRad; ++y) {
-                    if (y > kRad) {
-                        acc += tmp_i32_[static_cast<size_t>((y + kRad) * kW + x)];
-                        acc -= tmp_i32_[static_cast<size_t>((y - kRad - 1) * kW + x)];
+    }
+
+    static void computeCensus5x5(const std::vector<uint8_t>& img, std::vector<uint32_t>& out) {
+        std::fill(out.begin(), out.end(), 0u);
+        for (int y = 2; y < kH - 2; ++y) {
+            for (int x = 2; x < kW - 2; ++x) {
+                const uint8_t c = img[static_cast<size_t>(y * kW + x)];
+                uint32_t bits = 0u;
+                for (int dy = -2; dy <= 2; ++dy) {
+                    const uint8_t* row = img.data() + (y + dy) * kW;
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        bits = (bits << 1) | (row[x + dx] > c ? 1u : 0u);
                     }
-                    (*out_tex)[static_cast<size_t>(y * kW + x)] =
-                        static_cast<uint8_t>(std::min(255, acc / area));
                 }
+                out[static_cast<size_t>(y * kW + x)] = bits;
             }
         }
     }
 
     std::vector<LutEntry> lut_l_, lut_r_;
-    std::vector<uint8_t> rect_l_, rect_r_, tex_l_, best_r_disp_;
-    std::vector<int16_t> zm_l_, zm_r_;
-    std::vector<int32_t> tmp_i32_;
-    std::vector<uint16_t> hsum_u16_, cost_vol_, best_r_cost_;
-    std::vector<float> disp_raw_, conf_raw_, disp_med_;
+    std::vector<uint8_t> rect_l_, rect_r_, blur_l_, blur_r_, best_r_disp_, speckle_vis_;
+    std::vector<uint32_t> census_l_, census_r_;
+    std::vector<uint8_t> raw_cost_, data_cost_;
+    std::vector<uint16_t> agg_cost_, best_r_cost_;
+    std::vector<float> disp_raw_, conf_raw_, disp_clean_;
+    std::vector<int32_t> speckle_q_, speckle_comp_;
 };
 
 struct VitureStereoAsyncWorker {

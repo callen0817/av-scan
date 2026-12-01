@@ -29,7 +29,8 @@ void mergeIntoLiveCloud(
     const std::vector<core::LidarPointXYZIRT>& pts,
     size_t stride,
     std::vector<core::LidarPointXYZIRT>& cloud,
-    std::unordered_map<slam::VoxelKey, size_t, slam::VoxelKeyHash>& vidx) {
+    std::unordered_map<slam::VoxelKey, size_t, slam::VoxelKeyHash>& vidx,
+    std::vector<uint16_t>* voxel_hits = nullptr) {
     const size_t step = std::max<size_t>(1, stride);
     for (size_t i = 0; i < pts.size(); i += step) {
         const auto& p = pts[i];
@@ -38,12 +39,39 @@ void mergeIntoLiveCloud(
         if (it == vidx.end()) {
             vidx.emplace(key, cloud.size());
             cloud.push_back(p);
-        } else if (p.colorized && (!cloud[it->second].colorized || p.range_m + 0.15f < cloud[it->second].range_m)) {
-            cloud[it->second].r = p.r;
-            cloud[it->second].g = p.g;
-            cloud[it->second].b = p.b;
-            cloud[it->second].range_m = p.range_m;
-            cloud[it->second].colorized = true;
+            if (voxel_hits) voxel_hits->push_back(1);
+        } else {
+            const size_t idx = it->second;
+            if (voxel_hits && idx < voxel_hits->size()) {
+                // Multi-observation running centroid + RGB average smooths stereo jitter in real time
+                uint16_t& hits = (*voxel_hits)[idx];
+                if (hits < 12) {
+                    const double w_old = static_cast<double>(hits);
+                    const double inv_n = 1.0 / (w_old + 1.0);
+                    auto& dst = cloud[idx];
+                    dst.x = (dst.x * w_old + p.x) * inv_n;
+                    dst.y = (dst.y * w_old + p.y) * inv_n;
+                    dst.z = (dst.z * w_old + p.z) * inv_n;
+                    if (p.colorized) {
+                        if (!dst.colorized) {
+                            dst.r = p.r; dst.g = p.g; dst.b = p.b;
+                            dst.colorized = true;
+                        } else {
+                            dst.r = static_cast<uint8_t>((dst.r * w_old + p.r) * inv_n + 0.5);
+                            dst.g = static_cast<uint8_t>((dst.g * w_old + p.g) * inv_n + 0.5);
+                            dst.b = static_cast<uint8_t>((dst.b * w_old + p.b) * inv_n + 0.5);
+                        }
+                    }
+                    if (p.range_m < dst.range_m) dst.range_m = p.range_m;
+                    hits++;
+                }
+            } else if (p.colorized && (!cloud[idx].colorized || p.range_m + 0.15f < cloud[idx].range_m)) {
+                cloud[idx].r = p.r;
+                cloud[idx].g = p.g;
+                cloud[idx].b = p.b;
+                cloud[idx].range_m = p.range_m;
+                cloud[idx].colorized = true;
+            }
         }
     }
 }
@@ -122,7 +150,22 @@ bool DesktopSessionController::scanDirHasExistingData(const std::string& dir) {
 }
 
 std::string DesktopSessionController::autoScanLabelForActiveProfile() const {
-    const bool en_lidar = (sensor_toggles_.lidar_mode != SensorSelectionMode::DISABLED_NONE);
+    bool airy_detected = (sensor_toggles_.primary_geometry == PrimaryGeometrySensorMode::FORCE_LIDAR);
+    if (!airy_detected && udp_receiver_ && udp_receiver_->getPacketStats().msop_packets_valid > 0) {
+        airy_detected = true;
+    }
+    if (!airy_detected) {
+        for (const auto& d : hw_manager_.detectedDevices()) {
+            if (d.matched_registry && (d.registry_entry.capabilities & slam::SENSOR_LIDAR)) {
+                airy_detected = true;
+                break;
+            }
+        }
+    }
+    const bool en_lidar = (sensor_toggles_.lidar_mode != SensorSelectionMode::DISABLED_NONE) &&
+                          (sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_DEPTH) &&
+                          (sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_MONOCULAR) &&
+                          airy_detected;
     const bool en_rgb   = (sensor_toggles_.rgb_mode != SensorSelectionMode::DISABLED_NONE);
     const bool en_depth = (sensor_toggles_.depth_mode != SensorSelectionMode::DISABLED_NONE);
 
@@ -222,7 +265,8 @@ void DesktopSessionController::refreshDetectedHardware() {
     bool airy_ok = false;
     if (discovery_) {
         auto diag = discovery_->runDiagnostics(120, 120);
-        airy_ok = diag.adapter_detected || diag.difop_received || diag.http_reachable;
+        // Require actual Airy DIFOP or HTTP response — don't falsely count an unplugged onboard Ethernet NIC!
+        airy_ok = diag.difop_received || diag.http_reachable;
     }
     hw_manager_.refreshConnectedHardware(airy_ok, net_config_.sensor_ip);
     refreshCachedSensorLists();
@@ -333,6 +377,7 @@ void DesktopSessionController::setupCallbacks() {
                 sc_db_.clear();
                 cached_global_cloud_.clear();
                 live_voxel_index_.clear();
+                live_voxel_hits_.clear();
                 keyframe_traveled_dist_.clear();
                 next_keyframe_id_ = 1;
                 total_traveled_dist_m_ = 0.0;
@@ -346,6 +391,8 @@ void DesktopSessionController::setupCallbacks() {
             synchronizer_.pushRgbFrame(rgb);
             std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
             latest_standalone_rgb_ = rgb;
+            standalone_rgb_history_.push_back(rgb);
+            while (standalone_rgb_history_.size() > 10) standalone_rgb_history_.pop_front();
             standalone_rgb_queue_.push_back(rgb);
             while (standalone_rgb_queue_.size() > 4) standalone_rgb_queue_.pop_front();
         }
@@ -560,6 +607,7 @@ bool DesktopSessionController::selectScan(const std::string& scan_id) {
     sc_db_.clear();
     cached_global_cloud_.clear();
     live_voxel_index_.clear();
+    live_voxel_hits_.clear();
     vio_trajectory_.clear();
     using_carina_vio_ = false;
     vio_frames_fused_ = 0;
@@ -808,6 +856,7 @@ bool DesktopSessionController::startScanning() {
         cached_global_cloud_.clear();
         live_preview_cloud_.clear();
         live_voxel_index_.clear();
+        live_voxel_hits_.clear();
         keyframe_traveled_dist_.clear();
         next_keyframe_id_ = 1;
         total_traveled_dist_m_ = 0.0;
@@ -858,6 +907,7 @@ bool DesktopSessionController::startScanning() {
     {
         std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
         standalone_rgb_queue_.clear();
+        standalone_rgb_history_.clear();
         latest_standalone_rgb_.reset();
         standalone_depth_queue_.clear();
         vio_depth_queue_.clear();
@@ -1008,10 +1058,10 @@ void DesktopSessionController::slamWorkerLoop() {
                 }
             }
             have_bundle = true;
-        } else if ((steadyNowSec() - last_lidar_arrival_sec_) > 2.5) {
-            // Priority A (VITURE Luma Ultra XR): Direct Hardware 6-DoF Carina VIO + Dense Stereo Depth + Central RGB!
-            // Uses VITURE's factory-calibrated 120-deg wide-FOV stereo-inertial VIO tracker instead of 360-deg LiDAR ICP,
-            // preventing 14m ICP drift/dropped frames and back-projecting at dense stride=2 so surfaces fill in solidly.
+        } else if ((steadyNowSec() - last_lidar_arrival_sec_) > 1.0 &&
+                   (!udp_receiver_ || udp_receiver_->getPacketStats().msop_packets_valid == 0 ||
+                    (steadyNowSec() - last_lidar_arrival_sec_) > 2.5)) {
+            // Priority A (VITURE Luma Ultra XR): Direct Hardware 6-DoF Carina VIO + 4-Path SGM Stereo Depth + Central RGB!
             std::optional<StampedVioDepth> vio_item;
             std::optional<core::RgbFrame> vio_rgb;
             {
@@ -1019,7 +1069,16 @@ void DesktopSessionController::slamWorkerLoop() {
                 if (!vio_depth_queue_.empty()) {
                     vio_item = std::move(vio_depth_queue_.front());
                     vio_depth_queue_.pop_front();
-                    if (latest_standalone_rgb_.has_value() &&
+                    // Pick the Central RGB frame closest in timestamp to the stereo depth capture (prevents turn smear!)
+                    double best_dt = 0.25;
+                    for (const auto& rf : standalone_rgb_history_) {
+                        const double dt = std::abs(vio_item->depth.timestamp_sec - rf.timestamp_sec);
+                        if (dt < best_dt) {
+                            best_dt = dt;
+                            vio_rgb = rf;
+                        }
+                    }
+                    if (!vio_rgb.has_value() && latest_standalone_rgb_.has_value() &&
                         std::abs(vio_item->depth.timestamp_sec - latest_standalone_rgb_->timestamp_sec) < 0.50) {
                         vio_rgb = latest_standalone_rgb_;
                     }
@@ -1030,9 +1089,9 @@ void DesktopSessionController::slamWorkerLoop() {
             if (vio_item.has_value() && vio_item->vio_pose.valid) {
                 const auto& df = vio_item->depth;
                 const auto& vp = vio_item->vio_pose;
-                // Back-project dense RGB-aligned stereo depth at pixel_stride=2 (4x denser fill-in!)
+                // Back-project clean SGM stereo depth [0.45..3.60 m] at pixel_stride=2
                 auto cam_pts = sensors::LidarAnchoredDepthAligner::backProjectToPointCloud(
-                    df, vio_rgb, 2, 0.35f, 4.50f, 0.35f);
+                    df, vio_rgb, 2, 0.45f, 3.60f, 0.45f);
                 if (!cam_pts.empty()) {
                     // Convert Central RGB optical (+X right, +Y down, +Z fwd) -> FLU -> Carina VIO body frame
                     // (accounting for measured +14.93 deg upward pitch of Central RGB vs Carina stereo/IMU brow bar)
@@ -1058,8 +1117,8 @@ void DesktopSessionController::slamWorkerLoop() {
                     std::lock_guard<std::mutex> lock(state_mutex_);
                     using_carina_vio_ = true;
                     vio_frames_fused_++;
-                    // Merge EVERY dense point (stride=1) into 3cm global voxels so looked-at surfaces fill in rapidly!
-                    mergeIntoLiveCloud(world_pts, 1, cached_global_cloud_, live_voxel_index_);
+                    // Multi-observation centroid + RGB averaging inside 3cm voxels smooths walls live!
+                    mergeIntoLiveCloud(world_pts, 1, cached_global_cloud_, live_voxel_index_, &live_voxel_hits_);
 
                     core::SlamState st;
                     st.timestamp_sec = df.timestamp_sec;
@@ -1272,6 +1331,7 @@ void DesktopSessionController::slamWorkerLoop() {
                                     unclosed_dist_m_ = 0.0;
                                     cached_global_cloud_ = pose_graph_.buildGloballyConsistentPointCloud(2, kDesktopLiveVoxelM);
                                     live_voxel_index_.clear();
+                                    live_voxel_hits_.clear();
                                     for (size_t i = 0; i < cached_global_cloud_.size(); ++i) {
                                         const auto& p = cached_global_cloud_[i];
                                         live_voxel_index_[desktopVoxelKey(p.x, p.y, p.z)] = i;
@@ -1312,10 +1372,38 @@ bool DesktopSessionController::saveAndRefineSession() {
         if (!pose_graph_.getSubmaps().empty()) {
             pose_graph_.optimizeGlobalPoseGraph(40);
             processing::CleanupConfig cfg;
-            cfg.enable_floor_leveling = !using_carina_vio_;
             std::vector<core::LidarPointXYZIRT> cleaned;
-            last_cleanup_stats_ = processing::PointCloudCleanup::runPostScanPipeline(
-                pose_graph_.getSubmaps(), cleaned, cfg);
+            if (using_carina_vio_ && !cached_global_cloud_.empty()) {
+                // Multi-frame stereo VIO refinement: keep voxels confirmed by >= 2 frames (kills 1-frame ghosts),
+                // then run 2cm centroid fusion + ROR/SOR outlier removal + edge-preserving planar denoising!
+                std::vector<core::LidarPointXYZIRT> confirmed;
+                if (vio_frames_fused_ >= 4 && live_voxel_hits_.size() == cached_global_cloud_.size()) {
+                    confirmed.reserve(cached_global_cloud_.size());
+                    for (size_t i = 0; i < cached_global_cloud_.size(); ++i) {
+                        if (live_voxel_hits_[i] >= 2) confirmed.push_back(cached_global_cloud_[i]);
+                    }
+                }
+                const auto& src_cloud = (confirmed.size() >= 400) ? confirmed : cached_global_cloud_;
+                cfg.enable_dynamic_filter = false;
+                cfg.enable_voxel_centroid_fusion = true;
+                cfg.voxel_size_m = 0.025;
+                cfg.enable_ror = true;
+                cfg.ror_radius_m = 0.09;
+                cfg.ror_min_neighbors = 4;
+                cfg.enable_sor = true;
+                cfg.sor_k = 12;
+                cfg.sor_std_mul = 1.8;
+                cfg.enable_planar_denoise = true;
+                cfg.planar_cell_m = 0.14;
+                cfg.planar_blend = 0.70;
+                cfg.planar_max_shift_m = 0.035;
+                cfg.enable_floor_leveling = false;
+                last_cleanup_stats_ = processing::PointCloudCleanup::runCloudCleanupPipeline(
+                    src_cloud, cleaned, cfg);
+            } else {
+                last_cleanup_stats_ = processing::PointCloudCleanup::runPostScanPipeline(
+                    pose_graph_.getSubmaps(), cleaned, cfg);
+            }
             if (last_cleanup_stats_.floor_leveled) {
                 const math::SE3d& T_lvl = last_cleanup_stats_.T_level_world;
                 for (auto& sm : pose_graph_.getMutableSubmaps()) {
@@ -1326,15 +1414,12 @@ bool DesktopSessionController::saveAndRefineSession() {
                 }
             }
             if (!cleaned.empty()) {
-                // Preserve live dense VIO / visual clouds if LiDAR-tuned SOR over-pruned them
-                if (!using_carina_vio_ && (cached_global_cloud_.size() >= 25000 || cleaned.size() >= cached_global_cloud_.size() / 2)) {
-                    cached_global_cloud_ = std::move(cleaned);
-                } else if (using_carina_vio_ && last_cleanup_stats_.floor_leveled) {
-                    const math::SE3d& T_lvl = last_cleanup_stats_.T_level_world;
-                    for (auto& pt : cached_global_cloud_) {
-                        math::Vec3d pl = T_lvl.transform(math::Vec3d(pt.x, pt.y, pt.z));
-                        pt.x = pl.x; pt.y = pl.y; pt.z = pl.z;
+                if (using_carina_vio_) {
+                    if (cleaned.size() >= 200) {
+                        cached_global_cloud_ = std::move(cleaned);
                     }
+                } else if (cached_global_cloud_.size() >= 25000 || cleaned.size() >= cached_global_cloud_.size() / 2) {
+                    cached_global_cloud_ = std::move(cleaned);
                 }
             }
             latest_floor_plan_ = quality::QualityMonitor::generateLiveFloorPlan(
@@ -1594,7 +1679,17 @@ std::vector<core::LidarPointXYZIRT> DesktopSessionController::latestGlobalPointC
     if (is_terrestrial_active_.load() && station_manager_) {
         return station_manager_->buildStationPointCloud();
     }
-    auto cloud = !cached_global_cloud_.empty() ? cached_global_cloud_ : live_preview_cloud_;
+    std::vector<core::LidarPointXYZIRT> cloud;
+    if (is_scanning_.load() && using_carina_vio_ && vio_frames_fused_ >= 6 &&
+        live_voxel_hits_.size() == cached_global_cloud_.size()) {
+        cloud.reserve(cached_global_cloud_.size());
+        for (size_t i = 0; i < cached_global_cloud_.size(); ++i) {
+            if (live_voxel_hits_[i] >= 2) cloud.push_back(cached_global_cloud_[i]);
+        }
+        if (cloud.size() < 200) cloud = cached_global_cloud_;
+    } else {
+        cloud = !cached_global_cloud_.empty() ? cached_global_cloud_ : live_preview_cloud_;
+    }
     if (is_cslam_enabled_.load() && cslam_engine_) {
         auto peer_pts = cslam_engine_->buildAlignedPeerPointCloud(100000);
         cloud.insert(cloud.end(), peer_pts.begin(), peer_pts.end());

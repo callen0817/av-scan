@@ -330,6 +330,7 @@ private:
     std::vector<core::LidarPointXYZIRT> cached_global_cloud_;
     std::vector<core::LidarPointXYZIRT> live_preview_cloud_;
     std::unordered_map<slam::VoxelKey, size_t, slam::VoxelKeyHash> live_voxel_index_;
+    std::vector<uint16_t> live_voxel_hits_;
     std::vector<backend::SurveyControlPoint> control_points_;
 
     std::string active_project_id_;
@@ -349,6 +350,7 @@ private:
 
     std::mutex mono_rgb_mutex_;
     std::deque<core::RgbFrame> standalone_rgb_queue_;
+    std::deque<core::RgbFrame> standalone_rgb_history_;
     std::optional<core::RgbFrame> latest_standalone_rgb_;
     std::deque<sensors::DepthFrame> standalone_depth_queue_;
     std::deque<StampedVioDepth> vio_depth_queue_;
