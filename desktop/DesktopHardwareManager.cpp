@@ -274,9 +274,12 @@ std::vector<sensors::HardwareDeviceFingerprint> DesktopHardwareManager::enumerat
             if (std::ifstream fprod(entry.path() / "product"); std::getline(fprod, prod)) {
                 prod = trimStr(prod);
             }
-            if (prod.find("Hub") != std::string::npos || prod.find("Host Controller") != std::string::npos) {
+            if (prod.find("Hub") != std::string::npos || prod.find("Host Controller") != std::string::npos ||
+                prod.find("Microphone") != std::string::npos) {
                 continue;
             }
+            // Skip VITURE USB Audio Microphone companion endpoint (35CA:1102) so only the XR headset appears
+            if (vid == "35CA" && pid == "1102") continue;
 
             // Inspect child USB interface classes (e.g. 0E=Video, 06=Imaging, 02/0A=CDC Serial, FF=Vendor-Specific)
             // so keyboards/mice/receivers (03=HID), Bluetooth (E0), storage (08), audio-only (01) are never misclassified.
@@ -310,6 +313,20 @@ std::vector<sensors::HardwareDeviceFingerprint> DesktopHardwareManager::enumerat
                 (known_sensor_vid && (has_serial_or_vendor || !has_hid_or_bt_only));
 
             std::string vp = vid + ":" + pid;
+            // Skip VITURE Luma Ultra's internal Microdia UVC RGB companion (0C45:636B) from showing as a separate
+            // "unrecognized" hardware device when VITURE 35CA:1104 is already present on the bus (V4L2 still captures it!)
+            if (vp == "0C45:636B") {
+                bool viture_present = false;
+                for (const auto& check : fs::directory_iterator("/sys/bus/usb/devices", ec)) {
+                    std::ifstream cv(check.path() / "idVendor");
+                    std::string cvid;
+                    if (std::getline(cv, cvid) && toUpperStr(trimStr(cvid)) == "35CA") {
+                        viture_present = true;
+                        break;
+                    }
+                }
+                if (viture_present) continue;
+            }
             if (is_sensor_candidate && seen_vid_pid.insert(vp).second) {
                 sensors::HardwareDeviceFingerprint fp;
                 fp.bus = sensors::HardwareBusType::USB;

@@ -163,6 +163,7 @@ std::vector<std::string> DesktopCameraCapture::enumerateCameraNames() const {
 
 bool DesktopCameraCapture::start(int target_fps) {
     if (running_.load()) return true;
+    if (worker_.joinable()) worker_.join();
     target_fps_ = std::clamp(target_fps, 5, 60);
     frames_delivered_.store(0);
     measured_fps_.store(0.0);
@@ -172,7 +173,7 @@ bool DesktopCameraCapture::start(int target_fps) {
 }
 
 void DesktopCameraCapture::stop() {
-    if (!running_.exchange(false)) return;
+    running_.store(false);
     if (worker_.joinable()) {
         worker_.join();
     }

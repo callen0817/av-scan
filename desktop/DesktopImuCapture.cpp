@@ -121,6 +121,7 @@ int findVitureLinuxUsbPid() {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!fs::exists("/sys/bus/usb/devices", ec)) return 0;
+    int best_pid = 0;
     for (const auto& entry : fs::directory_iterator("/sys/bus/usb/devices", ec)) {
         if (!entry.is_directory()) continue;
         std::string name = entry.path().filename().string();
@@ -129,19 +130,30 @@ int findVitureLinuxUsbPid() {
         std::string vid;
         if (!std::getline(fv, vid)) continue;
         while (!vid.empty() && (vid.back() == '\r' || vid.back() == '\n' || vid.back() == ' ')) vid.pop_back();
-        if (vid == "35ca" || vid == "35CA") {
-            std::ifstream fp(entry.path() / "idProduct");
-            std::string pid;
-            if (std::getline(fp, pid)) {
-                while (!pid.empty() && (pid.back() == '\r' || pid.back() == '\n' || pid.back() == ' ')) pid.pop_back();
-                try {
-                    return std::stoi(pid, nullptr, 16);
-                } catch (...) {}
+        if (vid != "35ca" && vid != "35CA") continue;
+
+        std::string prod;
+        if (std::ifstream fprod(entry.path() / "product"); std::getline(fprod, prod)) {
+            if (prod.find("Microphone") != std::string::npos || prod.find("Audio") != std::string::npos) {
+                continue;
             }
-            return 0x1104;
         }
+        std::ifstream fp(entry.path() / "idProduct");
+        std::string pid_str;
+        int pid = 0x1104;
+        if (std::getline(fp, pid_str)) {
+            while (!pid_str.empty() && (pid_str.back() == '\r' || pid_str.back() == '\n' || pid_str.back() == ' ')) pid_str.pop_back();
+            try {
+                pid = std::stoi(pid_str, nullptr, 16);
+            } catch (...) {}
+        }
+        // Skip VITURE USB Microphone companion PID (0x1102)
+        if (pid == 0x1102) continue;
+        // Prefer Carina Luma Ultra (0x1104 / 0x1101) over other VITURE PIDs
+        if (pid == 0x1104 || pid == 0x1101) return pid;
+        if (best_pid == 0) best_pid = pid;
     }
-    return 0;
+    return best_pid;
 }
 
 std::string getLinuxExeDir() {
@@ -266,6 +278,7 @@ std::vector<DetectedImuInfo> DesktopImuCapture::enumerateAvailableImus() const {
 
 bool DesktopImuCapture::start(const std::string& preferred_imu_id) {
     if (running_.load()) return true;
+    if (worker_.joinable()) worker_.join();
     samples_delivered_.store(0);
     running_.store(true);
     worker_ = std::thread(&DesktopImuCapture::captureLoop, this, preferred_imu_id);
@@ -273,7 +286,7 @@ bool DesktopImuCapture::start(const std::string& preferred_imu_id) {
 }
 
 void DesktopImuCapture::stop() {
-    if (!running_.exchange(false)) return;
+    running_.store(false);
     if (worker_.joinable()) worker_.join();
     std::lock_guard<std::mutex> lock(mutex_);
     status_summary_ = "IDLE";
@@ -450,17 +463,18 @@ void DesktopImuCapture::captureLoop(std::string preferred_imu_id) {
                             CbVsync vsyncStub = [](double) {};
                             CbCam camStub = [](char*, char*, char*, char*, double, int, int) {};
                             static auto* s_dispatch = &dispatchVitureImu;
-                            CbImu imuCb = [](float* imu, double ts) {
+                            CbImu imuCb = [](float* imu, double /*ts*/) {
                                 if (!imu) return;
-                                const double ts_sec = (ts > 1e6) ? (ts * 1e-9) : nowSteadySec();
-                                // Carina IMU callback: [ax, ay, az, gx, gy, gz] -> AV-SLAM FLU
-                                (*s_dispatch)(static_cast<double>(imu[2]),
-                                              -static_cast<double>(imu[0]),
+                                // Use host steady clock so Carina IMU timestamps align directly with V4L2/MF RGB frames.
+                                // Verified on live VITURE Luma Ultra (0x1104): imu[0..2] is already Z-up gravity (+9.81 m/s^2 on imu[2])
+                                // and imu[3..5] is gyro rad/s.
+                                (*s_dispatch)(static_cast<double>(imu[0]),
                                               static_cast<double>(imu[1]),
-                                              static_cast<double>(imu[5]),
-                                              -static_cast<double>(imu[3]),
+                                              static_cast<double>(imu[2]),
+                                              static_cast<double>(imu[3]),
                                               static_cast<double>(imu[4]),
-                                              ts_sec);
+                                              static_cast<double>(imu[5]),
+                                              nowSteadySec());
                             };
                             if (fnRegCarina(prov, poseStub, vsyncStub, imuCb, camStub) == 0 &&
                                 fnInit(prov, nullptr, nullptr) == 0 &&

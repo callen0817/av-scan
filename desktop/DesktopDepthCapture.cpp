@@ -65,6 +65,7 @@ std::string DesktopDepthCapture::statusSummary() const {
 
 bool DesktopDepthCapture::start() {
     if (running_.load()) return true;
+    if (worker_.joinable()) worker_.join();
     frames_delivered_.store(0);
     running_.store(true);
     worker_ = std::thread(&DesktopDepthCapture::captureLoop, this);
@@ -72,7 +73,7 @@ bool DesktopDepthCapture::start() {
 }
 
 void DesktopDepthCapture::stop() {
-    if (!running_.exchange(false)) return;
+    running_.store(false);
     if (worker_.joinable()) worker_.join();
     std::lock_guard<std::mutex> lock(mutex_);
     status_summary_ = "IDLE";

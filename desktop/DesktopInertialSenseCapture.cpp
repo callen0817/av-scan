@@ -145,6 +145,7 @@ std::vector<InertialSensePortInfo> DesktopInertialSenseCapture::enumerateCandida
 
 bool DesktopInertialSenseCapture::start(const std::string& preferred_port) {
     if (running_.load()) return true;
+    if (worker_.joinable()) worker_.join();
     imu_samples_delivered_.store(0);
     nmea_sentences_delivered_.store(0);
     running_.store(true);
@@ -153,7 +154,7 @@ bool DesktopInertialSenseCapture::start(const std::string& preferred_port) {
 }
 
 void DesktopInertialSenseCapture::stop() {
-    if (!running_.exchange(false)) return;
+    running_.store(false);
     if (worker_.joinable()) worker_.join();
     std::lock_guard<std::mutex> lock(mutex_);
     status_summary_ = "IDLE";
