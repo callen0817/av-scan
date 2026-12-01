@@ -62,6 +62,62 @@ double resolveCameraFocalPx(const std::string& cam_name,
     return static_cast<double>(frameW) * 0.80;
 }
 
+// Gentle temporally-smoothed Gray-World Auto White Balance + low-light luminance lift.
+// Eliminates the cold-blue dim-room cast on VITURE Central RGB (0C45:636B) and UVC webcams
+// while leaving well-lit daylight frames virtually untouched (gains ~1.0).
+void applyGentleWhiteBalanceAndExposure(core::RgbFrame& rf,
+                                        double& ema_r, double& ema_g, double& ema_b,
+                                        bool& ema_init) {
+    const size_t n_pix = rf.rgb_bytes.size() / 3;
+    if (n_pix < 64) return;
+    double sr = 0.0, sg = 0.0, sb = 0.0;
+    size_t cnt = 0;
+    for (size_t i = 0; i < n_pix; i += 4) {
+        sr += rf.rgb_bytes[i * 3 + 0];
+        sg += rf.rgb_bytes[i * 3 + 1];
+        sb += rf.rgb_bytes[i * 3 + 2];
+        cnt++;
+    }
+    const double mr = std::max(4.0, sr / static_cast<double>(cnt));
+    const double mg = std::max(4.0, sg / static_cast<double>(cnt));
+    const double mb = std::max(4.0, sb / static_cast<double>(cnt));
+    if (!ema_init) {
+        ema_r = mr; ema_g = mg; ema_b = mb;
+        ema_init = true;
+    } else {
+        constexpr double kAlpha = 0.18;
+        ema_r = (1.0 - kAlpha) * ema_r + kAlpha * mr;
+        ema_g = (1.0 - kAlpha) * ema_g + kAlpha * mg;
+        ema_b = (1.0 - kAlpha) * ema_b + kAlpha * mb;
+    }
+
+    const double avg = (ema_r + ema_g + ema_b) / 3.0;
+    const double lift = (avg < 72.0) ? std::clamp(82.0 / std::max(avg, 26.0), 1.0, 1.65) : 1.0;
+    const double gr = std::clamp(avg / ema_r, 0.78, 1.48) * lift;
+    const double gg = std::clamp(avg / ema_g, 0.78, 1.48) * lift;
+    const double gb = std::clamp(avg / ema_b, 0.78, 1.48) * lift;
+
+    // Fast 256-entry per-channel LUT (zero per-pixel float math)
+    uint8_t lut_r[256], lut_g[256], lut_b[256];
+    for (int i = 0; i < 256; ++i) {
+        lut_r[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(i * gr + 0.5), 0, 255));
+        lut_g[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(i * gg + 0.5), 0, 255));
+        lut_b[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(i * gb + 0.5), 0, 255));
+    }
+    uint8_t* rgb = rf.rgb_bytes.data();
+    uint8_t* gray = rf.gray_bytes.data();
+    const bool has_gray = (rf.gray_bytes.size() == n_pix);
+    for (size_t i = 0; i < n_pix; ++i) {
+        const uint8_t r = lut_r[rgb[i * 3 + 0]];
+        const uint8_t g = lut_g[rgb[i * 3 + 1]];
+        const uint8_t b = lut_b[rgb[i * 3 + 2]];
+        rgb[i * 3 + 0] = r;
+        rgb[i * 3 + 1] = g;
+        rgb[i * 3 + 2] = b;
+        if (has_gray) gray[i] = static_cast<uint8_t>((77u * r + 150u * g + 29u * b) >> 8);
+    }
+}
+
 #ifdef __linux__
 bool isLinuxVitureCentralRgbDevice(int video_idx) {
     namespace fs = std::filesystem;
@@ -379,6 +435,8 @@ void DesktopCameraCapture::captureLoop() {
     double fps_window_start = steadyNowSec();
     uint64_t fps_window_frames = 0;
     uint64_t seq = 0;
+    double wb_ema_r = 128.0, wb_ema_g = 128.0, wb_ema_b = 128.0;
+    bool wb_ema_init = false;
 
     while (running_.load()) {
         DWORD streamIdx = 0, flags = 0;
@@ -472,6 +530,7 @@ void DesktopCameraCapture::captureLoop() {
                     }
                 }
                 buf->Unlock();
+                applyGentleWhiteBalanceAndExposure(rf, wb_ema_r, wb_ema_g, wb_ema_b, wb_ema_init);
 
                 frames_delivered_.fetch_add(1);
                 fps_window_frames++;
@@ -630,6 +689,36 @@ void DesktopCameraCapture::captureLoop() {
         status_summary_ = "LIVE (V4L2 " + std::to_string(frameW) + "x" + std::to_string(frameH) + "): " + chosen_name;
     }
 
+    // Configure clean low-light V4L2 camera controls (auto WB + aperture-priority AE + backlight + adaptive gain)
+    auto setV4l2Ctrl = [&](uint32_t id, int32_t val) {
+        v4l2_control ctrl{};
+        ctrl.id = id;
+        ctrl.value = val;
+        (void)::ioctl(fd, VIDIOC_S_CTRL, &ctrl);
+    };
+    setV4l2Ctrl(V4L2_CID_AUTO_WHITE_BALANCE, 1);
+    setV4l2Ctrl(V4L2_CID_EXPOSURE_AUTO, V4L2_EXPOSURE_APERTURE_PRIORITY);
+    setV4l2Ctrl(V4L2_CID_EXPOSURE_AUTO_PRIORITY, 1);
+    setV4l2Ctrl(V4L2_CID_BACKLIGHT_COMPENSATION, 1);
+    setV4l2Ctrl(V4L2_CID_GAMMA, 135);
+
+    bool has_gain_ctrl = false;
+    int32_t gain_min = 0, gain_max = 60, cur_gain = 0;
+    {
+        v4l2_queryctrl qctrl{};
+        qctrl.id = V4L2_CID_GAIN;
+        if (::ioctl(fd, VIDIOC_QUERYCTRL, &qctrl) == 0 && !(qctrl.flags & V4L2_CTRL_FLAG_DISABLED)) {
+            has_gain_ctrl = true;
+            gain_min = qctrl.minimum;
+            gain_max = std::min<int32_t>(qctrl.maximum, 60);
+            v4l2_control gcur{};
+            gcur.id = V4L2_CID_GAIN;
+            if (::ioctl(fd, VIDIOC_G_CTRL, &gcur) == 0) cur_gain = gcur.value;
+        }
+    }
+
+    double wb_ema_r = 128.0, wb_ema_g = 128.0, wb_ema_b = 128.0;
+    bool wb_ema_init = false;
     uint64_t seq = 0;
     double fps_t0 = steadyNowSec();
     uint64_t fps_cnt = 0;
@@ -715,6 +804,30 @@ void DesktopCameraCapture::captureLoop() {
             }
         }
         ::ioctl(fd, VIDIOC_QBUF, &b);
+
+        // Adaptive V4L2 sensor gain so dim rooms brighten naturally at the CMOS sensor
+        if (has_gain_ctrl && (seq % 8 == 1) && !rf.gray_bytes.empty()) {
+            double luma_sum = 0.0;
+            size_t luma_cnt = 0;
+            for (size_t i = 0; i < rf.gray_bytes.size(); i += 8) {
+                luma_sum += rf.gray_bytes[i];
+                luma_cnt++;
+            }
+            const double mean_luma = (luma_cnt > 0) ? (luma_sum / static_cast<double>(luma_cnt)) : 100.0;
+            int32_t next_gain = cur_gain;
+            if (mean_luma < 68.0) {
+                next_gain = std::min(gain_max, cur_gain + 10);
+            } else if (mean_luma > 155.0) {
+                next_gain = std::max(gain_min, cur_gain - 10);
+            }
+            if (next_gain != cur_gain) {
+                cur_gain = next_gain;
+                setV4l2Ctrl(V4L2_CID_GAIN, cur_gain);
+            }
+        }
+        if (pixfmt != V4L2_PIX_FMT_GREY) {
+            applyGentleWhiteBalanceAndExposure(rf, wb_ema_r, wb_ema_g, wb_ema_b, wb_ema_init);
+        }
 
         frames_delivered_.fetch_add(1);
         fps_cnt++;

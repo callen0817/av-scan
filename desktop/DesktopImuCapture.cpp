@@ -315,7 +315,7 @@ public:
         for (int y = kRad + 1; y < kH - kRad - 1; ++y) {
             for (int x = kMinDisp + kRad + 1; x < kW - kRad - 1; ++x) {
                 const size_t idx = static_cast<size_t>(y * kW + x);
-                if (!lut_l_[idx].valid || tex_l_[idx] < 6) continue;
+                if (!lut_l_[idx].valid || tex_l_[idx] < 3) continue;
 
                 const int max_d_here = std::min(kMaxDisp, x - kRad);
                 const int max_di = max_d_here - kMinDisp;
@@ -330,7 +330,7 @@ public:
                         best_di = di;
                     }
                 }
-                if (best_di < 0 || best_c >= 49 * 55) continue;
+                if (best_di < 0 || best_c >= 49 * 72) continue;
 
                 // Uniqueness margin check against all disparities |d - best_d| >= 2
                 uint16_t second_c = 65535;
@@ -339,14 +339,14 @@ public:
                     uint16_t c = cost_vol_[static_cast<size_t>(di) * n + idx];
                     if (c < second_c) second_c = c;
                 }
-                if (second_c < 65535 && static_cast<int>(best_c) * 100 > static_cast<int>(second_c) * 90) {
+                if (second_c < 65535 && static_cast<int>(best_c) * 100 > static_cast<int>(second_c) * 94) {
                     continue;
                 }
 
-                // Left-Right consistency check (|dL - dR| <= 1)
+                // Left-Right consistency check (|dL - dR| <= 2 tolerates slanted walls while rejecting occlusions)
                 const int best_d = kMinDisp + best_di;
                 const size_t idx_r = static_cast<size_t>(y * kW + (x - best_d));
-                if (std::abs(static_cast<int>(best_r_disp_[idx_r]) - best_d) > 1) continue;
+                if (std::abs(static_cast<int>(best_r_disp_[idx_r]) - best_d) > 2) continue;
 
                 // Parabolic subpixel disparity refinement
                 float d_sub = static_cast<float>(best_d);
@@ -365,11 +365,11 @@ public:
                 const float margin = (second_c > best_c)
                     ? std::clamp(static_cast<float>(second_c - best_c) / static_cast<float>(std::max<uint16_t>(second_c, 1)), 0.0f, 1.0f)
                     : 0.25f;
-                conf_raw_[idx] = std::clamp(0.45f + 1.2f * margin, 0.45f, 0.98f);
+                conf_raw_[idx] = std::clamp(0.42f + 1.2f * margin, 0.42f, 0.98f);
             }
         }
 
-        // 6. 3x3 median speckle filter on rectified stereo disparity (requires >= 5 valid neighbors)
+        // 6. 3x3 median speckle filter on rectified stereo disparity (requires >= 4 valid neighbors)
         std::fill(disp_med_.begin(), disp_med_.end(), 0.0f);
         float neigh[9];
         for (int y = kRad + 2; y < kH - kRad - 2; ++y) {
@@ -383,7 +383,7 @@ public:
                         if (v > 0.0f) neigh[cnt++] = v;
                     }
                 }
-                if (cnt >= 5) {
+                if (cnt >= 4) {
                     std::nth_element(neigh, neigh + cnt / 2, neigh + cnt);
                     disp_med_[idx] = neigh[cnt / 2];
                 }
@@ -453,6 +453,41 @@ public:
                 }
             }
         }
+
+        // 8. Surface-preserving 3x3 hole fill on RGB-warped depth (fills single-pixel warp gaps on continuous walls
+        //    without bridging across depth discontinuities)
+        std::vector<float> fill_z = out.depth_data;
+        std::vector<float> fill_c = out.confidence_data;
+        for (int y = 1; y < kH - 1; ++y) {
+            for (int x = 1; x < kW - 1; ++x) {
+                const size_t idx = static_cast<size_t>(y * kW + x);
+                if (out.depth_data[idx] > 0.0f) continue;
+                float nz[8];
+                float nc_sum = 0.0f;
+                int cnt = 0;
+                float zmin = 1e6f, zmax = -1e6f;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        const size_t nidx = static_cast<size_t>((y + dy) * kW + (x + dx));
+                        float zv = out.depth_data[nidx];
+                        if (zv > 0.0f) {
+                            nz[cnt++] = zv;
+                            nc_sum += out.confidence_data[nidx];
+                            if (zv < zmin) zmin = zv;
+                            if (zv > zmax) zmax = zv;
+                        }
+                    }
+                }
+                if (cnt >= 4 && (zmax - zmin) < 0.20f) {
+                    std::nth_element(nz, nz + cnt / 2, nz + cnt);
+                    fill_z[idx] = nz[cnt / 2];
+                    fill_c[idx] = (nc_sum / static_cast<float>(cnt)) * 0.90f;
+                }
+            }
+        }
+        out.depth_data.swap(fill_z);
+        out.confidence_data.swap(fill_c);
 
         size_t valid_cnt = 0;
         double conf_sum = 0.0;
@@ -630,23 +665,36 @@ struct VitureStereoAsyncWorker {
     std::vector<uint8_t> pending_l;
     std::vector<uint8_t> pending_r;
     double pending_ts{0.0};
+    CarinaVioPose pending_pose{};
     double last_enqueue_sec{0.0};
+    std::atomic<float> last_l0_mean{0.0f};
     bool has_pending{false};
     bool stop_req{false};
     std::thread thread;
 
-    void enqueueNonBlocking(const char* l0, const char* r0, int w, int h, double ts_sec) {
+    void enqueueNonBlocking(const char* l0, const char* r0, int w, int h, double ts_sec, const CarinaVioPose& vio_pose) {
         if (!l0 || !r0 || w != VitureCarinaStereoDepth::kSrcW || h != VitureCarinaStereoDepth::kSrcH) return;
+        // Fast subsampled mean of raw l0 for adaptive hardware stereo exposure controller
+        const auto* u8 = reinterpret_cast<const uint8_t*>(l0);
+        uint32_t sum = 0;
+        uint32_t cnt = 0;
+        const size_t total = static_cast<size_t>(w * h);
+        for (size_t i = 0; i < total; i += 64) {
+            sum += u8[i];
+            cnt++;
+        }
+        if (cnt > 0) last_l0_mean.store(static_cast<float>(sum) / static_cast<float>(cnt));
+
         std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
         if (!lk.owns_lock() || stop_req) return;
         if ((ts_sec - last_enqueue_sec) < 0.085) return;  // ~10-11 Hz stereo depth rate
         last_enqueue_sec = ts_sec;
-        const size_t bytes = static_cast<size_t>(w * h);
-        pending_l.resize(bytes);
-        pending_r.resize(bytes);
-        std::memcpy(pending_l.data(), l0, bytes);
-        std::memcpy(pending_r.data(), r0, bytes);
+        pending_l.resize(total);
+        pending_r.resize(total);
+        std::memcpy(pending_l.data(), l0, total);
+        std::memcpy(pending_r.data(), r0, total);
         pending_ts = ts_sec;
+        pending_pose = vio_pose;
         has_pending = true;
         lk.unlock();
         cv.notify_one();
@@ -662,6 +710,39 @@ struct VitureStereoAsyncWorker {
     }
 };
 
+bool convertCarinaGlPoseToFlu(const float pose7[7], int pose_status,
+                              double ts_sec,
+                              bool& has_origin, math::Vec3d& origin_t_flu,
+                              CarinaVioPose& out_pose) {
+    for (int i = 0; i < 7; ++i) {
+        if (!std::isfinite(pose7[i])) return false;
+    }
+    const double px = pose7[0], py = pose7[1], pz = pose7[2];
+    const double qw = pose7[3], qx = pose7[4], qy = pose7[5], qz = pose7[6];
+    const double qnorm = std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+    if (qnorm < 0.85 || qnorm > 1.15) return false;
+    // Ignore uninitialized identity pose during the first ~0.5 s VIO warmup
+    const double pos_mag = std::abs(px) + std::abs(py) + std::abs(pz);
+    const double rot_mag = std::abs(qx) + std::abs(qy) + std::abs(qz);
+    if (pos_mag < 1e-4 && rot_mag < 1e-4) return false;
+
+    // OpenGL (+X right, +Y up, +Z back) -> AV-SLAM FLU (+X fwd, +Y left, +Z up)
+    // Note: math::Quatd constructor is (x, y, z, w)!
+    math::Vec3d t_flu(-pz, -px, py);
+    math::Quatd q_flu(-qz / qnorm, -qx / qnorm, qy / qnorm, qw / qnorm);
+    q_flu.normalize();
+
+    if (!has_origin) {
+        origin_t_flu = t_flu;
+        has_origin = true;
+    }
+    out_pose.timestamp_sec = ts_sec;
+    out_pose.T_world_body = math::SE3d(math::SO3d(q_flu), t_flu - origin_t_flu);
+    out_pose.stable = (pose_status == 0);
+    out_pose.valid = true;
+    return true;
+}
+
 }  // namespace
 
 DesktopImuCapture::~DesktopImuCapture() {
@@ -676,6 +757,16 @@ void DesktopImuCapture::setImuCallback(ImuCallback cb) {
 void DesktopImuCapture::setDepthCallback(DepthCallback cb) {
     std::lock_guard<std::mutex> lock(mutex_);
     on_depth_ = std::move(cb);
+}
+
+void DesktopImuCapture::setVioDepthCallback(VioDepthCallback cb) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    on_vio_depth_ = std::move(cb);
+}
+
+CarinaVioPose DesktopImuCapture::latestVioPose() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return latest_vio_pose_;
 }
 
 std::string DesktopImuCapture::statusSummary() const {
@@ -803,6 +894,11 @@ bool DesktopImuCapture::start(const std::string& preferred_imu_id) {
     samples_delivered_.store(0);
     depth_frames_delivered_.store(0);
     stereo_depth_active_.store(false);
+    carina_vio_active_.store(false);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        latest_vio_pose_ = CarinaVioPose{};
+    }
     running_.store(true);
     worker_ = std::thread(&DesktopImuCapture::captureLoop, this, preferred_imu_id);
     return true;
@@ -812,7 +908,9 @@ void DesktopImuCapture::stop() {
     running_.store(false);
     if (worker_.joinable()) worker_.join();
     stereo_depth_active_.store(false);
+    carina_vio_active_.store(false);
     std::lock_guard<std::mutex> lock(mutex_);
+    latest_vio_pose_ = CarinaVioPose{};
     status_summary_ = "IDLE";
     depth_status_summary_ = "IDLE";
 }
@@ -854,6 +952,9 @@ void DesktopImuCapture::captureLoop(std::string preferred_imu_id) {
             using FnRegImuRaw = int (*)(void*, CbImuRaw);
             using FnOpenImu = int (*)(void*, uint8_t, uint8_t);
             using FnCloseImu = int (*)(void*, uint8_t);
+            using FnGetGlPoseCarina = int (*)(void*, float*, double, int*);
+            using FnSetAutoExpCarina = int (*)(void*);
+            using FnSetManualExpCarina = int (*)(void*, float, int);
 
             void* sdk_handle = nullptr;
             auto loadSym = [&](const char* name) -> void* {
@@ -937,6 +1038,9 @@ void DesktopImuCapture::captureLoop(std::string preferred_imu_id) {
                 auto fnRegRaw = reinterpret_cast<FnRegImuRaw>(loadSym("xr_device_provider_register_imu_raw_callback"));
                 auto fnOpenImu = reinterpret_cast<FnOpenImu>(loadSym("xr_device_provider_open_imu"));
                 auto fnCloseImu = reinterpret_cast<FnCloseImu>(loadSym("xr_device_provider_close_imu"));
+                auto fnGetGlPose = reinterpret_cast<FnGetGlPoseCarina>(loadSym("xr_device_provider_get_gl_pose_carina"));
+                auto fnSetAutoExp = reinterpret_cast<FnSetAutoExpCarina>(loadSym("xr_device_provider_set_auto_exposure_carina"));
+                auto fnSetManualExp = reinterpret_cast<FnSetManualExpCarina>(loadSym("xr_device_provider_set_manual_exposure_carina"));
 
                 if (fnCreate && fnInit && fnStart) {
                     if (void* prov = fnCreate(viture_pid)) {
@@ -997,6 +1101,7 @@ void DesktopImuCapture::captureLoop(std::string preferred_imu_id) {
                                 uint64_t depth_seq = 0;
                                 while (true) {
                                     double ts_sec = 0.0;
+                                    CarinaVioPose frame_pose{};
                                     {
                                         std::unique_lock<std::mutex> lk(sw_raw->mtx);
                                         sw_raw->cv.wait(lk, [&]() { return sw_raw->stop_req || sw_raw->has_pending; });
@@ -1004,6 +1109,7 @@ void DesktopImuCapture::captureLoop(std::string preferred_imu_id) {
                                         local_l.swap(sw_raw->pending_l);
                                         local_r.swap(sw_raw->pending_r);
                                         ts_sec = sw_raw->pending_ts;
+                                        frame_pose = sw_raw->pending_pose;
                                         sw_raw->has_pending = false;
                                     }
                                     if (!running_.load()) break;
@@ -1014,16 +1120,20 @@ void DesktopImuCapture::captureLoop(std::string preferred_imu_id) {
                                     sensors::DepthFrame df;
                                     const size_t valid_px = engine.computeDepthFrame(
                                         local_l.data(), local_r.data(), ++depth_seq, ts_sec, df);
-                                    if (valid_px >= 300) {
+                                    if (valid_px >= 250) {
                                         depth_frames_delivered_.fetch_add(1);
                                         stereo_depth_active_.store(true);
                                         DepthCallback dcb;
+                                        VioDepthCallback vdcb;
                                         {
                                             std::lock_guard<std::mutex> lock(mutex_);
-                                            depth_status_summary_ =
-                                                "DEPTH [320x240]: VITURE Stereo 136mm -> Central RGB";
+                                            depth_status_summary_ = frame_pose.valid
+                                                ? "DEPTH [320x240]: VITURE Stereo 136mm + 6DoF VIO"
+                                                : "DEPTH [320x240]: VITURE Stereo 136mm -> Central RGB";
                                             dcb = on_depth_;
+                                            vdcb = on_vio_depth_;
                                         }
+                                        if (vdcb) vdcb(df, frame_pose);
                                         if (dcb) dcb(df);
                                     }
                                 }
@@ -1034,8 +1144,11 @@ void DesktopImuCapture::captureLoop(std::string preferred_imu_id) {
                             CbCam camCb = [](char* l0, char* r0, char* /*l1*/, char* /*r1*/,
                                              double /*ts*/, int w, int h) {
                                 auto* sw = s_stereo_worker.load();
+                                auto* self = s_viture_self.load();
                                 if (sw && l0 && r0) {
-                                    sw->enqueueNonBlocking(l0, r0, w, h, nowSteadySec());
+                                    CarinaVioPose snap_pose{};
+                                    if (self) snap_pose = self->latestVioPose();
+                                    sw->enqueueNonBlocking(l0, r0, w, h, nowSteadySec(), snap_pose);
                                 }
                             };
                             static auto* s_dispatch = &dispatchVitureImu;
@@ -1092,10 +1205,68 @@ void DesktopImuCapture::captureLoop(std::string preferred_imu_id) {
                             {
                                 std::lock_guard<std::mutex> lock(mutex_);
                                 status_summary_ = (dev_type == 2)
-                                    ? "ACTIVE: VITURE Luma Ultra XR 775Hz IMU (Carina SDK)"
+                                    ? "ACTIVE: VITURE Luma Ultra XR 775Hz IMU + 6DoF VIO (Carina SDK)"
                                     : "ACTIVE: VITURE XR IMU (VITURE SDK)";
                             }
+                            // Start Carina monochrome stereo cameras at balanced indoor exposure (6ms, gain 10)
+                            // and adapt dynamically so dim rooms lift ~6x for both 6-DoF VIO and dense stereo depth!
+                            float cur_exp_ms = 6.0f;
+                            int cur_exp_gain = 10;
+                            bool auto_exp_active = false;
+                            double last_exp_adj_sec = nowSteadySec();
+                            if (dev_type == 2 && fnSetManualExp) {
+                                fnSetManualExp(prov, cur_exp_ms, cur_exp_gain);
+                            }
+
+                            bool has_vio_origin = false;
+                            math::Vec3d vio_origin_t{0.0, 0.0, 0.0};
+
                             while (running_.load()) {
+                                const double now_s = nowSteadySec();
+                                // Poll hardware 6-DoF Carina VIO pose at ~100 Hz on owning Carina thread
+                                if (dev_type == 2 && fnGetGlPose) {
+                                    float pose7[7]{};
+                                    int pose_status = 1;
+                                    if (fnGetGlPose(prov, pose7, 0.0, &pose_status) == 0) {
+                                        CarinaVioPose vp;
+                                        if (convertCarinaGlPoseToFlu(pose7, pose_status, now_s,
+                                                                     has_vio_origin, vio_origin_t, vp)) {
+                                            carina_vio_active_.store(true);
+                                            std::lock_guard<std::mutex> lock(mutex_);
+                                            latest_vio_pose_ = vp;
+                                        }
+                                    }
+                                }
+                                // Adaptive hardware stereo exposure every 0.45 s based on raw l0 brightness
+                                if (dev_type == 2 && stereo_worker && (now_s - last_exp_adj_sec) >= 0.45) {
+                                    last_exp_adj_sec = now_s;
+                                    const float l0_mean = stereo_worker->last_l0_mean.load();
+                                    if (l0_mean > 0.5f) {
+                                        if (l0_mean < 45.0f && fnSetManualExp) {
+                                            float next_ms = std::min(8.0f, cur_exp_ms + 1.0f);
+                                            int next_gain = std::min(15, cur_exp_gain + 3);
+                                            if (auto_exp_active || next_ms != cur_exp_ms || next_gain != cur_exp_gain) {
+                                                cur_exp_ms = next_ms;
+                                                cur_exp_gain = next_gain;
+                                                auto_exp_active = false;
+                                                fnSetManualExp(prov, cur_exp_ms, cur_exp_gain);
+                                            }
+                                        } else if (l0_mean > 155.0f) {
+                                            if (l0_mean > 185.0f && fnSetAutoExp && !auto_exp_active) {
+                                                auto_exp_active = true;
+                                                fnSetAutoExp(prov);
+                                            } else if (fnSetManualExp && !auto_exp_active) {
+                                                float next_ms = std::max(0.5f, cur_exp_ms * 0.65f);
+                                                int next_gain = std::max(0, cur_exp_gain - 3);
+                                                if (next_ms != cur_exp_ms || next_gain != cur_exp_gain) {
+                                                    cur_exp_ms = next_ms;
+                                                    cur_exp_gain = next_gain;
+                                                    fnSetManualExp(prov, cur_exp_ms, cur_exp_gain);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
                             }
                             if (used_raw_imu && fnCloseImu) fnCloseImu(prov, 0);
@@ -1109,6 +1280,7 @@ void DesktopImuCapture::captureLoop(std::string preferred_imu_id) {
                                 stereo_worker.reset();
                             }
                             stereo_depth_active_.store(false);
+                            carina_vio_active_.store(false);
                             closeSdk();
                             return;
                         }

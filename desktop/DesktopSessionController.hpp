@@ -342,12 +342,25 @@ private:
     std::string active_universal_profile_name_{"ScanAR V4 (RoboSense Airy + Orbbec Gemini 336L)"};
     bool current_scan_used_{false};
 
+    struct StampedVioDepth {
+        sensors::DepthFrame depth;
+        CarinaVioPose vio_pose;
+    };
+
     std::mutex mono_rgb_mutex_;
     std::deque<core::RgbFrame> standalone_rgb_queue_;
     std::optional<core::RgbFrame> latest_standalone_rgb_;
     std::deque<sensors::DepthFrame> standalone_depth_queue_;
+    std::deque<StampedVioDepth> vio_depth_queue_;
     std::deque<core::ImuMeasurement> standalone_imu_queue_;
     std::optional<sensors::GnssRtkMeasurement> pending_gnss_fix_;
+
+    std::vector<core::SlamState> vio_trajectory_;
+    bool using_carina_vio_{false};
+    uint64_t vio_frames_fused_{0};
+    math::SE3d last_vio_kf_pose_{math::SE3d::Identity()};
+    bool has_vio_kf_{false};
+    double scan_start_sec_{0.0};
 
     // Multi-LiDAR & Multi-Camera runtime slots
     mutable std::mutex multi_sensor_mutex_;
