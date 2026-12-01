@@ -747,6 +747,14 @@ void rebuildLiveVoxelIndex(
             [fm removeItemAtPath:[chunksDir stringByAppendingPathComponent:entry] error:nil];
         }
     }
+    // Also clear stale synthesized virtual station panos so a new scan never shares old panos
+    NSString *panosDir = [_activeProjectDir stringByAppendingPathComponent:@"panos"];
+    NSArray<NSString *> *oldPanos = [fm contentsOfDirectoryAtPath:panosDir error:nil];
+    for (NSString *entry in oldPanos) {
+        if ([entry hasPrefix:@"st_"] && [entry hasSuffix:@".png"]) {
+            [fm removeItemAtPath:[panosDir stringByAppendingPathComponent:entry] error:nil];
+        }
+    }
 
     {
         std::lock_guard<std::mutex> lock(_stateMutex);

@@ -18,6 +18,7 @@
 #include <setupapi.h>
 #include <hidsdi.h>
 #elif defined(__linux__)
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <unistd.h>
@@ -227,9 +228,94 @@ void DesktopImuCapture::stop() {
 
 void DesktopImuCapture::captureLoop(std::string preferred_imu_id) {
 #ifdef AVSLAM_HAS_ORBBEC_SDK
-    // Priority 0 (non-Airy): VITURE Luma Ultra / Pro XR 775Hz USB-C HID IMU
+    // Priority 0 (non-Airy): VITURE Luma Ultra / Pro XR 775Hz IMU (Carina SDK libglasses.so / glasses.dll OR USB-C HID)
     const bool try_viture = preferred_imu_id.empty() || (preferred_imu_id == "viture_xr_imu");
     if (try_viture) {
+        // 0a. Try dynamic Carina XR Driver SDK (libglasses.so on Jetson/Linux, glasses.dll on Windows)
+        using FnCreate = void* (*)(uint16_t);
+        using FnInit = int (*)(void*, const char*, const char*);
+        using FnStart = int (*)(void*);
+        using FnStop = int (*)(void*);
+        using FnShutdown = int (*)(void*);
+        using FnDestroy = void (*)(void*);
+        using CbPose = void (*)(const float*, double);
+        using CbVsync = void (*)(double);
+        using CbImu = void (*)(const float*, double);
+        using CbCam = void (*)(void*, void*, void*, void*, double, int, int);
+        using FnRegCb = int (*)(void*, CbPose, CbVsync, CbImu, CbCam);
+
+        void* sdk_handle = nullptr;
+        auto loadSym = [&](const char* name) -> void* {
+#ifdef _WIN32
+            return sdk_handle ? reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(sdk_handle), name)) : nullptr;
+#elif defined(__linux__)
+            return sdk_handle ? dlsym(sdk_handle, name) : nullptr;
+#else
+            (void)name; return nullptr;
+#endif
+        };
+#ifdef _WIN32
+        const wchar_t* winPaths[] = {L"glasses.dll", L"plugins\\glasses.dll", L"third_party\\viture\\glasses.dll"};
+        for (const auto* p : winPaths) {
+            if (HMODULE m = LoadLibraryW(p)) { sdk_handle = m; break; }
+        }
+#elif defined(__linux__)
+        const char* linPaths[] = {
+            "/home/scanar/av_scan/third_party/viture/xr_driver_lib/libglasses.so",
+            "/usr/local/lib/libglasses.so",
+            "/usr/lib/libglasses.so",
+            "plugins/libglasses.so"
+        };
+        for (const auto* p : linPaths) {
+            if (void* m = dlopen(p, RTLD_NOW)) { sdk_handle = m; break; }
+        }
+#endif
+        if (sdk_handle) {
+            auto fnCreate = reinterpret_cast<FnCreate>(loadSym("xr_device_provider_create"));
+            auto fnInit = reinterpret_cast<FnInit>(loadSym("xr_device_provider_initialize"));
+            auto fnStart = reinterpret_cast<FnStart>(loadSym("xr_device_provider_start"));
+            auto fnStop = reinterpret_cast<FnStop>(loadSym("xr_device_provider_stop"));
+            auto fnShutdown = reinterpret_cast<FnShutdown>(loadSym("xr_device_provider_shutdown"));
+            auto fnDestroy = reinterpret_cast<FnDestroy>(loadSym("xr_device_provider_destroy"));
+            auto fnReg = reinterpret_cast<FnRegCb>(loadSym("xr_device_provider_register_callbacks_carina"));
+            if (fnCreate && fnInit && fnStart && fnReg) {
+                if (void* prov = fnCreate(0x1104)) {
+                    static DesktopImuCapture* s_viture_self = nullptr;
+                    s_viture_self = this;
+                    CbImu imuCb = [](const float* imu, double ts) {
+                        if (!imu || !s_viture_self || !s_viture_self->running_.load()) return;
+                        core::ImuMeasurement meas;
+                        meas.timestamp_sec = (ts > 1e6) ? (ts * 1e-9) : nowSteadySec();
+                        // Carina IMU callback: [ax, ay, az, gx, gy, gz] -> FLU
+                        meas.accel_mps2 = math::Vec3d(imu[2], -imu[0], imu[1]);
+                        meas.gyro_rads  = math::Vec3d(imu[5], -imu[3], imu[4]);
+                        s_viture_self->samples_delivered_.fetch_add(1);
+                        ImuCallback cb;
+                        { std::lock_guard<std::mutex> lock(s_viture_self->mutex_); cb = s_viture_self->on_imu_; }
+                        if (cb) cb(meas);
+                    };
+                    if (fnInit(prov, nullptr, nullptr) == 0 &&
+                        fnReg(prov, nullptr, nullptr, imuCb, nullptr) == 0 &&
+                        fnStart(prov) == 0) {
+                        {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            status_summary_ = "ACTIVE: VITURE Luma Ultra XR 775Hz IMU (Carina SDK)";
+                        }
+                        while (running_.load()) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        }
+                        if (fnStop) fnStop(prov);
+                        if (fnShutdown) fnShutdown(prov);
+                        if (fnDestroy) fnDestroy(prov);
+                        s_viture_self = nullptr;
+                        return;
+                    }
+                    if (fnDestroy) fnDestroy(prov);
+                }
+            }
+        }
+
+        // 0b. Direct USB-C HID fallback (no vendor SDK required)
 #ifdef _WIN32
         std::wstring hidPath = findVitureHidDevicePath();
         if (!hidPath.empty()) {
