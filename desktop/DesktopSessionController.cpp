@@ -237,6 +237,7 @@ DesktopSessionController::DesktopSessionController() {
     cslam_transport_ = std::make_unique<cslam::CollaborativeLanTransport>();
 
     setupCallbacks();
+    licensing::LicenseManager::instance().initialize(projectsRootDir());
 
     // Default to ScanAR Orbbec Gemini 336L + Airy profile on Desktop if available
     const auto& profiles = core::DeviceProfileRegistry::instance().allProfiles();
@@ -829,6 +830,51 @@ std::string DesktopSessionController::liveAiryModeSummary() const {
     return udp_receiver_ ? udp_receiver_->liveAiryModeSummary() : "Indoor/Survey";
 }
 
+licensing::SensorOrigin DesktopSessionController::classifyCameraOrigin(const std::string& cam_name) {
+    std::string lo = cam_name;
+    std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lo.find("surface camera") != std::string::npos ||
+        lo.find("integrated") != std::string::npos ||
+        lo.find("built-in") != std::string::npos ||
+        lo.find("facetime") != std::string::npos ||
+        lo.find("truevision") != std::string::npos ||
+        lo.find("easycamera") != std::string::npos ||
+        lo.find("user facing") != std::string::npos ||
+        lo.find("internal") != std::string::npos) {
+        return licensing::SensorOrigin::NATIVE;
+    }
+    if (lo.find("orbbec") != std::string::npos ||
+        lo.find("gemini") != std::string::npos ||
+        lo.find("336") != std::string::npos ||
+        lo.find("scanar") != std::string::npos ||
+        lo.find("shutter") != std::string::npos ||
+        lo.find("fisheye") != std::string::npos) {
+        return licensing::SensorOrigin::EXTERNAL_AV;
+    }
+    return licensing::SensorOrigin::EXTERNAL_THIRD_PARTY;
+}
+
+std::string DesktopSessionController::lastLicenseNotice() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return last_license_notice_;
+}
+
+bool DesktopSessionController::activateLicenseKey(const std::string& key,
+                                                  const std::string& email,
+                                                  const std::string& provider,
+                                                  std::string& out_msg) {
+    bool ok = licensing::LicenseManager::instance().activateProductKey(key, email, provider, out_msg);
+    if (ok) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        last_license_notice_.clear();
+    }
+    return ok;
+}
+
+void DesktopSessionController::signOutLicense() {
+    licensing::LicenseManager::instance().signOutToFree();
+}
+
 bool DesktopSessionController::startScanning() {
     if (is_scanning_.load()) return true;
 
@@ -840,22 +886,73 @@ bool DesktopSessionController::startScanning() {
     project_store_.initializeProject(active_scan_dir_, active_project_id_, active_scan_name_);
     current_scan_used_ = true;
 
-    const bool use_lidar = (sensor_toggles_.lidar_mode != SensorSelectionMode::DISABLED_NONE) &&
-                           (sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_DEPTH) &&
-                           (sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_MONOCULAR);
-    const bool use_rgb   = (sensor_toggles_.rgb_mode != SensorSelectionMode::DISABLED_NONE);
-    const bool use_depth = (sensor_toggles_.depth_mode != SensorSelectionMode::DISABLED_NONE) &&
-                           (sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_MONOCULAR);
+    const auto ent = licensing::LicenseManager::instance().currentEntitlements();
+    const bool allow_ext = ent.external_sensors;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        last_license_notice_.clear();
+    }
+
+    bool use_lidar = (sensor_toggles_.lidar_mode != SensorSelectionMode::DISABLED_NONE) &&
+                     (sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_DEPTH) &&
+                     (sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_MONOCULAR);
+    bool use_rgb   = (sensor_toggles_.rgb_mode != SensorSelectionMode::DISABLED_NONE);
+    bool use_depth = (sensor_toggles_.depth_mode != SensorSelectionMode::DISABLED_NONE) &&
+                     (sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_MONOCULAR);
+
+    // Enforce commercial entitlement boundary: Free tier allows ALL native/built-in sensors,
+    // while external sensors (Airy, 336L, VITURE, external USB webcams, RTK) require a paid or comp license.
+    if (!allow_ext) {
+        if (use_lidar) {
+            auto chk = licensing::LicenseManager::instance().checkSensorEntitlement(
+                licensing::SensorOrigin::EXTERNAL_AV, "RoboSense Airy LiDAR");
+            use_lidar = false;
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            last_license_notice_ = chk.upgrade_prompt;
+        }
+        if (use_depth) {
+            auto chk = licensing::LicenseManager::instance().checkSensorEntitlement(
+                licensing::SensorOrigin::EXTERNAL_AV, "External Depth / Stereo Sensor");
+            use_depth = false;
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (last_license_notice_.empty()) last_license_notice_ = chk.upgrade_prompt;
+        }
+        if (use_rgb) {
+            std::string cur_cam = camera_.exactCameraNameOverride();
+            auto cams = availableCameraNames();
+            if (cur_cam.empty() && !cams.empty()) cur_cam = cams.front();
+            if (!cur_cam.empty() && classifyCameraOrigin(cur_cam) != licensing::SensorOrigin::NATIVE) {
+                // Fall back to any native built-in webcam if present; otherwise block external USB camera
+                std::string native_cam;
+                for (const auto& c : cams) {
+                    if (classifyCameraOrigin(c) == licensing::SensorOrigin::NATIVE) {
+                        native_cam = c;
+                        break;
+                    }
+                }
+                if (!native_cam.empty()) {
+                    camera_.setExactCameraNameOverride(native_cam);
+                } else {
+                    auto chk = licensing::LicenseManager::instance().checkSensorEntitlement(
+                        classifyCameraOrigin(cur_cam), cur_cam);
+                    use_rgb = false;
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    if (last_license_notice_.empty()) last_license_notice_ = chk.upgrade_prompt;
+                }
+            }
+        }
+    }
+
     const bool force_viture_depth =
-        use_depth && (sensor_toggles_.depth_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
+        allow_ext && use_depth && (sensor_toggles_.depth_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
                       sensor_toggles_.depth_source_id == "viture_carina_stereo_depth");
     const bool use_viture_stereo =
-        use_depth && (force_viture_depth ||
+        allow_ext && use_depth && (force_viture_depth ||
                       (sensor_toggles_.depth_mode == SensorSelectionMode::AUTO && host_imu_.hasVitureStereoDepth()));
-    const bool use_inertial_sense = (sensor_toggles_.imu_mode == SensorSelectionMode::AUTO) ||
+    const bool use_inertial_sense = allow_ext && ((sensor_toggles_.imu_mode == SensorSelectionMode::AUTO) ||
                                     (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
                                      sensor_toggles_.imu_source_id == "inertial_sense_imu") ||
-                                    (sensor_toggles_.gnss_mode != SensorSelectionMode::DISABLED_NONE);
+                                    (sensor_toggles_.gnss_mode != SensorSelectionMode::DISABLED_NONE));
     const bool use_host_imu = (sensor_toggles_.imu_mode == SensorSelectionMode::AUTO) ||
                               (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
                                sensor_toggles_.imu_source_id != "airy_imu" &&

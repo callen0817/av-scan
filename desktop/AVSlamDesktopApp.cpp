@@ -232,6 +232,11 @@ int main(int argc, char** argv) {
     bool show_hardware_window = controller.hasPendingHardwareOptimization();
     bool show_gcp_window = false;
     bool show_multi_rig_window = false;
+    bool show_account_window = false;
+    char auth_email_buf[128] = "";
+    char auth_pass_buf[128] = "";
+    char license_key_buf[128] = "";
+    std::string license_ui_status;
     bool gcp_pick_mode = false;
     char gcp_csv_path[256] = "civil_control.csv";
     char tie_scan_dir[256] = "";
@@ -459,6 +464,17 @@ int main(int argc, char** argv) {
                 auto rec = controller.applySmartSensorOptimization(false);
                 optimize_status = rec.summary;
                 show_multi_rig_window = true;
+            }
+            {
+                std::string badge = controller.licenseBadgeLabel();
+                char acc_btn[64];
+                std::snprintf(acc_btn, sizeof(acc_btn), "Account: %s", badge.c_str());
+                ImVec4 col = (badge == "FREE")
+                    ? ImVec4(0.65f, 0.45f, 0.12f, 1.0f)
+                    : ImVec4(0.16f, 0.48f, 0.30f, 1.0f);
+                ImGui::PushStyleColor(ImGuiCol_Button, col);
+                if (ImGui::Button(acc_btn)) show_account_window = !show_account_window;
+                ImGui::PopStyleColor();
             }
             {
                 auto gcp_cnt = controller.controlPoints().size();
@@ -1271,6 +1287,74 @@ int main(int argc, char** argv) {
                 if (ch) controller.updateExtraGnssConfig(i, cfg);
                 ImGui::PopID();
             }
+            ImGui::End();
+        }
+
+        // Account, Sign-In & Commercial License Window
+        if (show_account_window) {
+            ImGui::Begin("AV Scan Account & License", &show_account_window, ImGuiWindowFlags_AlwaysAutoResize);
+            auto lease = avscan::licensing::LicenseManager::instance().currentLease();
+            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "CURRENT PLAN: %s", controller.licenseBadgeLabel().c_str());
+            ImGui::TextDisabled("%s", controller.licenseStatusSummary().c_str());
+            ImGui::TextDisabled("Host Device ID: %s", avscan::licensing::LicenseManager::instance().hostDeviceId().c_str());
+            if (!lease.account_email.empty()) {
+                ImGui::Text("Signed in: %s (%s)", lease.account_email.c_str(), lease.auth_provider.c_str());
+            }
+            std::string notice = controller.lastLicenseNotice();
+            if (!notice.empty()) {
+                ImGui::Separator();
+                ImGui::TextColored(ImVec4(0.98f, 0.75f, 0.25f, 1.0f), "%s", notice.c_str());
+            }
+
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "SIGN IN / SIGN UP (admin.artificialviz.com)");
+            auto openAuthUrl = [](const char* provider) {
+                std::string url = std::string("https://admin.artificialviz.com/auth/av-scan?provider=") + provider +
+                                  "&host_id=" + avscan::licensing::LicenseManager::instance().hostDeviceId();
+#if defined(_WIN32)
+                std::string cmd = "start \"\" \"" + url + "\"";
+                std::system(cmd.c_str());
+#elif defined(__linux__)
+                std::string cmd = "xdg-open \"" + url + "\" >/dev/null 2>&1 &";
+                std::system(cmd.c_str());
+#endif
+            };
+            if (ImGui::Button("Sign in with Google", ImVec2(170, 28))) {
+                openAuthUrl("google");
+                license_ui_status = "Opened Google Sign-In in browser. Paste your Product Key below once signed in.";
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Sign in with Apple", ImVec2(170, 28))) {
+                openAuthUrl("apple");
+                license_ui_status = "Opened Apple Sign-In in browser. Paste your Product Key below once signed in.";
+            }
+            ImGui::InputText("Email", auth_email_buf, sizeof(auth_email_buf));
+            ImGui::InputText("Password", auth_pass_buf, sizeof(auth_pass_buf), ImGuiInputTextFlags_Password);
+            if (ImGui::Button("Sign In / Create Email Account", ImVec2(230, 28))) {
+                openAuthUrl("email");
+                license_ui_status = "Opened Email Sign-In / Sign-Up in browser.";
+            }
+
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "PRODUCT KEY / PARTNER COMP GRANT");
+            ImGui::InputText("Key (AVSC-... or AVCOMP-...)", license_key_buf, sizeof(license_key_buf));
+            if (ImGui::Button("Activate License Key", ImVec2(200, 30))) {
+                std::string msg;
+                controller.activateLicenseKey(license_key_buf, auth_email_buf, "product_key", msg);
+                license_ui_status = msg;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Sign Out (Revert to Free)", ImVec2(190, 30))) {
+                controller.signOutLicense();
+                license_ui_status = "Signed out — reverted to AV Scan Free (native built-in sensors).";
+            }
+            if (!license_ui_status.empty()) {
+                ImGui::Spacing();
+                ImGui::TextColored(ImVec4(0.29f, 0.87f, 0.50f, 1.0f), "%s", license_ui_status.c_str());
+            }
+            ImGui::Separator();
+            ImGui::TextDisabled("Free ($0): Native built-in sensors | scanAR Owner ($3K/yr, $1.5K Founders 100) | Universal ($5K/yr)");
+            ImGui::TextDisabled("1 active host at a time · 24h offline lease · 3 devices/mo (+1 per extra scanAR; scanHUB exempt)");
             ImGui::End();
         }
 

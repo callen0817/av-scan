@@ -257,6 +257,184 @@
 }
 @end
 
+// Native iOS/iPadOS Account, Sign-In (Apple / Google / Email) & Product Key / Comp Grant Sheet
+@interface AVAccountLicenseViewController : UIViewController
+- (instancetype)initWithBridge:(AVScanCoreBridge *)bridge onUpdated:(void (^)(void))onUpdated;
+@end
+
+@implementation AVAccountLicenseViewController {
+    AVScanCoreBridge *_bridge;
+    void (^_onUpdated)(void);
+    UILabel *_planLabel;
+    UILabel *_statusLabel;
+    UILabel *_msgLabel;
+    UITextField *_emailField;
+    UITextField *_keyField;
+}
+
+- (instancetype)initWithBridge:(AVScanCoreBridge *)bridge onUpdated:(void (^)(void))onUpdated {
+    self = [super init];
+    if (self) {
+        _bridge = bridge;
+        _onUpdated = [onUpdated copy];
+    }
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"AV Scan Account & License";
+    self.view.backgroundColor = [UIColor colorWithRed:14.0/255.0 green:16.0/255.0 blue:22.0/255.0 alpha:1.0];
+    self.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                      target:self
+                                                      action:@selector(onDone)];
+
+    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+    scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:scroll];
+
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 12.0;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:20.0],
+        [stack.leadingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.leadingAnchor constant:20.0],
+        [stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor constant:-20.0],
+        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-24.0]
+    ]];
+
+    _planLabel = [[UILabel alloc] init];
+    _planLabel.textColor = [AppleGlassTheme goldBright];
+    _planLabel.font = [UIFont systemFontOfSize:20.0 weight:UIFontWeightBold];
+    [stack addArrangedSubview:_planLabel];
+
+    _statusLabel = [[UILabel alloc] init];
+    _statusLabel.textColor = [UIColor colorWithWhite:0.82 alpha:1.0];
+    _statusLabel.font = [UIFont monospacedSystemFontOfSize:12.0 weight:UIFontWeightRegular];
+    _statusLabel.numberOfLines = 4;
+    [stack addArrangedSubview:_statusLabel];
+
+    UIStackView *oauthRow = [[UIStackView alloc] init];
+    oauthRow.axis = UILayoutConstraintAxisHorizontal;
+    oauthRow.distribution = UIStackViewDistributionFillEqually;
+    oauthRow.spacing = 10.0;
+
+    UIButton *appleBtn = [AppleGlassTheme createGlassButtonWithTitle:@"Sign in with Apple"
+                                                           baseColor:[UIColor colorWithWhite:0.20 alpha:1.0]
+                                                        cornerRadius:10.0];
+    [appleBtn addTarget:self action:@selector(onSignInApple) forControlEvents:UIControlEventTouchUpInside];
+    [appleBtn.heightAnchor constraintEqualToConstant:44.0].active = YES;
+
+    UIButton *googleBtn = [AppleGlassTheme createGlassButtonWithTitle:@"Sign in with Google"
+                                                            baseColor:[UIColor colorWithRed:0.18 green:0.36 blue:0.68 alpha:1.0]
+                                                         cornerRadius:10.0];
+    [googleBtn addTarget:self action:@selector(onSignInGoogle) forControlEvents:UIControlEventTouchUpInside];
+    [googleBtn.heightAnchor constraintEqualToConstant:44.0].active = YES;
+
+    [oauthRow addArrangedSubview:appleBtn];
+    [oauthRow addArrangedSubview:googleBtn];
+    [stack addArrangedSubview:oauthRow];
+
+    _emailField = [[UITextField alloc] init];
+    _emailField.placeholder = @"Email (optional for comp key)";
+    _emailField.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    _emailField.textColor = [UIColor whiteColor];
+    _emailField.layer.cornerRadius = 8.0;
+    _emailField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    _emailField.keyboardType = UIKeyboardTypeEmailAddress;
+    _emailField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 10)];
+    _emailField.leftViewMode = UITextFieldViewModeAlways;
+    [_emailField.heightAnchor constraintEqualToConstant:42.0].active = YES;
+    [stack addArrangedSubview:_emailField];
+
+    _keyField = [[UITextField alloc] init];
+    _keyField.placeholder = @"Product Key (AVSC-...) or Partner Comp (AVCOMP-...)";
+    _keyField.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    _keyField.textColor = [UIColor whiteColor];
+    _keyField.layer.cornerRadius = 8.0;
+    _keyField.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+    _keyField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 10)];
+    _keyField.leftViewMode = UITextFieldViewModeAlways;
+    [_keyField.heightAnchor constraintEqualToConstant:42.0].active = YES;
+    [stack addArrangedSubview:_keyField];
+
+    UIButton *actBtn = [AppleGlassTheme createGlassButtonWithTitle:@"Activate Product Key / Comp Grant"
+                                                         baseColor:[AppleGlassTheme statusOk]
+                                                      cornerRadius:10.0];
+    [actBtn addTarget:self action:@selector(onActivateKey) forControlEvents:UIControlEventTouchUpInside];
+    [actBtn.heightAnchor constraintEqualToConstant:46.0].active = YES;
+    [stack addArrangedSubview:actBtn];
+
+    UIButton *signOutBtn = [AppleGlassTheme createGlassButtonWithTitle:@"Sign Out (Revert to Free)"
+                                                             baseColor:[UIColor colorWithWhite:0.24 alpha:1.0]
+                                                          cornerRadius:10.0];
+    [signOutBtn addTarget:self action:@selector(onSignOut) forControlEvents:UIControlEventTouchUpInside];
+    [signOutBtn.heightAnchor constraintEqualToConstant:40.0].active = YES;
+    [stack addArrangedSubview:signOutBtn];
+
+    _msgLabel = [[UILabel alloc] init];
+    _msgLabel.textColor = [AppleGlassTheme statusOk];
+    _msgLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+    _msgLabel.numberOfLines = 4;
+    [stack addArrangedSubview:_msgLabel];
+
+    UILabel *policyLbl = [[UILabel alloc] init];
+    policyLbl.text = @"Free ($0): All built-in iPad/iPhone sensors · Paid: External Airy / 336L / RTK\n1 active host at a time · 24h offline lease · 3 devices/mo (+1 per extra scanAR; scanHUB exempt)";
+    policyLbl.textColor = [UIColor colorWithWhite:0.60 alpha:1.0];
+    policyLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightRegular];
+    policyLbl.numberOfLines = 3;
+    [stack addArrangedSubview:policyLbl];
+
+    [self refreshStatus];
+}
+
+- (void)refreshStatus {
+    _planLabel.text = [NSString stringWithFormat:@"Plan: %@", [_bridge licenseBadgeLabel]];
+    NSString *notice = [_bridge lastLicenseNotice];
+    _statusLabel.text = [NSString stringWithFormat:@"%@\nHost ID: %@%@",
+                         [_bridge licenseStatusSummary],
+                         [_bridge hostDeviceId],
+                         notice.length > 0 ? [NSString stringWithFormat:@"\n%@", notice] : @""];
+}
+
+- (void)openPortalWithProvider:(NSString *)provider {
+    NSString *urlStr = [NSString stringWithFormat:@"https://admin.artificialviz.com/auth/av-scan?provider=%@&host_id=%@",
+                        provider, [_bridge hostDeviceId]];
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (url) {
+        [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+    }
+    _msgLabel.text = [NSString stringWithFormat:@"Opened %@ sign-in — paste your Product Key above once signed in.", provider];
+}
+
+- (void)onSignInApple { [self openPortalWithProvider:@"apple"]; }
+- (void)onSignInGoogle { [self openPortalWithProvider:@"google"]; }
+
+- (void)onActivateKey {
+    NSString *msg = nil;
+    BOOL ok = [_bridge activateLicenseKey:_keyField.text email:_emailField.text provider:@"product_key" outMessage:&msg];
+    _msgLabel.textColor = ok ? [AppleGlassTheme statusOk] : [AppleGlassTheme goldBright];
+    _msgLabel.text = msg ?: @"";
+    [self refreshStatus];
+    if (_onUpdated) _onUpdated();
+}
+
+- (void)onSignOut {
+    [_bridge signOutLicense];
+    _msgLabel.textColor = [AppleGlassTheme goldBright];
+    _msgLabel.text = @"Signed out — reverted to AV Scan Free (built-in sensors).";
+    [self refreshStatus];
+    if (_onUpdated) _onUpdated();
+}
+
+- (void)onDone {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+@end
+
 @implementation MainScannerViewController {
     AVScanCoreBridge *_bridge;
     MTKView *_mtkView;
@@ -279,6 +457,7 @@
     UIBarButtonItem *_glassOpacityItem;
     UIBarButtonItem *_deviceProfileItem;
     UIBarButtonItem *_sensorsItem;
+    UIBarButtonItem *_accountItem;
     UIBarButtonItem *_projectPickerItem;
     UIBarButtonItem *_cslamConnectItem;
 
@@ -451,7 +630,11 @@
                                                     style:UIBarButtonItemStylePlain
                                                    target:self
                                                    action:@selector(openSensorsControlSheet)];
-    self.navigationItem.rightBarButtonItems = @[calibItem, diagItem, _sensorsItem, _deviceProfileItem, _glassOpacityItem];
+    _accountItem = [[UIBarButtonItem alloc] initWithTitle:[NSString stringWithFormat:@"%@", [_bridge licenseBadgeLabel]]
+                                                    style:UIBarButtonItemStylePlain
+                                                   target:self
+                                                   action:@selector(openAccountLicenseSheet)];
+    self.navigationItem.rightBarButtonItems = @[_accountItem, calibItem, diagItem, _sensorsItem, _deviceProfileItem, _glassOpacityItem];
 
     // 3. Apple Glass Status HUD Card (Frosted Glass Card)
     CGFloat topOffset = 96.0;
@@ -1165,6 +1348,19 @@
         shareVC.popoverPresentationController.sourceView = _exportBtn;
         [self presentViewController:shareVC animated:YES completion:nil];
     }
+}
+
+- (void)openAccountLicenseSheet {
+    MainScannerViewController * __weak weakSelf = self;
+    AVAccountLicenseViewController *vc = [[AVAccountLicenseViewController alloc] initWithBridge:_bridge onUpdated:^{
+        MainScannerViewController *s = weakSelf;
+        if (s) s->_accountItem.title = [s->_bridge licenseBadgeLabel];
+    }];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+    nav.navigationBar.barStyle = UIBarStyleBlack;
+    nav.navigationBar.tintColor = [AppleGlassTheme goldBright];
+    [self presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)openSensorsControlSheet {

@@ -1,6 +1,7 @@
 #import "AVScanCoreBridge.h"
 #import <UIKit/UIKit.h>
 #import <CoreMotion/CoreMotion.h>
+#include "avscan/licensing/LicenseManager.hpp"
 #include "avscan/slam/SensorAgnosticSlamEngine.hpp"
 #include <sys/utsname.h>
 #include <algorithm>
@@ -90,6 +91,7 @@ void rebuildLiveVoxelIndex(
     uint64_t _visualFrameCount;
     avscan::math::Vec3d _lastVisualKeyframePos;
     bool _hasVisualKeyframePos;
+    NSString *_lastLicenseNotice;
     avscan::backend::ScanContextDatabase _scDatabase;
     avscan::backend::GicpVerifier _gicpVerifier;
     avscan::backend::PoseGraphOptimizer _poseGraph;
@@ -209,6 +211,10 @@ void rebuildLiveVoxelIndex(
         [self setupCallbacks];
         [self detectAndApplyHostDeviceProfile];
         [_cameraManager requestCameraPermissionIfNeeded];
+
+        NSString *idfv = [[UIDevice currentDevice].identifierForVendor UUIDString] ?: @"IOS_HOST";
+        avscan::licensing::LicenseManager::instance().initialize(
+            [self projectsRootDirectory].UTF8String, idfv.UTF8String);
     }
     return self;
 }
@@ -634,6 +640,38 @@ void rebuildLiveVoxelIndex(
     return [NSString stringWithUTF8String:_udpReceiver->liveAiryModeSummary().c_str()];
 }
 
+- (NSString *)licenseBadgeLabel {
+    return [NSString stringWithUTF8String:avscan::licensing::LicenseManager::instance().shortBadgeLabel().c_str()];
+}
+
+- (NSString *)licenseStatusSummary {
+    return [NSString stringWithUTF8String:avscan::licensing::LicenseManager::instance().statusSummary().c_str()];
+}
+
+- (NSString *)lastLicenseNotice {
+    return _lastLicenseNotice ?: @"";
+}
+
+- (NSString *)hostDeviceId {
+    return [NSString stringWithUTF8String:avscan::licensing::LicenseManager::instance().hostDeviceId().c_str()];
+}
+
+- (BOOL)activateLicenseKey:(NSString *)key email:(NSString *)email provider:(NSString *)provider outMessage:(NSString **)outMessage {
+    std::string msg;
+    bool ok = avscan::licensing::LicenseManager::instance().activateProductKey(
+        key ? key.UTF8String : "",
+        email ? email.UTF8String : "",
+        provider ? provider.UTF8String : "product_key",
+        msg);
+    if (ok) _lastLicenseNotice = @"";
+    if (outMessage) *outMessage = [NSString stringWithUTF8String:msg.c_str()];
+    return ok ? YES : NO;
+}
+
+- (void)signOutLicense {
+    avscan::licensing::LicenseManager::instance().signOutToFree();
+}
+
 - (NSString *)optimizeSensorsPreserveDisabled:(BOOL)preserveDisabled {
     NSArray<NSString *> *extCams = [self connectedExternalUsbCameras];
     if (!preserveDisabled) {
@@ -816,15 +854,39 @@ void rebuildLiveVoxelIndex(
     }
     _resourceController.setOperatingMode(avscan::core::OperatingMode::MAPPING_DENSE);
 
-    NSString *rawPath = [_activeProjectDir stringByAppendingPathComponent:@"raw_capture.avraw"];
-    _udpReceiver->startRawRecording(rawPath.UTF8String);
-    _udpReceiver->start();
+    const bool allowExt = avscan::licensing::LicenseManager::instance().currentEntitlements().external_sensors;
+    _lastLicenseNotice = @"";
+    if (!allowExt) {
+        // Free tier: native iPad/iPhone Front+Rear cameras, iOS LiDAR/ARKit depth, and CoreMotion IMU are allowed.
+        // External Ethernet Airy & external USB-C cameras require a paid or permanent comp license.
+        if (_lidarEnabled) {
+            auto chk = avscan::licensing::LicenseManager::instance().checkSensorEntitlement(
+                avscan::licensing::SensorOrigin::EXTERNAL_AV, "RoboSense Airy LiDAR");
+            _lastLicenseNotice = [NSString stringWithUTF8String:chk.upgrade_prompt.c_str()];
+        }
+        _usingVisualOnlyMode.store(true);
+        _lastLidarArrivalSec.store(0.0);
+    } else {
+        NSString *rawPath = [_activeProjectDir stringByAppendingPathComponent:@"raw_capture.avraw"];
+        _udpReceiver->startRawRecording(rawPath.UTF8String);
+        _udpReceiver->start();
+    }
 
     _scanStartHostTime = CACurrentMediaTime();
     _scanStartCamFrames = _cameraManager.framesDelivered;
     _cameraWatchdogKicked = NO;
 
     AVCameraAcquisitionMode camMode = [self preferredCameraModeForActiveProfileUseArkit:useArkit];
+    if (!allowExt && camMode == AVCameraAcquisitionModeExternalUsbUvc) {
+        auto chk = avscan::licensing::LicenseManager::instance().checkSensorEntitlement(
+            avscan::licensing::SensorOrigin::EXTERNAL_AV, "External USB-C Camera");
+        if (_lastLicenseNotice.length == 0) {
+            _lastLicenseNotice = [NSString stringWithUTF8String:chk.upgrade_prompt.c_str()];
+        }
+        camMode = (_dualFrontRearCameraEnabled && [CameraCaptureManager isDualFrontRearSupported])
+            ? AVCameraAcquisitionModeDualFrontRear
+            : AVCameraAcquisitionModeAVFoundationPure;
+    }
     if (_primaryCameraEnabled) {
         [_cameraManager startCaptureWithMode:camMode];
     }

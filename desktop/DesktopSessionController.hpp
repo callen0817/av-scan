@@ -15,6 +15,7 @@
 #include "avscan/cslam/CollaborativeTransport.hpp"
 #include "avscan/export/AvSpatialBundleExporter.hpp"
 #include "avscan/export/PointCloudExporter.hpp"
+#include "avscan/licensing/LicenseManager.hpp"
 #include "avscan/processing/PointCloudCleanup.hpp"
 #include "avscan/quality/QualityMonitor.hpp"
 #include "avscan/sensors/AiryDiscovery.hpp"
@@ -287,6 +288,14 @@ public:
     backend::ControlPointAlignmentResult alignActiveScanToCivilCoordinates();
     backend::ControlPointAlignmentResult alignOtherScanByTiePoints(const std::string& other_scan_dir);
 
+    // Commercial Licensing, Account Auth & Sensor Entitlement Guard
+    static licensing::SensorOrigin classifyCameraOrigin(const std::string& cam_name);
+    std::string licenseBadgeLabel() const { return licensing::LicenseManager::instance().shortBadgeLabel(); }
+    std::string licenseStatusSummary() const { return licensing::LicenseManager::instance().statusSummary(); }
+    std::string lastLicenseNotice() const;
+    bool activateLicenseKey(const std::string& key, const std::string& email, const std::string& provider, std::string& out_msg);
+    void signOutLicense();
+
 private:
     static double steadyNowSec();
     static std::string sanitizeId(const std::string& raw, const std::string& fallback);
@@ -402,6 +411,7 @@ private:
     uint64_t last_loop_kf_id_{0};
     math::Vec3d prev_odom_pos_{0.0, 0.0, 0.0};
     bool has_prev_odom_pos_{false};
+    std::string last_license_notice_;
 };
 
 }  // namespace desktop

@@ -161,4 +161,12 @@ typedef NS_ENUM(NSInteger, AVMotorVerificationStatus) {
 - (NSString *)applyAiryEnvironmentMode:(NSInteger)mode;
 - (NSString *)liveAiryModeSummary;
 
+// Commercial Licensing, Account Auth & Sensor Entitlement Guard
+- (NSString *)licenseBadgeLabel;
+- (NSString *)licenseStatusSummary;
+- (NSString *)lastLicenseNotice;
+- (NSString *)hostDeviceId;
+- (BOOL)activateLicenseKey:(NSString *)key email:(NSString *)email provider:(NSString *)provider outMessage:(NSString **)outMessage;
+- (void)signOutLicense;
+
 @end
