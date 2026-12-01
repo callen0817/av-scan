@@ -126,7 +126,7 @@ if(AVSCAN_BUILD_DESKTOP_APP AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
 
     if(WIN32)
         target_link_libraries(AVScan PRIVATE
-            mf mfplat mfreadwrite mfuuid ole32 sensorsapi portabledeviceguids winhttp setupapi)
+            mf mfplat mfreadwrite mfuuid ole32 sensorsapi portabledeviceguids winhttp setupapi hid)
     elseif(UNIX AND NOT APPLE)
         target_link_libraries(AVScan PRIVATE pthread dl)
     endif()

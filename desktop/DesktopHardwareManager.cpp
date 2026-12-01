@@ -11,6 +11,7 @@
 #include <winhttp.h>
 #include <mfapi.h>
 #include <mfidl.h>
+#include <setupapi.h>
 #elif defined(__linux__)
 #include <dlfcn.h>
 #include <fstream>
@@ -159,6 +160,59 @@ std::vector<sensors::HardwareDeviceFingerprint> DesktopHardwareManager::enumerat
         MFShutdown();
     }
     if (SUCCEEDED(hrCom)) CoUninitialize();
+
+    // Pass 2 (Win32 USB Composite / HID / Sensor Enumeration):
+    // Detects XR glasses (VITURE 35CA:1104, XREAL 3318, Rokid 04D2), Depth cameras (Orbbec 2BC5,
+    // RealSense 8086, ZED 2B03), and RTK/IMU receivers (Inertial Sense 1F9B, u-blox 1546)
+    // even when they expose HID/vendor interfaces rather than standard UVC webcams.
+    {
+        static const std::set<std::string> kKnownWinSensorVids = {
+            "35CA", // VITURE XR Glasses (Luma Ultra / Pro / One)
+            "3318", // XREAL XR Glasses
+            "04D2", // Rokid XR Glasses
+            "2BC5", // Orbbec Gemini 336L / Femto
+            "8086", // Intel RealSense
+            "2B03", // StereoLabs ZED
+            "03E7", // Luxonis OAK
+            "1F9B", // Inertial Sense uINS-3 / IMX-5 / IMX-6
+            "1546"  // u-blox GNSS/RTK
+        };
+        HDEVINFO devInfo = SetupDiGetClassDevsW(nullptr, L"USB", nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+        if (devInfo != INVALID_HANDLE_VALUE) {
+            SP_DEVINFO_DATA devData{};
+            devData.cbSize = sizeof(devData);
+            for (DWORD i = 0; SetupDiEnumDeviceInfo(devInfo, i, &devData); ++i) {
+                wchar_t instId[512]{};
+                if (!SetupDiGetDeviceInstanceIdW(devInfo, &devData, instId, 512, nullptr)) continue;
+                std::string idStr = wstrToUtf8(instId);
+                std::string vp = extractVidPidFromSymbolicLink(idStr);
+                if (vp.size() < 9) continue;
+                std::string vid = vp.substr(0, 4);
+                if (kKnownWinSensorVids.find(vid) == kKnownWinSensorVids.end()) continue;
+                if (!seen_vid_pid.insert(vp).second) continue;
+
+                wchar_t propBuf[256]{};
+                std::string friendly;
+                if (SetupDiGetDeviceRegistryPropertyW(devInfo, &devData, SPDRP_FRIENDLYNAME, nullptr,
+                                                      reinterpret_cast<PBYTE>(propBuf), sizeof(propBuf), nullptr)) {
+                    friendly = wstrToUtf8(propBuf);
+                } else if (SetupDiGetDeviceRegistryPropertyW(devInfo, &devData, SPDRP_DEVICEDESC, nullptr,
+                                                             reinterpret_cast<PBYTE>(propBuf), sizeof(propBuf), nullptr)) {
+                    friendly = wstrToUtf8(propBuf);
+                }
+                if (friendly.empty()) {
+                    friendly = (vid == "35CA") ? "VITURE XR Glasses (USB-C)" : ("USB Sensor " + vp);
+                }
+                sensors::HardwareDeviceFingerprint fp;
+                fp.bus = sensors::HardwareBusType::USB;
+                fp.vid_pid = vp;
+                fp.friendly_name = friendly;
+                fp.endpoint_hint = (vid == "35CA") ? "USB-C HID IMU + Stereo/RGB" : "USB Sensor";
+                out.push_back(fp);
+            }
+            SetupDiDestroyDeviceInfoList(devInfo);
+        }
+    }
 #elif defined(__linux__)
     std::error_code ec;
     if (fs::exists("/sys/bus/usb/devices", ec)) {

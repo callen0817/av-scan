@@ -1,8 +1,10 @@
 #include "DesktopImuCapture.hpp"
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <sstream>
+#include <vector>
 
 #ifdef AVSLAM_HAS_ORBBEC_SDK
 #include <libobsensor/ObSensor.hpp>
@@ -13,8 +15,12 @@
 #include <sensorsapi.h>
 #include <sensors.h>
 #include <propvarutil.h>
+#include <setupapi.h>
+#include <hidsdi.h>
 #elif defined(__linux__)
+#include <fcntl.h>
 #include <filesystem>
+#include <unistd.h>
 #endif
 
 namespace avscan {
@@ -50,6 +56,49 @@ bool readSensorFloat(ISensorDataReport* report, REFPROPERTYKEY key, double& out_
     PropVariantClear(&pv);
     return ok;
 }
+
+std::wstring findVitureHidDevicePath() {
+    GUID hidGuid{};
+    HidD_GetHidGuid(&hidGuid);
+    HDEVINFO devInfo = SetupDiGetClassDevsW(&hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (devInfo == INVALID_HANDLE_VALUE) return L"";
+    SP_DEVICE_INTERFACE_DATA ifData{};
+    ifData.cbSize = sizeof(ifData);
+    std::wstring found;
+    for (DWORD i = 0; SetupDiEnumDeviceInterfaces(devInfo, nullptr, &hidGuid, i, &ifData); ++i) {
+        DWORD reqSize = 0;
+        SetupDiGetDeviceInterfaceDetailW(devInfo, &ifData, nullptr, 0, &reqSize, nullptr);
+        if (reqSize == 0) continue;
+        std::vector<uint8_t> buf(reqSize);
+        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(buf.data());
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (SetupDiGetDeviceInterfaceDetailW(devInfo, &ifData, detail, reqSize, nullptr, nullptr)) {
+            std::wstring path(detail->DevicePath);
+            std::wstring up = path;
+            for (auto& ch : up) ch = static_cast<wchar_t>(towupper(ch));
+            if (up.find(L"VID_35CA") != std::wstring::npos) {
+                found = path;
+                break;
+            }
+        }
+    }
+    SetupDiDestroyDeviceInfoList(devInfo);
+    return found;
+}
+#elif defined(__linux__)
+std::string findVitureHidrawPath() {
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/sys/class/hidraw", ec)) {
+        std::ifstream uev(entry.path() / "device" / "uevent");
+        std::string line;
+        while (std::getline(uev, line)) {
+            if (line.find("35CA") != std::string::npos || line.find("35ca") != std::string::npos) {
+                return "/dev/" + entry.path().filename().string();
+            }
+        }
+    }
+    return "";
+}
 #endif
 
 }  // namespace
@@ -70,6 +119,27 @@ std::string DesktopImuCapture::statusSummary() const {
 
 std::vector<DetectedImuInfo> DesktopImuCapture::enumerateAvailableImus() const {
     std::vector<DetectedImuInfo> list;
+
+    // VITURE Luma Ultra / Pro XR Glasses 775Hz USB-C HID IMU (VID 35CA)
+#ifdef _WIN32
+    if (!findVitureHidDevicePath().empty()) {
+        DetectedImuInfo info;
+        info.id = "viture_xr_imu";
+        info.display_name = "VITURE Luma Ultra XR 775Hz IMU (USB-C HID)";
+        info.priority = 90;
+        info.streaming_supported = true;
+        list.push_back(info);
+    }
+#elif defined(__linux__)
+    if (!findVitureHidrawPath().empty()) {
+        DetectedImuInfo info;
+        info.id = "viture_xr_imu";
+        info.display_name = "VITURE Luma Ultra XR 775Hz IMU (USB-C HID)";
+        info.priority = 90;
+        info.streaming_supported = true;
+        list.push_back(info);
+    }
+#endif
 
 #ifdef AVSLAM_HAS_ORBBEC_SDK
     try {
@@ -157,6 +227,57 @@ void DesktopImuCapture::stop() {
 
 void DesktopImuCapture::captureLoop(std::string preferred_imu_id) {
 #ifdef AVSLAM_HAS_ORBBEC_SDK
+    // Priority 0 (non-Airy): VITURE Luma Ultra / Pro XR 775Hz USB-C HID IMU
+    const bool try_viture = preferred_imu_id.empty() || (preferred_imu_id == "viture_xr_imu");
+    if (try_viture) {
+#ifdef _WIN32
+        std::wstring hidPath = findVitureHidDevicePath();
+        if (!hidPath.empty()) {
+            HANDLE hHid = CreateFileW(hidPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (hHid != INVALID_HANDLE_VALUE) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    status_summary_ = "ACTIVE: VITURE XR 775Hz IMU (USB-C HID)";
+                }
+                uint8_t enableCmd[65]{};
+                enableCmd[0] = 0x00;
+                enableCmd[1] = 0xFF; enableCmd[2] = 0xFC;
+                enableCmd[3] = 0x00; enableCmd[4] = 0x15;
+                enableCmd[5] = 0x01;
+                DWORD written = 0;
+                WriteFile(hHid, enableCmd, sizeof(enableCmd), &written, nullptr);
+
+                uint8_t report[65]{};
+                while (running_.load()) {
+                    DWORD bytesRead = 0;
+                    if (ReadFile(hHid, report, sizeof(report), &bytesRead, nullptr) && bytesRead >= 20) {
+                        float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f;
+                        std::memcpy(&f0, report + 6, sizeof(float));
+                        std::memcpy(&f1, report + 10, sizeof(float));
+                        std::memcpy(&f2, report + 14, sizeof(float));
+                        if (std::isfinite(f0) && std::isfinite(f1) && std::isfinite(f2) &&
+                            std::abs(f0) < 360.0f && std::abs(f1) < 360.0f && std::abs(f2) < 360.0f) {
+                            core::ImuMeasurement meas;
+                            meas.timestamp_sec = nowSteadySec();
+                            meas.gyro_rads = math::Vec3d(f0 * kDegToRad, f1 * kDegToRad, f2 * kDegToRad);
+                            meas.accel_mps2 = math::Vec3d(0.0, 0.0, kGravityMps2);
+                            samples_delivered_.fetch_add(1);
+                            ImuCallback cb;
+                            { std::lock_guard<std::mutex> lock(mutex_); cb = on_imu_; }
+                            if (cb) cb(meas);
+                        }
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    }
+                }
+                CloseHandle(hHid);
+                return;
+            }
+        }
+#endif
+    }
+
     // Priority 1 (non-Airy): Orbbec Gemini 336L / Orbbec USB 200Hz hardware IMU
     const bool try_orbbec = preferred_imu_id.empty() || (preferred_imu_id == "orbbec_336l_imu");
     if (try_orbbec) {

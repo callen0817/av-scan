@@ -14,6 +14,7 @@
 namespace {
 
 constexpr double kLiveDisplayVoxelM = 0.03;
+constexpr size_t kMaxLiveDisplayPoints = 350000; // Bound live iOS RAM; full density persists in disk submaps
 
 inline avscan::slam::VoxelKey liveVoxelKey(double x, double y, double z) {
     return {
@@ -34,8 +35,10 @@ void mergePointsIntoLiveCloud(
         const auto key = liveVoxelKey(p.x, p.y, p.z);
         auto it = voxelIndex.find(key);
         if (it == voxelIndex.end()) {
-            voxelIndex.emplace(key, cloud.size());
-            cloud.push_back(p);
+            if (cloud.size() < kMaxLiveDisplayPoints) {
+                voxelIndex.emplace(key, cloud.size());
+                cloud.push_back(p);
+            }
         } else if (p.colorized) {
             auto& dst = cloud[it->second];
             const uint8_t newQ = static_cast<uint8_t>((p.status_flags >> 2) & 0x3Fu);
@@ -277,7 +280,9 @@ void rebuildLiveVoxelIndex(
             strongSelf->_hasNewVisualRgb = true;
         }
         if (!strongSelf->_isTerrestrialStationActive) {
-            strongSelf->_synchronizer.pushRgbFrame(rgbFrame);
+            if (strongSelf->_lidarEnabled && !strongSelf->_usingVisualOnlyMode.load()) {
+                strongSelf->_synchronizer.pushRgbFrame(rgbFrame);
+            }
             return;
         }
         // Per-stop RGB capture during stationary Terrestrial / Hybrid Flash accumulation
@@ -935,7 +940,17 @@ void rebuildLiveVoxelIndex(
                             submap.timestamp_sec = agBundle.timestamp_sec;
                             submap.T_world_keyframe = state.T_world_body;
                             submap.local_points = deskewedBody.points;
+                            _projectStore.appendKeyframeToWal(submap);
                             _poseGraph.addKeyframeSubmap(submap);
+                            // Evict older submap point vectors from RAM (disk WAL retains full density for Save & Refine)
+                            auto &vsms = _poseGraph.getMutableSubmaps();
+                            if (vsms.size() > 8) {
+                                for (size_t ei = 0; ei + 8 < vsms.size(); ++ei) {
+                                    if (!vsms[ei].local_points.empty()) {
+                                        std::vector<avscan::core::LidarPointXYZIRT>().swap(vsms[ei].local_points);
+                                    }
+                                }
+                            }
                             _lastVisualKeyframePos = state.T_world_body.t;
                             _hasVisualKeyframePos = true;
                             _latestFloorPlan = avscan::quality::QualityMonitor::generateLiveFloorPlan(
@@ -1075,6 +1090,18 @@ void rebuildLiveVoxelIndex(
             _projectStore.appendKeyframeToWal(submap);
             _poseGraph.addKeyframeSubmap(submap);
             _keyframeTraveledDist[submap.keyframe_id] = _totalTraveledDistM;
+            // Evict older submap point clouds from RAM to prevent iPadOS Jetsam OOM on long scans
+            // (Loop closure & Save & Refine reload any needed submap from disk on demand)
+            {
+                auto &lsms = _poseGraph.getMutableSubmaps();
+                if (lsms.size() > 8) {
+                    for (size_t ei = 0; ei + 8 < lsms.size(); ++ei) {
+                        if (!lsms[ei].local_points.empty()) {
+                            std::vector<avscan::core::LidarPointXYZIRT>().swap(lsms[ei].local_points);
+                        }
+                    }
+                }
+            }
 
             // Gravity-leveled ScanContext descriptor so tilted Airy scans remain invariant
             auto scDesc = avscan::backend::ScanContextDatabase::computeDescriptor(

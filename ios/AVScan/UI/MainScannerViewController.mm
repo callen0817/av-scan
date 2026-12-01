@@ -296,7 +296,7 @@
     [self setupGestures];
     [self setupHudAndControls];
 
-    _uiTimer = [NSTimer scheduledTimerWithTimeInterval:0.10
+    _uiTimer = [NSTimer scheduledTimerWithTimeInterval:0.20
                                                 target:self
                                               selector:@selector(onUiRefreshTick)
                                               userInfo:nil
