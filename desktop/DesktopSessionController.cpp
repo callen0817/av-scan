@@ -651,7 +651,7 @@ bool DesktopSessionController::startScanning() {
                                     (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
                                      sensor_toggles_.imu_source_id == "inertial_sense_imu") ||
                                     (sensor_toggles_.gnss_mode != SensorSelectionMode::DISABLED_NONE);
-    const bool use_host_imu = (sensor_toggles_.imu_mode == SensorSelectionMode::AUTO && !use_lidar) ||
+    const bool use_host_imu = (sensor_toggles_.imu_mode == SensorSelectionMode::AUTO) ||
                               (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
                                sensor_toggles_.imu_source_id != "airy_imu" &&
                                sensor_toggles_.imu_source_id != "inertial_sense_imu");

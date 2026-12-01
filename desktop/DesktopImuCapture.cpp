@@ -1,6 +1,8 @@
 #include "DesktopImuCapture.hpp"
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -21,6 +23,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <filesystem>
+#include <sys/select.h>
 #include <unistd.h>
 #endif
 
@@ -86,6 +89,19 @@ std::wstring findVitureHidDevicePath() {
     SetupDiDestroyDeviceInfoList(devInfo);
     return found;
 }
+
+int parseViturePidFromWinPath(const std::wstring& path) {
+    std::wstring up = path;
+    for (auto& ch : up) ch = static_cast<wchar_t>(towupper(ch));
+    auto ppos = up.find(L"PID_");
+    if (ppos != std::wstring::npos && ppos + 8 <= up.size()) {
+        std::wstring hex = up.substr(ppos + 4, 4);
+        try {
+            return std::stoi(hex, nullptr, 16);
+        } catch (...) {}
+    }
+    return 0x1104;
+}
 #elif defined(__linux__)
 std::string findVitureHidrawPath() {
     std::error_code ec;
@@ -99,6 +115,43 @@ std::string findVitureHidrawPath() {
         }
     }
     return "";
+}
+
+int findVitureLinuxUsbPid() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists("/sys/bus/usb/devices", ec)) return 0;
+    for (const auto& entry : fs::directory_iterator("/sys/bus/usb/devices", ec)) {
+        if (!entry.is_directory()) continue;
+        std::string name = entry.path().filename().string();
+        if (name.find(':') != std::string::npos) continue;
+        std::ifstream fv(entry.path() / "idVendor");
+        std::string vid;
+        if (!std::getline(fv, vid)) continue;
+        while (!vid.empty() && (vid.back() == '\r' || vid.back() == '\n' || vid.back() == ' ')) vid.pop_back();
+        if (vid == "35ca" || vid == "35CA") {
+            std::ifstream fp(entry.path() / "idProduct");
+            std::string pid;
+            if (std::getline(fp, pid)) {
+                while (!pid.empty() && (pid.back() == '\r' || pid.back() == '\n' || pid.back() == ' ')) pid.pop_back();
+                try {
+                    return std::stoi(pid, nullptr, 16);
+                } catch (...) {}
+            }
+            return 0x1104;
+        }
+    }
+    return 0;
+}
+
+std::string getLinuxExeDir() {
+    namespace fs = std::filesystem;
+    char exePath[1024]{};
+    ssize_t len = ::readlink("/proc/self/exe", exePath, sizeof(exePath) - 1);
+    if (len > 0) {
+        return fs::path(std::string(exePath, static_cast<size_t>(len))).parent_path().string();
+    }
+    return fs::current_path().string();
 }
 #endif
 
@@ -132,10 +185,10 @@ std::vector<DetectedImuInfo> DesktopImuCapture::enumerateAvailableImus() const {
         list.push_back(info);
     }
 #elif defined(__linux__)
-    if (!findVitureHidrawPath().empty()) {
+    if (findVitureLinuxUsbPid() != 0 || !findVitureHidrawPath().empty()) {
         DetectedImuInfo info;
         info.id = "viture_xr_imu";
-        info.display_name = "VITURE Luma Ultra XR 775Hz IMU (USB-C HID)";
+        info.display_name = "VITURE Luma Ultra XR 775Hz IMU (Carina SDK / USB-C)";
         info.priority = 90;
         info.streaming_supported = true;
         list.push_back(info);
@@ -227,99 +280,246 @@ void DesktopImuCapture::stop() {
 }
 
 void DesktopImuCapture::captureLoop(std::string preferred_imu_id) {
-#ifdef AVSLAM_HAS_ORBBEC_SDK
-    // Priority 0 (non-Airy): VITURE Luma Ultra / Pro XR 775Hz IMU (Carina SDK libglasses.so / glasses.dll OR USB-C HID)
+    // Priority 0 (non-Airy): VITURE Luma Ultra / Pro / One XR 775Hz IMU
+    // (Carina SDK libglasses.so / glasses.dll OR USB-C HID fallback)
     const bool try_viture = preferred_imu_id.empty() || (preferred_imu_id == "viture_xr_imu");
     if (try_viture) {
-        // 0a. Try dynamic Carina XR Driver SDK (libglasses.so on Jetson/Linux, glasses.dll on Windows)
-        using FnCreate = void* (*)(uint16_t);
-        using FnInit = int (*)(void*, const char*, const char*);
-        using FnStart = int (*)(void*);
-        using FnStop = int (*)(void*);
-        using FnShutdown = int (*)(void*);
-        using FnDestroy = void (*)(void*);
-        using CbPose = void (*)(const float*, double);
-        using CbVsync = void (*)(double);
-        using CbImu = void (*)(const float*, double);
-        using CbCam = void (*)(void*, void*, void*, void*, double, int, int);
-        using FnRegCb = int (*)(void*, CbPose, CbVsync, CbImu, CbCam);
+        int viture_pid = 0;
+#ifdef _WIN32
+        std::wstring win_hid_path = findVitureHidDevicePath();
+        if (!win_hid_path.empty()) {
+            viture_pid = parseViturePidFromWinPath(win_hid_path);
+        }
+#elif defined(__linux__)
+        viture_pid = findVitureLinuxUsbPid();
+        std::string lin_hidraw_path = findVitureHidrawPath();
+        if (viture_pid == 0 && !lin_hidraw_path.empty()) {
+            viture_pid = 0x1104;
+        }
+#endif
+        // 0a. Dynamic VITURE XR Driver SDK (libglasses.so on Jetson/Linux, glasses.dll / viture_glasses.dll on Windows)
+        if (viture_pid != 0) {
+            using FnCreate = void* (*)(int);
+            using FnInit = int (*)(void*, const char*, const char*);
+            using FnStart = int (*)(void*);
+            using FnStop = int (*)(void*);
+            using FnShutdown = int (*)(void*);
+            using FnDestroy = void (*)(void*);
+            using FnGetDevType = int (*)(void*);
+            using FnSetDofCarina = int (*)(void*, int);
+            using CbPose = void (*)(float*, double);
+            using CbVsync = void (*)(double);
+            using CbImu = void (*)(float*, double);
+            using CbCam = void (*)(char*, char*, char*, char*, double, int, int);
+            using FnRegCarina = int (*)(void*, CbPose, CbVsync, CbImu, CbCam);
+            using CbImuRaw = void (*)(float*, uint64_t, uint64_t);
+            using FnRegImuRaw = int (*)(void*, CbImuRaw);
+            using FnOpenImu = int (*)(void*, uint8_t, uint8_t);
+            using FnCloseImu = int (*)(void*, uint8_t);
 
-        void* sdk_handle = nullptr;
-        auto loadSym = [&](const char* name) -> void* {
+            void* sdk_handle = nullptr;
+            auto loadSym = [&](const char* name) -> void* {
 #ifdef _WIN32
-            return sdk_handle ? reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(sdk_handle), name)) : nullptr;
+                return sdk_handle ? reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(sdk_handle), name)) : nullptr;
 #elif defined(__linux__)
-            return sdk_handle ? dlsym(sdk_handle, name) : nullptr;
+                return sdk_handle ? dlsym(sdk_handle, name) : nullptr;
 #else
-            (void)name; return nullptr;
+                (void)name;
+                return nullptr;
 #endif
-        };
+            };
+            auto closeSdk = [&]() {
+                if (!sdk_handle) return;
 #ifdef _WIN32
-        const wchar_t* winPaths[] = {L"glasses.dll", L"plugins\\glasses.dll", L"third_party\\viture\\glasses.dll"};
-        for (const auto* p : winPaths) {
-            if (HMODULE m = LoadLibraryW(p)) { sdk_handle = m; break; }
-        }
+                FreeLibrary(static_cast<HMODULE>(sdk_handle));
 #elif defined(__linux__)
-        const char* linPaths[] = {
-            "/home/scanar/av_scan/third_party/viture/xr_driver_lib/libglasses.so",
-            "/usr/local/lib/libglasses.so",
-            "/usr/lib/libglasses.so",
-            "plugins/libglasses.so"
-        };
-        for (const auto* p : linPaths) {
-            if (void* m = dlopen(p, RTLD_NOW)) { sdk_handle = m; break; }
-        }
+                dlclose(sdk_handle);
 #endif
-        if (sdk_handle) {
-            auto fnCreate = reinterpret_cast<FnCreate>(loadSym("xr_device_provider_create"));
-            auto fnInit = reinterpret_cast<FnInit>(loadSym("xr_device_provider_initialize"));
-            auto fnStart = reinterpret_cast<FnStart>(loadSym("xr_device_provider_start"));
-            auto fnStop = reinterpret_cast<FnStop>(loadSym("xr_device_provider_stop"));
-            auto fnShutdown = reinterpret_cast<FnShutdown>(loadSym("xr_device_provider_shutdown"));
-            auto fnDestroy = reinterpret_cast<FnDestroy>(loadSym("xr_device_provider_destroy"));
-            auto fnReg = reinterpret_cast<FnRegCb>(loadSym("xr_device_provider_register_callbacks_carina"));
-            if (fnCreate && fnInit && fnStart && fnReg) {
-                if (void* prov = fnCreate(0x1104)) {
-                    static DesktopImuCapture* s_viture_self = nullptr;
-                    s_viture_self = this;
-                    CbImu imuCb = [](const float* imu, double ts) {
-                        if (!imu || !s_viture_self || !s_viture_self->running_.load()) return;
-                        core::ImuMeasurement meas;
-                        meas.timestamp_sec = (ts > 1e6) ? (ts * 1e-9) : nowSteadySec();
-                        // Carina IMU callback: [ax, ay, az, gx, gy, gz] -> FLU
-                        meas.accel_mps2 = math::Vec3d(imu[2], -imu[0], imu[1]);
-                        meas.gyro_rads  = math::Vec3d(imu[5], -imu[3], imu[4]);
-                        s_viture_self->samples_delivered_.fetch_add(1);
-                        ImuCallback cb;
-                        { std::lock_guard<std::mutex> lock(s_viture_self->mutex_); cb = s_viture_self->on_imu_; }
-                        if (cb) cb(meas);
-                    };
-                    if (fnInit(prov, nullptr, nullptr) == 0 &&
-                        fnReg(prov, nullptr, nullptr, imuCb, nullptr) == 0 &&
-                        fnStart(prov) == 0) {
-                        {
-                            std::lock_guard<std::mutex> lock(mutex_);
-                            status_summary_ = "ACTIVE: VITURE Luma Ultra XR 775Hz IMU (Carina SDK)";
-                        }
-                        while (running_.load()) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                        }
-                        if (fnStop) fnStop(prov);
-                        if (fnShutdown) fnShutdown(prov);
-                        if (fnDestroy) fnDestroy(prov);
-                        s_viture_self = nullptr;
-                        return;
-                    }
-                    if (fnDestroy) fnDestroy(prov);
+                sdk_handle = nullptr;
+            };
+
+#ifdef _WIN32
+            const wchar_t* winPaths[] = {
+                L"glasses.dll",
+                L"viture_glasses.dll",
+                L"plugins\\glasses.dll",
+                L"plugins\\viture_glasses.dll",
+                L"plugins\\viture_luma_ultra\\glasses.dll",
+                L"plugins\\viture_luma_ultra\\viture_glasses.dll",
+                L"third_party\\viture\\glasses.dll"
+            };
+            for (const auto* p : winPaths) {
+                if (HMODULE m = LoadLibraryW(p)) { sdk_handle = m; break; }
+            }
+#elif defined(__linux__)
+            namespace fs = std::filesystem;
+            std::vector<std::string> linDirs;
+            if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
+                linDirs.push_back((fs::path(xdg) / "av-scan" / "plugins").string());
+                linDirs.push_back((fs::path(xdg) / "av-scan" / "plugins" / "viture_luma_ultra").string());
+            } else if (const char* home = std::getenv("HOME"); home && *home) {
+                linDirs.push_back((fs::path(home) / ".local" / "share" / "av-scan" / "plugins").string());
+                linDirs.push_back((fs::path(home) / ".local" / "share" / "av-scan" / "plugins" / "viture_luma_ultra").string());
+            }
+            const std::string exe_dir = getLinuxExeDir();
+            linDirs.push_back((fs::path(exe_dir) / "plugins").string());
+            linDirs.push_back(exe_dir);
+            linDirs.push_back("/home/scanar/av_scan/third_party/viture/xr_driver_lib");
+            linDirs.push_back("/usr/local/lib");
+            linDirs.push_back("/usr/lib");
+
+            std::error_code ec;
+            for (const auto& dir : linDirs) {
+                fs::path glasses_so = fs::path(dir) / "libglasses.so";
+                if (!fs::exists(glasses_so, ec)) continue;
+                // Pre-load sibling libcarina_vio.so globally so libglasses.so resolves Carina VIO symbols without LD_LIBRARY_PATH
+                fs::path vio_so = fs::path(dir) / "libcarina_vio.so";
+                if (fs::exists(vio_so, ec)) {
+                    (void)dlopen(vio_so.string().c_str(), RTLD_NOW | RTLD_GLOBAL);
                 }
+                if (void* m = dlopen(glasses_so.string().c_str(), RTLD_NOW)) {
+                    sdk_handle = m;
+                    break;
+                }
+            }
+            if (!sdk_handle) {
+                if (void* m = dlopen("libglasses.so", RTLD_NOW)) sdk_handle = m;
+            }
+#endif
+            if (sdk_handle) {
+                auto fnCreate = reinterpret_cast<FnCreate>(loadSym("xr_device_provider_create"));
+                auto fnInit = reinterpret_cast<FnInit>(loadSym("xr_device_provider_initialize"));
+                auto fnStart = reinterpret_cast<FnStart>(loadSym("xr_device_provider_start"));
+                auto fnStop = reinterpret_cast<FnStop>(loadSym("xr_device_provider_stop"));
+                auto fnShutdown = reinterpret_cast<FnShutdown>(loadSym("xr_device_provider_shutdown"));
+                auto fnDestroy = reinterpret_cast<FnDestroy>(loadSym("xr_device_provider_destroy"));
+                auto fnGetDevType = reinterpret_cast<FnGetDevType>(loadSym("xr_device_provider_get_device_type"));
+                auto fnSetDof = reinterpret_cast<FnSetDofCarina>(loadSym("xr_device_provider_set_dof_type_carina"));
+                auto fnRegCarina = reinterpret_cast<FnRegCarina>(loadSym("xr_device_provider_register_callbacks_carina"));
+                auto fnRegRaw = reinterpret_cast<FnRegImuRaw>(loadSym("xr_device_provider_register_imu_raw_callback"));
+                auto fnOpenImu = reinterpret_cast<FnOpenImu>(loadSym("xr_device_provider_open_imu"));
+                auto fnCloseImu = reinterpret_cast<FnCloseImu>(loadSym("xr_device_provider_close_imu"));
+
+                if (fnCreate && fnInit && fnStart) {
+                    if (void* prov = fnCreate(viture_pid)) {
+                        const int dev_type = fnGetDevType ? fnGetDevType(prov) : 2; // 2 = XR_DEVICE_TYPE_VITURE_CARINA
+                        static std::atomic<DesktopImuCapture*> s_viture_self{nullptr};
+                        static std::atomic<bool> s_gravity_checked{false};
+                        static std::atomic<int> s_z_sign{1};
+                        s_gravity_checked.store(false);
+                        s_z_sign.store(1);
+                        s_viture_self.store(this);
+
+                        auto dispatchVitureImu = [](double ax, double ay, double az,
+                                                    double gx, double gy, double gz,
+                                                    double ts_sec) {
+                            auto* self = s_viture_self.load();
+                            if (!self || !self->running_.load()) return;
+                            // Auto-scale g -> m/s^2 if firmware reports normalized g units
+                            const double amag = std::sqrt(ax * ax + ay * ay + az * az);
+                            if (amag > 0.45 && amag < 2.2) {
+                                ax *= kGravityMps2;
+                                ay *= kGravityMps2;
+                                az *= kGravityMps2;
+                            }
+                            if (!s_gravity_checked.load() && std::abs(az) > 4.0) {
+                                s_z_sign.store((az < 0.0) ? -1 : 1);
+                                s_gravity_checked.store(true);
+                            }
+                            const double zs = static_cast<double>(s_z_sign.load());
+                            core::ImuMeasurement meas;
+                            meas.timestamp_sec = ts_sec;
+                            meas.accel_mps2 = math::Vec3d(ax, ay * zs, az * zs);
+                            meas.gyro_rads  = math::Vec3d(gx, gy * zs, gz * zs);
+                            self->samples_delivered_.fetch_add(1);
+                            ImuCallback cb;
+                            {
+                                std::lock_guard<std::mutex> lock(self->mutex_);
+                                cb = self->on_imu_;
+                            }
+                            if (cb) cb(meas);
+                        };
+
+                        bool started_ok = false;
+                        bool used_raw_imu = false;
+
+                        if (dev_type == 2 && fnRegCarina) {
+                            // Carina (VITURE Luma Ultra): set 6-DoF & register callbacks BEFORE initialize!
+                            if (fnSetDof) fnSetDof(prov, 1);
+                            CbPose poseStub = [](float*, double) {};
+                            CbVsync vsyncStub = [](double) {};
+                            CbCam camStub = [](char*, char*, char*, char*, double, int, int) {};
+                            static auto* s_dispatch = &dispatchVitureImu;
+                            CbImu imuCb = [](float* imu, double ts) {
+                                if (!imu) return;
+                                const double ts_sec = (ts > 1e6) ? (ts * 1e-9) : nowSteadySec();
+                                // Carina IMU callback: [ax, ay, az, gx, gy, gz] -> AV-SLAM FLU
+                                (*s_dispatch)(static_cast<double>(imu[2]),
+                                              -static_cast<double>(imu[0]),
+                                              static_cast<double>(imu[1]),
+                                              static_cast<double>(imu[5]),
+                                              -static_cast<double>(imu[3]),
+                                              static_cast<double>(imu[4]),
+                                              ts_sec);
+                            };
+                            if (fnRegCarina(prov, poseStub, vsyncStub, imuCb, camStub) == 0 &&
+                                fnInit(prov, nullptr, nullptr) == 0 &&
+                                fnStart(prov) == 0) {
+                                started_ok = true;
+                            }
+                        } else if (fnRegRaw && fnOpenImu) {
+                            // VITURE Gen1 / Gen2 (One / Pro / Luma / Luma Pro): [gx, gy, gz, ax, ay, az, ...]
+                            static auto* s_dispatch = &dispatchVitureImu;
+                            CbImuRaw rawCb = [](float* data, uint64_t ts, uint64_t) {
+                                if (!data) return;
+                                const double ts_sec = (ts > 1000000ULL) ? (static_cast<double>(ts) * 1e-9) : nowSteadySec();
+                                (*s_dispatch)(static_cast<double>(data[5]),
+                                              -static_cast<double>(data[3]),
+                                              static_cast<double>(data[4]),
+                                              static_cast<double>(data[2]),
+                                              -static_cast<double>(data[0]),
+                                              static_cast<double>(data[1]),
+                                              ts_sec);
+                            };
+                            if (fnRegRaw(prov, rawCb) == 0 &&
+                                fnInit(prov, nullptr, nullptr) == 0 &&
+                                fnStart(prov) == 0) {
+                                fnOpenImu(prov, 0 /* VITURE_IMU_MODE_RAW */, 2 /* HIGH */);
+                                started_ok = true;
+                                used_raw_imu = true;
+                            }
+                        }
+
+                        if (started_ok) {
+                            {
+                                std::lock_guard<std::mutex> lock(mutex_);
+                                status_summary_ = (dev_type == 2)
+                                    ? "ACTIVE: VITURE Luma Ultra XR 775Hz IMU (Carina SDK)"
+                                    : "ACTIVE: VITURE XR IMU (VITURE SDK)";
+                            }
+                            while (running_.load()) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                            }
+                            if (used_raw_imu && fnCloseImu) fnCloseImu(prov, 0);
+                            if (fnStop) fnStop(prov);
+                            if (fnShutdown) fnShutdown(prov);
+                            if (fnDestroy) fnDestroy(prov);
+                            s_viture_self.store(nullptr);
+                            closeSdk();
+                            return;
+                        }
+                        if (fnDestroy) fnDestroy(prov);
+                        s_viture_self.store(nullptr);
+                    }
+                }
+                closeSdk();
             }
         }
 
         // 0b. Direct USB-C HID fallback (no vendor SDK required)
 #ifdef _WIN32
-        std::wstring hidPath = findVitureHidDevicePath();
-        if (!hidPath.empty()) {
-            HANDLE hHid = CreateFileW(hidPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+        if (!win_hid_path.empty()) {
+            HANDLE hHid = CreateFileW(win_hid_path.c_str(), GENERIC_READ | GENERIC_WRITE,
                                       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
             if (hHid != INVALID_HANDLE_VALUE) {
                 {
@@ -361,9 +561,55 @@ void DesktopImuCapture::captureLoop(std::string preferred_imu_id) {
                 return;
             }
         }
+#elif defined(__linux__)
+        if (!lin_hidraw_path.empty()) {
+            int hfd = ::open(lin_hidraw_path.c_str(), O_RDWR | O_NONBLOCK);
+            if (hfd >= 0) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    status_summary_ = "ACTIVE: VITURE XR 775Hz IMU (Linux hidraw)";
+                }
+                uint8_t enableCmd[64]{};
+                enableCmd[0] = 0xFF; enableCmd[1] = 0xFC;
+                enableCmd[2] = 0x00; enableCmd[3] = 0x15;
+                enableCmd[4] = 0x01;
+                ssize_t wr = ::write(hfd, enableCmd, sizeof(enableCmd));
+                (void)wr;
+
+                uint8_t report[65]{};
+                while (running_.load()) {
+                    fd_set rfds;
+                    FD_ZERO(&rfds);
+                    FD_SET(hfd, &rfds);
+                    timeval tv{0, 20000};
+                    if (::select(hfd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                    ssize_t n = ::read(hfd, report, sizeof(report));
+                    if (n >= 20) {
+                        float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f;
+                        std::memcpy(&f0, report + 5, sizeof(float));
+                        std::memcpy(&f1, report + 9, sizeof(float));
+                        std::memcpy(&f2, report + 13, sizeof(float));
+                        if (std::isfinite(f0) && std::isfinite(f1) && std::isfinite(f2) &&
+                            std::abs(f0) < 360.0f && std::abs(f1) < 360.0f && std::abs(f2) < 360.0f) {
+                            core::ImuMeasurement meas;
+                            meas.timestamp_sec = nowSteadySec();
+                            meas.gyro_rads = math::Vec3d(f0 * kDegToRad, f1 * kDegToRad, f2 * kDegToRad);
+                            meas.accel_mps2 = math::Vec3d(0.0, 0.0, kGravityMps2);
+                            samples_delivered_.fetch_add(1);
+                            ImuCallback cb;
+                            { std::lock_guard<std::mutex> lock(mutex_); cb = on_imu_; }
+                            if (cb) cb(meas);
+                        }
+                    }
+                }
+                ::close(hfd);
+                return;
+            }
+        }
 #endif
     }
 
+#ifdef AVSLAM_HAS_ORBBEC_SDK
     // Priority 1 (non-Airy): Orbbec Gemini 336L / Orbbec USB 200Hz hardware IMU
     const bool try_orbbec = preferred_imu_id.empty() || (preferred_imu_id == "orbbec_336l_imu");
     if (try_orbbec) {

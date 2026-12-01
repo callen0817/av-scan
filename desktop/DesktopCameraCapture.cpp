@@ -235,6 +235,7 @@ void DesktopCameraCapture::captureLoop() {
                 if (nl.find("orbbec") != std::string::npos) score += 90;
                 if (nl.find("gemini") != std::string::npos) score += 90;
                 if (nl.find("336") != std::string::npos) score += 90;
+                if (nl.find("viture") != std::string::npos || nl.find("luma") != std::string::npos || nl.find("carina") != std::string::npos) score += 85;
                 if (nl.find("rgb") != std::string::npos || nl.find("color") != std::string::npos) score += 60;
                 if (nl.find("surface") != std::string::npos || nl.find("integrated") != std::string::npos) score -= 20;
                 return score;
@@ -485,6 +486,7 @@ void DesktopCameraCapture::captureLoop() {
                     }
                     if (!hint.empty() && cl.find(hint) != std::string::npos) sc += 100;
                     if (cl.find("orbbec") != std::string::npos || cl.find("gemini") != std::string::npos || cl.find("336") != std::string::npos) sc += 90;
+                    if (cl.find("viture") != std::string::npos || cl.find("luma") != std::string::npos || cl.find("carina") != std::string::npos) sc += 85;
                     if (cl.find("rgb") != std::string::npos || cl.find("color") != std::string::npos) sc += 60;
                 }
                 if (sc > best_v4l2_score) {

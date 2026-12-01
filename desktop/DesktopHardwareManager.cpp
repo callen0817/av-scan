@@ -68,8 +68,9 @@ DesktopHardwareManager::DesktopHardwareManager() {
 #endif
     std::string data_dir = app_dir_;
 #ifndef _WIN32
-    // When installed system-wide (e.g. /usr/local/bin/av-scan), app_dir_ is not writable by non-root users.
-    if (::access(app_dir_.c_str(), W_OK) != 0) {
+    // When installed into a bin/ directory (e.g. /usr/local/bin or ~/.local/bin) or a read-only path,
+    // keep writable plugins & cache under XDG data (~/.local/share/av-scan).
+    if (::access(app_dir_.c_str(), W_OK) != 0 || fs::path(app_dir_).filename() == "bin") {
         if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
             data_dir = (fs::path(xdg) / "av-scan").string();
         } else if (const char* home = std::getenv("HOME"); home && *home) {

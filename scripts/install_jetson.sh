@@ -86,8 +86,12 @@ Type=Application
 Categories=Graphics;Science;Engineering;
 StartupWMClass=AVScan
 EOF
-    # Grant serial (Inertial Sense RTK) and video/USB (Orbbec 336L, OV Fisheye) permissions
+    # Grant serial (Inertial Sense RTK) and video/USB (Orbbec 336L, OV Fisheye, VITURE XR) permissions
     sudo usermod -aG dialout,video "${USER}" || true
+    if [ -f "${REPO_ROOT}/third_party/viture/xr_driver/udev/70-viture-xr.rules" ]; then
+        sudo install -Dm644 "${REPO_ROOT}/third_party/viture/xr_driver/udev/70-viture-xr.rules" /etc/udev/rules.d/70-viture-xr.rules
+        sudo udevadm control --reload-rules 2>/dev/null || true
+    fi
 else
     BIN_PATH="${HOME}/.local/bin/av-scan"
     ICON_PATH="${HOME}/.local/share/icons/hicolor/256x256/apps/av-scan.png"
@@ -109,6 +113,25 @@ Categories=Graphics;Science;Engineering;
 StartupWMClass=AVScan
 EOF
     chmod +x "${APP_DESKTOP}"
+fi
+
+# Stage VITURE Carina XR SDK runtime (libglasses.so + libcarina_vio.so) into plugins dir when available locally
+VITURE_LIB_DIR="${REPO_ROOT}/third_party/viture/xr_driver_lib"
+if [ -f "${VITURE_LIB_DIR}/libglasses.so" ]; then
+    USER_PLUGINS_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/av-scan/plugins"
+    mkdir -p "${USER_PLUGINS_DIR}" "${BUILD_DIR}/plugins"
+    install -Dm755 "${VITURE_LIB_DIR}/libglasses.so" "${USER_PLUGINS_DIR}/libglasses.so"
+    install -Dm755 "${VITURE_LIB_DIR}/libglasses.so" "${BUILD_DIR}/plugins/libglasses.so"
+    if [ -f "${VITURE_LIB_DIR}/libcarina_vio.so" ]; then
+        install -Dm755 "${VITURE_LIB_DIR}/libcarina_vio.so" "${USER_PLUGINS_DIR}/libcarina_vio.so"
+        install -Dm755 "${VITURE_LIB_DIR}/libcarina_vio.so" "${BUILD_DIR}/plugins/libcarina_vio.so"
+    fi
+    if [ "${USE_SUDO}" -eq 1 ]; then
+        sudo install -Dm755 "${VITURE_LIB_DIR}/libglasses.so" /usr/local/lib/libglasses.so
+        [ -f "${VITURE_LIB_DIR}/libcarina_vio.so" ] && sudo install -Dm755 "${VITURE_LIB_DIR}/libcarina_vio.so" /usr/local/lib/libcarina_vio.so
+        sudo ldconfig 2>/dev/null || true
+    fi
+    echo "  Staged VITURE Carina XR SDK runtime (libglasses.so + libcarina_vio.so) -> ${USER_PLUGINS_DIR}"
 fi
 
 # Also create Desktop shortcut on Ubuntu / Jetson desktop if ~/Desktop exists
