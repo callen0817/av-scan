@@ -299,7 +299,13 @@ std::vector<sensors::HardwareDeviceFingerprint> DesktopHardwareManager::enumerat
             }
 
             const bool known_sensor_vid = (kKnownSensorVids.count(vid) > 0);
+            // XR glasses (VITURE 35CA, XREAL 3318, Rokid 04D2) expose HID (03) + Audio (01) alongside
+            // vendor/UVC interfaces, so NEVER filter out known XR/spatial sensor VIDs due to HID/Audio!
+            const bool is_xr_or_dedicated_sensor =
+                (vid == "35CA" || vid == "3318" || vid == "04D2" || vid == "2BC5" ||
+                 vid == "8086" || vid == "2B03" || vid == "03E7" || vid == "1F9B" || vid == "1546");
             const bool is_sensor_candidate =
+                is_xr_or_dedicated_sensor ||
                 has_video_or_imaging ||
                 (known_sensor_vid && (has_serial_or_vendor || !has_hid_or_bt_only));
 
