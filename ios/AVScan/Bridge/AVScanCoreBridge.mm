@@ -668,6 +668,113 @@ void rebuildLiveVoxelIndex(
     return ok ? YES : NO;
 }
 
+- (void)claimOnlineLicenseKey:(NSString *)key
+                        email:(NSString *)email
+                     provider:(NSString *)provider
+                   completion:(void (^)(BOOL ok, NSString *message))completion {
+    NSString *trimmed = [(key ?: @"") stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    // Instant offline path for signed permanent Founder / Partner complimentary keys (AVCOMP-...)
+    if ([[trimmed uppercaseString] hasPrefix:@"AVCOMP-"]) {
+        NSString *msg = nil;
+        BOOL ok = [self activateLicenseKey:trimmed email:email provider:(provider ?: @"comp_grant") outMessage:&msg];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(ok, msg ?: @"");
+        });
+        return;
+    }
+
+    NSURL *url = [NSURL URLWithString:@"https://admin.artificialviz.com/api/av-scan-license/claim"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 10.0;
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+
+    NSDictionary *payload = @{
+        @"product_key": trimmed,
+        @"host_device_id": [self hostDeviceId],
+        @"platform": @"iOS",
+        @"account_email": (email ?: @""),
+        @"auth_provider": (provider ?: @"product_key")
+    };
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+
+    AVScanCoreBridge * __weak weakSelf = self;
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        (void)resp;
+        AVScanCoreBridge *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (err || !data) {
+            NSString *m = [NSString stringWithFormat:@"Could not reach admin.artificialviz.com (%@). Check internet connection.", err.localizedDescription ?: @"offline"];
+            dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(NO, m); });
+            return;
+        }
+        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![json isKindOfClass:[NSDictionary class]] || ![json[@"ok"] boolValue] || ![json[@"lease"] isKindOfClass:[NSDictionary class]]) {
+            NSString *errMsg = ([json isKindOfClass:[NSDictionary class]] && json[@"error"]) ? [json[@"error"] description] : @"License claim rejected by server.";
+            dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(NO, errMsg); });
+            return;
+        }
+        NSDictionary *l = json[@"lease"];
+        avscan::licensing::LicenseLease lease{};
+        lease.account_email = [(l[@"account_email"] ?: @"") UTF8String];
+        lease.auth_provider = [(l[@"auth_provider"] ?: @"server_claim") UTF8String];
+        lease.product_key = [(l[@"product_key"] ?: trimmed) UTF8String];
+        NSString *planStr = l[@"plan_id"] ?: @"AV_SCAN_FREE";
+        if ([planStr isEqualToString:@"AV_SCAN_HARDWARE"]) lease.plan_id = avscan::licensing::LicensePlanId::AV_SCAN_HARDWARE;
+        else if ([planStr isEqualToString:@"AV_SCAN_UNIVERSAL"]) lease.plan_id = avscan::licensing::LicensePlanId::AV_SCAN_UNIVERSAL;
+        else if ([planStr isEqualToString:@"AV_SLAM_OEM"]) lease.plan_id = avscan::licensing::LicensePlanId::AV_SLAM_OEM;
+        else if ([planStr isEqualToString:@"AV_SCAN_HUB_BOUND"]) lease.plan_id = avscan::licensing::LicensePlanId::AV_SCAN_HUB_BOUND;
+        else if ([planStr isEqualToString:@"AV_SCAN_COMP_UNLIMITED"]) lease.plan_id = avscan::licensing::LicensePlanId::AV_SCAN_COMP_UNLIMITED;
+        else lease.plan_id = avscan::licensing::LicensePlanId::AV_SCAN_FREE;
+        lease.is_founders_100 = [l[@"is_founders_100"] boolValue];
+        lease.is_permanent_comp = [l[@"is_permanent_comp"] boolValue];
+        lease.is_scanhub_exempt = [l[@"is_scanhub_exempt"] boolValue];
+        lease.comp_grant_label = [(l[@"comp_grant_label"] ?: @"") UTF8String];
+        lease.host_device_id = [(l[@"host_device_id"] ?: [strongSelf hostDeviceId]) UTF8String];
+        lease.issued_utc_sec = [l[@"issued_utc_sec"] longLongValue];
+        lease.lease_expires_utc_sec = [l[@"lease_expires_utc_sec"] longLongValue];
+        lease.subscription_paid_through_utc_sec = [l[@"subscription_paid_through_utc_sec"] longLongValue];
+        lease.registered_scanar_count = [l[@"registered_scanar_count"] unsignedIntValue];
+        lease.monthly_devices_used = [l[@"monthly_devices_used"] unsignedIntValue];
+        lease.monthly_devices_limit = [l[@"monthly_devices_limit"] unsignedIntValue];
+        lease.signature_hex = [(l[@"signature_hex"] ?: @"") UTF8String];
+
+        std::string outMsg;
+        bool ok = avscan::licensing::LicenseManager::instance().applySignedServerLease(lease, outMsg);
+        if (ok) strongSelf->_lastLicenseNotice = @"";
+        NSString *nsMsg = [NSString stringWithUTF8String:outMsg.c_str()];
+        dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(ok ? YES : NO, nsMsg); });
+    }];
+    [task resume];
+}
+
+- (NSString *)exportDiagnosticReport {
+    NSString *path = [[self projectsRootDirectory] stringByAppendingPathComponent:@"av_scan_diagnostics.txt"];
+    auto pkt = [self currentPacketStats];
+    NSString *report = [NSString stringWithFormat:
+        @"AV Scan Diagnostic Report (User-Consented)\n"
+        @"App Version: 1.0.0 (iOS/iPadOS)\n"
+        @"Host ID: %@\n"
+        @"License: %@\n"
+        @"Active Rig: %@\n"
+        @"Sensors: %@\n"
+        @"Airy Mode: %@\n"
+        @"Airy Packets: MSOP=%llu DIFOP=%llu IMU=%llu\n"
+        @"Camera: %@ (%.1f FPS)\n",
+        [self hostDeviceId],
+        [self licenseStatusSummary],
+        [self activeDeviceProfileDisplayName],
+        [self sensorConfigSummary],
+        [self liveAiryModeSummary],
+        (unsigned long long)pkt.msop_packets_valid,
+        (unsigned long long)pkt.difop_packets_valid,
+        (unsigned long long)pkt.imu_packets_valid,
+        [self cameraStatusSummary],
+        [self cameraMeasuredFps]];
+    [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    return path;
+}
+
 - (void)signOutLicense {
     avscan::licensing::LicenseManager::instance().signOutToFree();
 }

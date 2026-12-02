@@ -1,6 +1,7 @@
 #import "MainScannerViewController.h"
 #import "DiagnosticsViewController.h"
 #import "CalibrationViewController.h"
+#import <AuthenticationServices/AuthenticationServices.h>
 
 // Native iPad/iOS Multi-Sensor & Smart Optimize Control Sheet (Parity with Desktop AV Scan)
 @interface AVSensorControlSheetViewController : UIViewController
@@ -257,8 +258,8 @@
 }
 @end
 
-// Native iOS/iPadOS Account, Sign-In (Apple / Google / Email) & Product Key / Comp Grant Sheet
-@interface AVAccountLicenseViewController : UIViewController
+// Native iOS/iPadOS Account, Sign-In (Native Sign in with Apple / Google / Email), Product Key & App Review Compliance Sheet
+@interface AVAccountLicenseViewController : UIViewController <ASAuthorizationControllerDelegate, ASAuthorizationControllerPresentationContextProviding>
 - (instancetype)initWithBridge:(AVScanCoreBridge *)bridge onUpdated:(void (^)(void))onUpdated;
 @end
 
@@ -388,7 +389,57 @@
     policyLbl.numberOfLines = 3;
     [stack addArrangedSubview:policyLbl];
 
+    // App Store Review Compliance Row: Privacy Policy, Support, Diagnostics & Account Deletion
+    UIStackView *legalRow = [[UIStackView alloc] init];
+    legalRow.axis = UILayoutConstraintAxisHorizontal;
+    legalRow.distribution = UIStackViewDistributionFillEqually;
+    legalRow.spacing = 8.0;
+
+    UIButton *privBtn = [AppleGlassTheme createGlassButtonWithTitle:@"Privacy Policy"
+                                                          baseColor:[UIColor colorWithWhite:0.18 alpha:1.0]
+                                                       cornerRadius:8.0];
+    [privBtn addTarget:self action:@selector(onOpenPrivacy) forControlEvents:UIControlEventTouchUpInside];
+    [privBtn.heightAnchor constraintEqualToConstant:36.0].active = YES;
+
+    UIButton *suppBtn = [AppleGlassTheme createGlassButtonWithTitle:@"Support & Diag"
+                                                          baseColor:[UIColor colorWithWhite:0.18 alpha:1.0]
+                                                       cornerRadius:8.0];
+    [suppBtn addTarget:self action:@selector(onExportDiagnostics) forControlEvents:UIControlEventTouchUpInside];
+    [suppBtn.heightAnchor constraintEqualToConstant:36.0].active = YES;
+
+    UIButton *delBtn = [AppleGlassTheme createGlassButtonWithTitle:@"Delete Account"
+                                                         baseColor:[UIColor colorWithRed:0.55 green:0.16 blue:0.16 alpha:1.0]
+                                                      cornerRadius:8.0];
+    [delBtn addTarget:self action:@selector(onDeleteAccount) forControlEvents:UIControlEventTouchUpInside];
+    [delBtn.heightAnchor constraintEqualToConstant:36.0].active = YES;
+
+    [legalRow addArrangedSubview:privBtn];
+    [legalRow addArrangedSubview:suppBtn];
+    [legalRow addArrangedSubview:delBtn];
+    [stack addArrangedSubview:legalRow];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onAuthCallbackNotification:)
+                                                 name:@"AVScanAuthCallbackNotification"
+                                               object:nil];
+
     [self refreshStatus];
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)onAuthCallbackNotification:(NSNotification *)note {
+    NSDictionary *params = note.userInfo;
+    NSString *key = params[@"key"] ?: @"";
+    NSString *email = params[@"email"] ?: _emailField.text;
+    NSString *provider = params[@"provider"] ?: @"oauth";
+    if (email.length > 0) _emailField.text = email;
+    if (key.length > 0) {
+        _keyField.text = key;
+        [self claimKeyWithProvider:provider];
+    }
 }
 
 - (void)refreshStatus {
@@ -401,25 +452,106 @@
 }
 
 - (void)openPortalWithProvider:(NSString *)provider {
-    NSString *urlStr = [NSString stringWithFormat:@"https://admin.artificialviz.com/auth/av-scan?provider=%@&host_id=%@",
+    NSString *urlStr = [NSString stringWithFormat:@"https://admin.artificialviz.com/auth/av-scan?provider=%@&host_id=%@&redirect=avscan://auth",
                         provider, [_bridge hostDeviceId]];
     NSURL *url = [NSURL URLWithString:urlStr];
     if (url) {
         [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
     }
-    _msgLabel.text = [NSString stringWithFormat:@"Opened %@ sign-in — paste your Product Key above once signed in.", provider];
+    _msgLabel.text = [NSString stringWithFormat:@"Opened %@ sign-in — you will return automatically to AV Scan.", provider];
 }
 
-- (void)onSignInApple { [self openPortalWithProvider:@"apple"]; }
+- (void)onSignInApple {
+    if (@available(iOS 13.0, *)) {
+        ASAuthorizationAppleIDProvider *provider = [[ASAuthorizationAppleIDProvider alloc] init];
+        ASAuthorizationAppleIDRequest *req = [provider createRequest];
+        req.requestedScopes = @[ASAuthorizationScopeFullName, ASAuthorizationScopeEmail];
+        ASAuthorizationController *ctrl = [[ASAuthorizationController alloc] initWithAuthorizationRequests:@[req]];
+        ctrl.delegate = self;
+        ctrl.presentationContextProvider = self;
+        [ctrl performRequests];
+    } else {
+        [self openPortalWithProvider:@"apple"];
+    }
+}
+
+- (ASPresentationAnchor)presentationAnchorForAuthorizationController:(ASAuthorizationController *)controller {
+    (void)controller;
+    return self.view.window;
+}
+
+- (void)authorizationController:(ASAuthorizationController *)controller
+   didCompleteWithAuthorization:(ASAuthorization *)authorization {
+    (void)controller;
+    if ([authorization.credential isKindOfClass:[ASAuthorizationAppleIDCredential class]]) {
+        ASAuthorizationAppleIDCredential *cred = (ASAuthorizationAppleIDCredential *)authorization.credential;
+        if (cred.email.length > 0) _emailField.text = cred.email;
+        _msgLabel.textColor = [AppleGlassTheme statusOk];
+        _msgLabel.text = [NSString stringWithFormat:@"Signed in with Apple (%@). Enter a Product Key or Partner Comp Code if you have one.",
+                          cred.email.length > 0 ? cred.email : cred.user];
+        if (_keyField.text.length > 0) {
+            [self claimKeyWithProvider:@"apple"];
+        }
+    }
+}
+
+- (void)authorizationController:(ASAuthorizationController *)controller didCompleteWithError:(NSError *)error {
+    (void)controller;
+    _msgLabel.textColor = [AppleGlassTheme goldBright];
+    _msgLabel.text = [NSString stringWithFormat:@"Sign in with Apple canceled or unavailable (%@).", error.localizedDescription];
+}
+
 - (void)onSignInGoogle { [self openPortalWithProvider:@"google"]; }
 
+- (void)claimKeyWithProvider:(NSString *)provider {
+    _msgLabel.textColor = [AppleGlassTheme goldBright];
+    _msgLabel.text = @"Verifying license...";
+    AVAccountLicenseViewController * __weak weakSelf = self;
+    [_bridge claimOnlineLicenseKey:_keyField.text email:_emailField.text provider:provider completion:^(BOOL ok, NSString *msg) {
+        AVAccountLicenseViewController *s = weakSelf;
+        if (!s) return;
+        s->_msgLabel.textColor = ok ? [AppleGlassTheme statusOk] : [AppleGlassTheme goldBright];
+        s->_msgLabel.text = msg ?: @"";
+        [s refreshStatus];
+        if (s->_onUpdated) s->_onUpdated();
+    }];
+}
+
 - (void)onActivateKey {
-    NSString *msg = nil;
-    BOOL ok = [_bridge activateLicenseKey:_keyField.text email:_emailField.text provider:@"product_key" outMessage:&msg];
-    _msgLabel.textColor = ok ? [AppleGlassTheme statusOk] : [AppleGlassTheme goldBright];
-    _msgLabel.text = msg ?: @"";
-    [self refreshStatus];
-    if (_onUpdated) _onUpdated();
+    [self claimKeyWithProvider:@"product_key"];
+}
+
+- (void)onOpenPrivacy {
+    NSURL *url = [NSURL URLWithString:@"https://artificialviz.com/privacy"];
+    if (url) [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+}
+
+- (void)onExportDiagnostics {
+    NSString *diagPath = [_bridge exportDiagnosticReport];
+    if (diagPath && [[NSFileManager defaultManager] fileExistsAtPath:diagPath]) {
+        UIActivityViewController *shareVC = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:diagPath]] applicationActivities:nil];
+        shareVC.popoverPresentationController.sourceView = self.view;
+        [self presentViewController:shareVC animated:YES completion:nil];
+    }
+}
+
+- (void)onDeleteAccount {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Delete Account & Sign Out?"
+                                                                   message:@"This signs out this device, reverts to AV Scan Free (your local scans are never deleted), and opens the Artificial Vision account deletion page."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    AVAccountLicenseViewController * __weak weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Continue" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        (void)a;
+        AVAccountLicenseViewController *s = weakSelf;
+        if (!s) return;
+        [s->_bridge signOutLicense];
+        [s refreshStatus];
+        if (s->_onUpdated) s->_onUpdated();
+        NSURL *url = [NSURL URLWithString:@"https://admin.artificialviz.com/account/delete"];
+        if (url) [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)onSignOut {

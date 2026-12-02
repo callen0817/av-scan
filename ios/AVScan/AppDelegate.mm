@@ -18,4 +18,23 @@
     return YES;
 }
 
+- (BOOL)application:(UIApplication *)app openURL:(NSURL *)url options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options {
+    (void)app;
+    (void)options;
+    if (!url || ![[url.scheme lowercaseString] isEqualToString:@"avscan"]) {
+        return NO;
+    }
+    NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    NSMutableDictionary<NSString *, NSString *> *params = [NSMutableDictionary dictionary];
+    for (NSURLQueryItem *item in comps.queryItems) {
+        if (item.name && item.value) {
+            params[item.name] = item.value;
+        }
+    }
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"AVScanAuthCallbackNotification"
+                                                        object:nil
+                                                      userInfo:params];
+    return YES;
+}
+
 @end

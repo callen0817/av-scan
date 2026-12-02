@@ -295,6 +295,10 @@ public:
     std::string lastLicenseNotice() const;
     bool activateLicenseKey(const std::string& key, const std::string& email, const std::string& provider, std::string& out_msg);
     void signOutLicense();
+    std::string exportDiagnosticReport() const;
+    bool mergeOverlappingScansInDirectory(const std::string& scans_parent_dir,
+                                          const std::string& out_merged_ply,
+                                          std::string& out_summary);
 
 private:
     static double steadyNowSec();

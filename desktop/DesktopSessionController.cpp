@@ -875,6 +875,102 @@ void DesktopSessionController::signOutLicense() {
     licensing::LicenseManager::instance().signOutToFree();
 }
 
+std::string DesktopSessionController::exportDiagnosticReport() const {
+    fs::path out_path = fs::path(projectsRootDir()) / "av_scan_diagnostics.txt";
+    std::ofstream out(out_path.string(), std::ios::trunc);
+    if (!out.is_open()) return "";
+    auto pkt = currentPacketStats();
+    out << "AV Scan Diagnostic Report (User-Consented)\n"
+        << "App Version: 1.0.0 (Desktop)\n"
+        << "Host Device ID: " << licensing::LicenseManager::instance().hostDeviceId() << "\n"
+        << "License: " << licenseStatusSummary() << "\n"
+        << "Active Rig: " << activeDeviceProfileDisplayName() << "\n"
+        << "Airy Mode: " << liveAiryModeSummary() << "\n"
+        << "Airy Packets: MSOP=" << pkt.msop_packets_valid
+        << " DIFOP=" << pkt.difop_packets_valid
+        << " IMU=" << pkt.imu_packets_valid << "\n"
+        << "Camera: " << cameraStatusSummary() << " (" << cameraMeasuredFps() << " FPS)\n"
+        << "Depth: " << depthStatusSummary() << "\n"
+        << "IMU: " << imuStatusSummary() << "\n";
+    for (const auto& d : detectedHardwareDevices()) {
+        out << "  HW: [" << sensors::HardwareRegistry::busToString(d.fingerprint.bus) << "] "
+            << d.fingerprint.friendly_name << " (" << d.fingerprint.vid_pid << ") -> "
+            << d.status_message << "\n";
+    }
+    return out_path.string();
+}
+
+bool DesktopSessionController::mergeOverlappingScansInDirectory(const std::string& scans_parent_dir,
+                                                                const std::string& out_merged_ply,
+                                                                std::string& out_summary) {
+    if (scans_parent_dir.empty() || !fs::exists(scans_parent_dir)) {
+        out_summary = "Scans directory not found: " + scans_parent_dir;
+        return false;
+    }
+
+    // Collect scan clouds (cache/lod0.bin or lod0.bin) sorted by directory name
+    std::vector<std::pair<std::string, std::vector<core::LidarPointXYZIRT>>> clouds;
+    std::error_code ec;
+    std::vector<fs::path> subdirs;
+    for (const auto& entry : fs::directory_iterator(scans_parent_dir, ec)) {
+        if (entry.is_directory()) subdirs.push_back(entry.path());
+    }
+    std::sort(subdirs.begin(), subdirs.end());
+
+    for (const auto& sd : subdirs) {
+        fs::path lod = sd / "cache" / "lod0.bin";
+        if (!fs::exists(lod)) lod = sd / "lod0.bin";
+        if (!fs::exists(lod)) continue;
+        std::vector<core::LidarPointXYZIRT> pts;
+        if (export_bundle::AvSpatialBundleExporter::readLod0Bin(lod.string(), pts) && pts.size() >= 500) {
+            clouds.emplace_back(sd.filename().string(), std::move(pts));
+        }
+    }
+
+    if (clouds.size() < 2) {
+        out_summary = "Need at least 2 scans with lod0.bin in " + scans_parent_dir +
+                      " (found " + std::to_string(clouds.size()) + ").";
+        return false;
+    }
+
+    std::vector<core::LidarPointXYZIRT> merged = clouds[0].second;
+    size_t aligned_count = 1;
+    double rmse_sum = 0.0;
+
+    for (size_t i = 1; i < clouds.size(); ++i) {
+        // 12-yaw 360-deg coarse-to-fine GICP alignment against accumulated merged cloud
+        backend::GicpVerificationResult best{};
+        best.fitness_rmse_m = 1e9;
+        for (int yaw_idx = 0; yaw_idx < 12; ++yaw_idx) {
+            double yaw = static_cast<double>(yaw_idx) * (30.0 * math::kDegToRad);
+            math::SE3d guess(math::SO3d::exp(math::Vec3d(0.0, 0.0, yaw)), math::Vec3d(0.0, 0.0, 0.0));
+            auto ver = gicp_verifier_.verifyLoopConstraint(clouds[i].second, merged, guess);
+            if (ver.verified && ver.fitness_rmse_m < best.fitness_rmse_m) {
+                best = ver;
+            }
+        }
+        math::SE3d T = best.verified ? best.T_target_source : math::SE3d::Identity();
+        if (best.verified) {
+            ++aligned_count;
+            rmse_sum += best.fitness_rmse_m;
+        }
+        merged.reserve(merged.size() + clouds[i].second.size());
+        for (auto p : clouds[i].second) {
+            math::Vec3d pw = T * math::Vec3d(p.x, p.y, p.z);
+            p.x = pw.x; p.y = pw.y; p.z = pw.z;
+            merged.push_back(p);
+        }
+    }
+
+    bool ok = exporters::PointCloudExporter::exportToPly(out_merged_ply, merged, true);
+    double mean_rmse_mm = (aligned_count > 1) ? (rmse_sum / static_cast<double>(aligned_count - 1) * 1000.0) : 0.0;
+    char buf[256]{};
+    std::snprintf(buf, sizeof(buf), "Merged %zu/%zu scans (%zu pts, avg GICP RMSE %.1f mm) -> %s",
+                  aligned_count, clouds.size(), merged.size(), mean_rmse_mm, out_merged_ply.c_str());
+    out_summary = buf;
+    return ok;
+}
+
 bool DesktopSessionController::startScanning() {
     if (is_scanning_.load()) return true;
 

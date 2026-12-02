@@ -167,6 +167,11 @@ typedef NS_ENUM(NSInteger, AVMotorVerificationStatus) {
 - (NSString *)lastLicenseNotice;
 - (NSString *)hostDeviceId;
 - (BOOL)activateLicenseKey:(NSString *)key email:(NSString *)email provider:(NSString *)provider outMessage:(NSString **)outMessage;
+- (void)claimOnlineLicenseKey:(NSString *)key
+                        email:(NSString *)email
+                     provider:(NSString *)provider
+                   completion:(void (^)(BOOL ok, NSString *message))completion;
+- (NSString *)exportDiagnosticReport;
 - (void)signOutLicense;
 
 @end

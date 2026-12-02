@@ -948,6 +948,14 @@ int main(int argc, char** argv) {
                     controller.openProject(pr.id);
                 }
             }
+            ImGui::Separator();
+            if (ImGui::Button("Auto-Merge All Scans in Project (12-Yaw GICP)", ImVec2(320, 30))) {
+                std::string scans_dir = (std::filesystem::path(controller.activeScanDir()).parent_path()).string();
+                std::string out_ply = (std::filesystem::path(scans_dir) / "merged_project.ply").string();
+                std::string msum;
+                controller.mergeOverlappingScansInDirectory(scans_dir, out_ply, msum);
+                export_status = msum;
+            }
             ImGui::End();
         }
 
@@ -1347,6 +1355,10 @@ int main(int argc, char** argv) {
             if (ImGui::Button("Sign Out (Revert to Free)", ImVec2(190, 30))) {
                 controller.signOutLicense();
                 license_ui_status = "Signed out — reverted to AV Scan Free (native built-in sensors).";
+            }
+            if (ImGui::Button("Export Diagnostic Report (Support)", ImVec2(240, 28))) {
+                std::string dpath = controller.exportDiagnosticReport();
+                license_ui_status = dpath.empty() ? "Failed to export diagnostics." : ("Saved: " + dpath);
             }
             if (!license_ui_status.empty()) {
                 ImGui::Spacing();

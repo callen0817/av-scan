@@ -176,6 +176,7 @@ if(AVSCAN_BUILD_IOS_APP)
         "-framework MultipeerConnectivity"
         "-framework SystemConfiguration"
         "-framework UniformTypeIdentifiers"
+        "-framework AuthenticationServices"
         "-lsqlite3"
     )
 

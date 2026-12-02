@@ -1,0 +1,81 @@
+name: iOS App Store & TestFlight Build (AV Scan)
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload_to_testflight:
+        description: "Upload signed IPA to App Store Connect / TestFlight"
+        required: false
+        default: "true"
+
+jobs:
+  build_ios_appstore:
+    runs-on: macos-15
+    steps:
+      - name: Checkout AV Scan + AV SLAM submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure & Build AVScan.app (iOS ARM64 Release)
+        run: |
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          cmake -S . -B build/ios_appstore -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT="${SDK_PATH}" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
+            -DAVSCAN_BUILD_IOS_APP=ON \
+            -DAVSCAN_BUILD_DESKTOP_APP=OFF
+          cmake --build build/ios_appstore --config Release --target AVScan -- \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Import Apple Distribution Certificate & Provisioning Profile
+        if: env.APPSTORE_P12_BASE64 != ''
+        env:
+          APPSTORE_P12_BASE64: ${{ secrets.APPSTORE_P12_BASE64 }}
+          APPSTORE_P12_PASS: ${{ secrets.APPSTORE_P12_PASS }}
+          APPSTORE_PROVISION_BASE64: ${{ secrets.APPSTORE_PROVISION_BASE64 }}
+        run: |
+          security create-keychain -p temp build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p temp build.keychain
+          echo "$APPSTORE_P12_BASE64" | base64 --decode > dist.p12
+          security import dist.p12 -k build.keychain -P "$APPSTORE_P12_PASS" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k temp build.keychain
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          echo "$APPSTORE_PROVISION_BASE64" | base64 --decode > ~/Library/MobileDevice/Provisioning\ Profiles/avscan_appstore.mobileprovision
+
+      - name: Package & Sign AVScan_AppStore.ipa
+        env:
+          SIGN_IDENTITY: ${{ secrets.APPSTORE_SIGN_IDENTITY }}
+        run: |
+          mkdir -p Payload
+          APP_PATH=$(find build/ios_appstore -name "AVScan.app" -type d | head -n 1)
+          cp -R "$APP_PATH" Payload/AVScan.app
+          cp ios/AVScan/Info.plist Payload/AVScan.app/Info.plist
+          cp ios/AVScan/Rendering/Shaders.metal Payload/AVScan.app/Shaders.metal
+          cp ios/AVScan/Assets/*.png Payload/AVScan.app/
+          if [ -n "$SIGN_IDENTITY" ]; then
+            cp ~/Library/MobileDevice/Provisioning\ Profiles/avscan_appstore.mobileprovision Payload/AVScan.app/embedded.mobileprovision
+            codesign --force --sign "$SIGN_IDENTITY" --entitlements ios/AVScan/Entitlements.plist --timestamp Payload/AVScan.app
+          fi
+          zip -qry AVScan_AppStore.ipa Payload
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AVScan_AppStore_IPA
+          path: AVScan_AppStore.ipa
+
+      - name: Upload to App Store Connect / TestFlight
+        if: inputs.upload_to_testflight == 'true' && env.ASC_API_KEY_ID != ''
+        env:
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+        run: |
+          mkdir -p ~/.appstoreconnect/private_keys
+          echo "$ASC_API_KEY_P8" > ~/.appstoreconnect/private_keys/AuthKey_${ASC_API_KEY_ID}.p8
+          xcrun altool --upload-app --type ios -f AVScan_AppStore.ipa \
+            --apiKey "$ASC_API_KEY_ID" --apiIssuer "$ASC_API_ISSUER_ID"
