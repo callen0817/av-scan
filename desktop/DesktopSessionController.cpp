@@ -31,12 +31,29 @@ void mergeIntoLiveCloud(
     std::vector<core::LidarPointXYZIRT>& cloud,
     std::unordered_map<slam::VoxelKey, size_t, slam::VoxelKeyHash>& vidx,
     std::vector<uint16_t>* voxel_hits = nullptr) {
+    static constexpr int64_t kAdj6[6][3] = {
+        {1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}
+    };
     const size_t step = std::max<size_t>(1, stride);
     for (size_t i = 0; i < pts.size(); i += step) {
         const auto& p = pts[i];
         auto key = desktopVoxelKey(p.x, p.y, p.z);
         auto it = vidx.find(key);
         if (it == vidx.end()) {
+            // Color-Priority Filter: when lingering in an area for higher density, NEVER let uncolorized
+            // grayscale LiDAR noise create speckles immediately in front of / adjacent to already-colorized surfaces!
+            if (!p.colorized) {
+                bool near_colorized = false;
+                for (int n = 0; n < 6; ++n) {
+                    slam::VoxelKey nk{key.x + kAdj6[n][0], key.y + kAdj6[n][1], key.z + kAdj6[n][2]};
+                    auto nit = vidx.find(nk);
+                    if (nit != vidx.end() && cloud[nit->second].colorized) {
+                        near_colorized = true;
+                        break;
+                    }
+                }
+                if (near_colorized) continue;
+            }
             vidx.emplace(key, cloud.size());
             cloud.push_back(p);
             if (voxel_hits) voxel_hits->push_back(1);
@@ -46,9 +63,11 @@ void mergeIntoLiveCloud(
                 // Multi-observation running centroid + RGB average smooths stereo jitter in real time
                 uint16_t& hits = (*voxel_hits)[idx];
                 if (hits < 12) {
+                    auto& dst = cloud[idx];
+                    // Never degrade a colorized voxel with uncolorized geometry jitter
+                    if (dst.colorized && !p.colorized) continue;
                     const double w_old = static_cast<double>(hits);
                     const double inv_n = 1.0 / (w_old + 1.0);
-                    auto& dst = cloud[idx];
                     dst.x = (dst.x * w_old + p.x) * inv_n;
                     dst.y = (dst.y * w_old + p.y) * inv_n;
                     dst.z = (dst.z * w_old + p.z) * inv_n;

@@ -415,11 +415,18 @@ void DesktopCameraCapture::captureLoop() {
             }
             if (SUCCEEDED(devices[chosen]->ActivateObject(IID_PPV_ARGS(&source)))) {
                 IMFAttributes* rAttrs = nullptr;
-                MFCreateAttributes(&rAttrs, 1);
-                if (rAttrs) rAttrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+                MFCreateAttributes(&rAttrs, 2);
+                if (rAttrs) {
+                    rAttrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+                    rAttrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+                }
                 if (SUCCEEDED(MFCreateSourceReaderFromMediaSource(source, rAttrs, &reader))) {
-                    // Request RGB32 first; if UVC driver rejects it, fall back cleanly to YUY2 or NV12
-                    const GUID preferredSubtypes[3] = { MFVideoFormat_RGB32, MFVideoFormat_YUY2, MFVideoFormat_NV12 };
+                    // Request uncompressed RGB32 first (MF auto-decodes MJPG/YUY2/NV12 into RGB32);
+                    // if rejected, fall back explicitly to RGB24, YUY2, UYVY, or NV12.
+                    const GUID preferredSubtypes[5] = {
+                        MFVideoFormat_RGB32, MFVideoFormat_RGB24, MFVideoFormat_YUY2,
+                        MFVideoFormat_UYVY, MFVideoFormat_NV12
+                    };
                     for (const GUID& sub : preferredSubtypes) {
                         IMFMediaType* outType = nullptr;
                         if (SUCCEEDED(MFCreateMediaType(&outType))) {
@@ -454,18 +461,34 @@ void DesktopCameraCapture::captureLoop() {
 
     UINT32 frameW = 640, frameH = 480;
     GUID actualSubtype = MFVideoFormat_RGB32;
+    LONG defaultStride = 0;
     IMFMediaType* curType = nullptr;
     if (SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &curType))) {
         MFGetAttributeSize(curType, MF_MT_FRAME_SIZE, &frameW, &frameH);
         curType->GetGUID(MF_MT_SUBTYPE, &actualSubtype);
+        UINT32 strideU32 = 0;
+        if (SUCCEEDED(curType->GetUINT32(MF_MT_DEFAULT_STRIDE, &strideU32))) {
+            defaultStride = static_cast<LONG>(strideU32);
+        }
         curType->Release();
     }
     const bool isRgb32 = (actualSubtype == MFVideoFormat_RGB32 || actualSubtype == MFVideoFormat_ARGB32);
+    const bool isRgb24 = (actualSubtype == MFVideoFormat_RGB24);
     const bool isYuy2  = (actualSubtype == MFVideoFormat_YUY2);
+    const bool isUyvy  = (actualSubtype == MFVideoFormat_UYVY);
     const bool isNv12  = (actualSubtype == MFVideoFormat_NV12);
+    const bool supportedFmt = (isRgb32 || isRgb24 || isYuy2 || isUyvy || isNv12);
+    const bool flipVertical = (defaultStride < 0);
+    const size_t expectedRowBytes = isRgb32 ? (static_cast<size_t>(frameW) * 4)
+                                  : (isRgb24 ? (static_cast<size_t>(frameW) * 3)
+                                  : ((isYuy2 || isUyvy) ? (static_cast<size_t>(frameW) * 2)
+                                                        : static_cast<size_t>(frameW)));
+    const size_t rowStride = (defaultStride != 0)
+        ? std::max(expectedRowBytes, static_cast<size_t>(std::abs(defaultStride)))
+        : expectedRowBytes;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const char* fmtTag = isRgb32 ? "RGB32" : (isYuy2 ? "YUY2" : (isNv12 ? "NV12" : "RAW"));
+        const char* fmtTag = isRgb32 ? "RGB32" : (isRgb24 ? "RGB24" : (isYuy2 ? "YUY2" : (isUyvy ? "UYVY" : (isNv12 ? "NV12" : "UNSUPPORTED"))));
         status_summary_ = std::string("LIVE [") + fmtTag + " " + std::to_string(frameW) + "x" +
                           std::to_string(frameH) + "]: " + active_camera_name_;
     }
@@ -486,13 +509,19 @@ void DesktopCameraCapture::captureLoop() {
             continue;
         }
 
+        if (!supportedFmt) {
+            sample->Release();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
+
         IMFMediaBuffer* buf = nullptr;
         if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf))) {
             BYTE* raw = nullptr;
             DWORD maxLen = 0, curLen = 0;
-            const size_t minBytes = isRgb32 ? (static_cast<size_t>(frameW) * frameH * 4)
-                                  : (isYuy2 ? (static_cast<size_t>(frameW) * frameH * 2)
-                                            : (static_cast<size_t>(frameW) * frameH * 3 / 2));
+            const size_t minBytes = isNv12
+                ? (rowStride * frameH + rowStride * (frameH / 2))
+                : (rowStride * frameH);
             if (SUCCEEDED(buf->Lock(&raw, &maxLen, &curLen)) && raw && curLen >= minBytes) {
                 int scale = (frameW >= 1280) ? 4 : ((frameW >= 640) ? 2 : 1);
                 int dstW = static_cast<int>(frameW) / scale;
@@ -512,9 +541,9 @@ void DesktopCameraCapture::captureLoop() {
                 rf.gray_bytes.resize(static_cast<size_t>(dstW * dstH));
 
                 if (isRgb32) {
-                    const size_t stride = static_cast<size_t>(frameW) * 4;
                     for (int y = 0; y < dstH; ++y) {
-                        const BYTE* row = raw + static_cast<size_t>(y * scale) * stride;
+                        const int srcY = flipVertical ? (static_cast<int>(frameH) - 1 - y * scale) : (y * scale);
+                        const BYTE* row = raw + static_cast<size_t>(srcY) * rowStride;
                         for (int x = 0; x < dstW; ++x) {
                             const BYTE* px = row + static_cast<size_t>(x * scale) * 4;
                             uint8_t b = px[0], g = px[1], r = px[2];
@@ -525,14 +554,29 @@ void DesktopCameraCapture::captureLoop() {
                             rf.gray_bytes[idx] = static_cast<uint8_t>((77 * r + 150 * g + 29 * b) >> 8);
                         }
                     }
-                } else if (isYuy2) {
-                    const size_t stride = static_cast<size_t>(frameW) * 2;
+                } else if (isRgb24) {
                     for (int y = 0; y < dstH; ++y) {
-                        const BYTE* row = raw + static_cast<size_t>(y * scale) * stride;
+                        const int srcY = flipVertical ? (static_cast<int>(frameH) - 1 - y * scale) : (y * scale);
+                        const BYTE* row = raw + static_cast<size_t>(srcY) * rowStride;
                         for (int x = 0; x < dstW; ++x) {
-                            int sx = (x * scale) & ~1;  // align to 4-byte Y0 U Y1 V macropixel
+                            const BYTE* px = row + static_cast<size_t>(x * scale) * 3;
+                            uint8_t b = px[0], g = px[1], r = px[2];
+                            size_t idx = static_cast<size_t>(y * dstW + x);
+                            rf.rgb_bytes[idx * 3 + 0] = r;
+                            rf.rgb_bytes[idx * 3 + 1] = g;
+                            rf.rgb_bytes[idx * 3 + 2] = b;
+                            rf.gray_bytes[idx] = static_cast<uint8_t>((77 * r + 150 * g + 29 * b) >> 8);
+                        }
+                    }
+                } else if (isYuy2 || isUyvy) {
+                    for (int y = 0; y < dstH; ++y) {
+                        const BYTE* row = raw + static_cast<size_t>(y * scale) * rowStride;
+                        for (int x = 0; x < dstW; ++x) {
+                            int sx = (x * scale) & ~1;  // align to 4-byte macropixel
                             const BYTE* p = row + static_cast<size_t>(sx) * 2;
-                            int y0 = p[0], u = p[1] - 128, v = p[3] - 128;
+                            int y0 = isYuy2 ? p[0] : p[1];
+                            int u  = (isYuy2 ? p[1] : p[0]) - 128;
+                            int v  = (isYuy2 ? p[3] : p[2]) - 128;
                             int r = std::clamp(static_cast<int>(y0 + 1.402 * v), 0, 255);
                             int g = std::clamp(static_cast<int>(y0 - 0.344136 * u - 0.714136 * v), 0, 255);
                             int bl = std::clamp(static_cast<int>(y0 + 1.772 * u), 0, 255);
@@ -543,14 +587,13 @@ void DesktopCameraCapture::captureLoop() {
                             rf.rgb_bytes[idx * 3 + 2] = static_cast<uint8_t>(bl);
                         }
                     }
-                } else {
-                    // NV12 bi-planar fallback
+                } else if (isNv12) {
                     const BYTE* yPlane = raw;
-                    const BYTE* uvPlane = raw + static_cast<size_t>(frameW) * frameH;
+                    const BYTE* uvPlane = raw + rowStride * frameH;
                     for (int y = 0; y < dstH; ++y) {
                         int sy = y * scale;
-                        const BYTE* yRow = yPlane + static_cast<size_t>(sy) * frameW;
-                        const BYTE* uvRow = uvPlane + static_cast<size_t>(sy / 2) * frameW;
+                        const BYTE* yRow = yPlane + static_cast<size_t>(sy) * rowStride;
+                        const BYTE* uvRow = uvPlane + static_cast<size_t>(sy / 2) * rowStride;
                         for (int x = 0; x < dstW; ++x) {
                             int sx = x * scale;
                             int y0 = yRow[sx];

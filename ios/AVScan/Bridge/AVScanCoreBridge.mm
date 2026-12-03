@@ -32,12 +32,29 @@ void mergePointsIntoLiveCloud(
     size_t stride,
     std::vector<avscan::core::LidarPointXYZIRT>& cloud,
     std::unordered_map<avscan::slam::VoxelKey, size_t, avscan::slam::VoxelKeyHash>& voxelIndex) {
+    static constexpr int64_t kAdj6[6][3] = {
+        {1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}
+    };
     const size_t step = std::max<size_t>(1, stride);
     for (size_t i = 0; i < pts.size(); i += step) {
         const auto& p = pts[i];
         const auto key = liveVoxelKey(p.x, p.y, p.z);
         auto it = voxelIndex.find(key);
         if (it == voxelIndex.end()) {
+            // Color-Priority Filter: when lingering in an area for higher density, NEVER let uncolorized
+            // grayscale LiDAR noise create speckles immediately in front of / adjacent to already-colorized surfaces!
+            if (!p.colorized) {
+                bool nearColorized = false;
+                for (int n = 0; n < 6; ++n) {
+                    avscan::slam::VoxelKey nk{key.x + kAdj6[n][0], key.y + kAdj6[n][1], key.z + kAdj6[n][2]};
+                    auto nit = voxelIndex.find(nk);
+                    if (nit != voxelIndex.end() && cloud[nit->second].colorized) {
+                        nearColorized = true;
+                        break;
+                    }
+                }
+                if (nearColorized) continue;
+            }
             if (cloud.size() < kMaxLiveDisplayPoints) {
                 voxelIndex.emplace(key, cloud.size());
                 cloud.push_back(p);

@@ -140,15 +140,69 @@ void DesktopDepthCapture::captureLoop() {
         return;
     }
 
+    // Explicitly select a true 16-bit depth subtype (Y16 / Z16 / D16 / L16) so we NEVER decode MJPG/YUY2 as mm depth!
+    auto makeFcc = [](char a, char b, char c, char d) -> DWORD {
+        return static_cast<DWORD>(static_cast<uint8_t>(a)) |
+               (static_cast<DWORD>(static_cast<uint8_t>(b)) << 8) |
+               (static_cast<DWORD>(static_cast<uint8_t>(c)) << 16) |
+               (static_cast<DWORD>(static_cast<uint8_t>(d)) << 24);
+    };
+    auto is16BitDepthSubtype = [&](const GUID& g) -> bool {
+        const DWORD fcc = g.Data1;
+        return (fcc == makeFcc('Y', '1', '6', ' ') ||
+                fcc == makeFcc('Z', '1', '6', ' ') ||
+                fcc == makeFcc('D', '1', '6', ' ') ||
+                fcc == makeFcc('L', '1', '6', ' ') ||
+                g == MFVideoFormat_L16);
+    };
+    {
+        IMFMediaType* bestDepthType = nullptr;
+        int bestDepthScore = -1;
+        for (DWORD idx = 0; ; ++idx) {
+            IMFMediaType* mt = nullptr;
+            if (FAILED(reader->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, idx, &mt))) break;
+            GUID sub{};
+            UINT32 w = 0, h = 0;
+            mt->GetGUID(MF_MT_SUBTYPE, &sub);
+            MFGetAttributeSize(mt, MF_MT_FRAME_SIZE, &w, &h);
+            if (is16BitDepthSubtype(sub) && w >= 320 && h >= 240) {
+                int sc = (w == 640 && h == 480) ? 100 : ((w == 848 && h == 480) ? 95 : 50);
+                if (sc > bestDepthScore) {
+                    if (bestDepthType) bestDepthType->Release();
+                    bestDepthType = mt;
+                    bestDepthScore = sc;
+                    continue;
+                }
+            }
+            mt->Release();
+        }
+        if (bestDepthType) {
+            reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, bestDepthType);
+            bestDepthType->Release();
+        }
+    }
+
     UINT32 frameW = 640, frameH = 480;
+    GUID depthSub{};
+    size_t depthRowBytes = 0;
     IMFMediaType* curType = nullptr;
     if (SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &curType))) {
         MFGetAttributeSize(curType, MF_MT_FRAME_SIZE, &frameW, &frameH);
+        curType->GetGUID(MF_MT_SUBTYPE, &depthSub);
+        UINT32 strideU32 = 0;
+        if (SUCCEEDED(curType->GetUINT32(MF_MT_DEFAULT_STRIDE, &strideU32)) && strideU32 > 0) {
+            depthRowBytes = static_cast<size_t>(std::abs(static_cast<LONG>(strideU32)));
+        }
         curType->Release();
     }
+    if (depthRowBytes < static_cast<size_t>(frameW) * 2) {
+        depthRowBytes = static_cast<size_t>(frameW) * 2;
+    }
+    const bool validDepthSubtype = is16BitDepthSubtype(depthSub);
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        status_summary_ = "DEPTH [" + std::to_string(frameW) + "x" + std::to_string(frameH) + "]: " + chosen_name;
+        status_summary_ = std::string(validDepthSubtype ? "DEPTH [" : "DEPTH_NON16 [") +
+                          std::to_string(frameW) + "x" + std::to_string(frameH) + "]: " + chosen_name;
     }
 
     uint64_t seq = 0;
@@ -160,11 +214,16 @@ void DesktopDepthCapture::captureLoop() {
             std::this_thread::sleep_for(std::chrono::milliseconds(8));
             continue;
         }
+        if (!validDepthSubtype) {
+            sample->Release();
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            continue;
+        }
         IMFMediaBuffer* buf = nullptr;
         if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf))) {
             BYTE* raw = nullptr;
             DWORD maxLen = 0, curLen = 0;
-            if (SUCCEEDED(buf->Lock(&raw, &maxLen, &curLen)) && raw && curLen >= frameW * frameH * 2) {
+            if (SUCCEEDED(buf->Lock(&raw, &maxLen, &curLen)) && raw && curLen >= depthRowBytes * frameH) {
                 int scale = (frameW >= 640) ? 2 : 1;
                 int dstW = static_cast<int>(frameW) / scale;
                 int dstH = static_cast<int>(frameH) / scale;
@@ -187,9 +246,8 @@ void DesktopDepthCapture::captureLoop() {
                 df.depth_data.resize(static_cast<size_t>(dstW * dstH), 0.0f);
                 df.confidence_data.resize(static_cast<size_t>(dstW * dstH), 0.0f);
 
-                const uint16_t* depth16 = reinterpret_cast<const uint16_t*>(raw);
                 for (int y = 0; y < dstH; ++y) {
-                    const uint16_t* row = depth16 + static_cast<size_t>(y * scale) * frameW;
+                    const uint16_t* row = reinterpret_cast<const uint16_t*>(raw + static_cast<size_t>(y * scale) * depthRowBytes);
                     for (int x = 0; x < dstW; ++x) {
                         uint16_t mm = row[x * scale];
                         size_t idx = static_cast<size_t>(y * dstW + x);
