@@ -328,6 +328,7 @@ struct IosExtraLidarConfig {
                 (180.0 / 3.14159265358979323846);
             strongSelf->_factoryCalib = calib;
             strongSelf->_slamEngine.setFactoryCalibration(calib);
+            strongSelf->_agnosticEngine.coreEngine().setFactoryCalibration(calib);
             // If late DIFOP shifts T_imu_lidar > 5 deg during startup, flush any pre-DIFOP baked Keyframe 0
             if (dRotDeg > 5.0 && strongSelf->_isScanning && strongSelf->_poseGraph.getSubmaps().size() <= 5) {
                 strongSelf->_poseGraph.clear();
@@ -732,6 +733,7 @@ struct IosExtraLidarConfig {
 
     std::lock_guard<std::mutex> lock(_stateMutex);
     _slamEngine.reset();
+    _agnosticEngine.reset();
     _synchronizer.reset();
     _poseGraph.clear();
     _scDatabase.clear();
@@ -1001,9 +1003,8 @@ struct IosExtraLidarConfig {
                       _motionManager.isDeviceMotionAvailable ? @"iOS CoreMotion 100Hz (Available)" : @"Unavailable"]];
     [lines addObject:[NSString stringWithFormat:@"• Built-in Positioning: %@", [self gpsStatusSummary]]];
     [lines addObject:[NSString stringWithFormat:@"• Built-in Depth: %@", [self depthStatusSummary]]];
-    NSArray<NSString *> *extCams = [self connectedExternalUsbCameras];
-    [lines addObject:[NSString stringWithFormat:@"• External USB-C Cameras: %@",
-                      extCams.count > 0 ? [extCams componentsJoinedByString:@", "] : @"None connected"]];
+    NSString *usbDiag = _cameraManager ? [_cameraManager externalUsbDiagnosticSummary] : @"UVC unavailable";
+    [lines addObject:[NSString stringWithFormat:@"• External USB-C Cameras: %@", usbDiag]];
     auto pkt = [self currentPacketStats];
     NSArray<NSString *> *discIps = [self discoveredLidarIps];
     NSString *ipList = (discIps.count > 0) ? [discIps componentsJoinedByString:@", "] : @"None yet";
@@ -1265,6 +1266,8 @@ struct IosExtraLidarConfig {
     _calibProfile.confidence_score = 0.0;
     _slamEngine.setVisualFusionEnabled(false);
     _slamEngine.setExtrinsicCalibration(_calibProfile);
+    _agnosticEngine.coreEngine().setVisualFusionEnabled(false);
+    _agnosticEngine.setExtrinsicCalibration(_calibProfile);
 }
 
 - (BOOL)createOrOpenProjectWithId:(NSString *)projectId name:(NSString *)projectName {
@@ -1388,6 +1391,9 @@ struct IosExtraLidarConfig {
         _slamEngine.setFactoryCalibration(_factoryCalib);
         _slamEngine.setVisualFusionEnabled(enableVisual ? true : false);
         _slamEngine.setExtrinsicCalibration(_calibProfile);
+        _agnosticEngine.coreEngine().setFactoryCalibration(_factoryCalib);
+        _agnosticEngine.coreEngine().setVisualFusionEnabled(enableVisual ? true : false);
+        _agnosticEngine.setExtrinsicCalibration(_calibProfile);
         _synchronizer.setCalibratedCameraTimeOffset(_calibProfile.camera_time_offset_sec);
     }
     _resourceController.setOperatingMode(avscan::core::OperatingMode::MAPPING_DENSE);
@@ -1761,28 +1767,21 @@ struct IosExtraLidarConfig {
         }
 
         std::lock_guard<std::mutex> lock(_stateMutex);
-        bool ok = false;
-        avscan::core::SlamState state;
-        const bool useAgnosticMulti = !extraLidarsNow.empty() || !extraCamsNow.empty() ||
-                                      (hasAnyExtraLidarEnabled && _usingMultiLidarAgnostic.load());
-        if (useAgnosticMulti) {
-            _usingMultiLidarAgnostic.store(true);
-            avscan::slam::UniversalSensorBundle uBundle;
-            uBundle.timestamp_sec = bundle.lidar_frame.timestamp_end_sec;
-            uBundle.lidar_frame = bundle.lidar_frame;
-            uBundle.imu_measurements = bundle.imu_measurements;
-            if (bundle.rgb_frame.has_value()) uBundle.rgb_frame = bundle.rgb_frame;
-            if (hasGnss) uBundle.gnss_fix = gnssCopy;
-            uBundle.extra_lidar_frames = std::move(extraLidarsNow);
-            uBundle.extra_rgb_frames = std::move(extraCamsNow);
-            _agnosticEngine.setExtrinsicCalibration(_calibProfile);
-            ok = _agnosticEngine.processUniversalBundle(uBundle, deskewedBody, worldFrame, metrics);
-            if (ok) state = _agnosticEngine.getCurrentState();
-        } else {
-            ok = _slamEngine.processBundle(bundle, deskewedBody, worldFrame, metrics);
-            if (ok) state = _slamEngine.getCurrentState();
-        }
+        // UNIFIED ENGINE (Identical to Windows & Linux DesktopSessionController):
+        // Always route Single-LiDAR, Dual-LiDAR, Multi-Camera & GPS through _agnosticEngine
+        // with _factoryCalib applied so there is NEVER a split engine or missing T_imu_lidar!
+        _usingMultiLidarAgnostic.store(true);
+        avscan::slam::UniversalSensorBundle uBundle;
+        uBundle.timestamp_sec = bundle.lidar_frame.timestamp_end_sec;
+        uBundle.lidar_frame = bundle.lidar_frame;
+        uBundle.imu_measurements = bundle.imu_measurements;
+        if (bundle.rgb_frame.has_value()) uBundle.rgb_frame = bundle.rgb_frame;
+        if (hasGnss) uBundle.gnss_fix = gnssCopy;
+        uBundle.extra_lidar_frames = std::move(extraLidarsNow);
+        uBundle.extra_rgb_frames = std::move(extraCamsNow);
+        bool ok = _agnosticEngine.processUniversalBundle(uBundle, deskewedBody, worldFrame, metrics);
         if (!ok) continue;
+        avscan::core::SlamState state = _agnosticEngine.getCurrentState();
         if (_hasPrevOdomPos) {
             const double stepDist = (state.T_world_body.t - _prevOdomPos).norm();
             if (stepDist < 2.0) {
@@ -1848,6 +1847,7 @@ struct IosExtraLidarConfig {
                                     strongSelf->_forceScratchAutoCalib = NO;
                                     strongSelf->_calibProfile = solvedProfile;
                                     strongSelf->_slamEngine.setExtrinsicCalibration(solvedProfile);
+                                    strongSelf->_agnosticEngine.setExtrinsicCalibration(solvedProfile);
                                     strongSelf->_synchronizer.setCalibratedCameraTimeOffset(solvedProfile.camera_time_offset_sec);
                                 }
                             }
@@ -1869,6 +1869,7 @@ struct IosExtraLidarConfig {
                                 if (strongSelf->_isScanning) {
                                     strongSelf->_calibProfile = profileToApply;
                                     strongSelf->_slamEngine.setExtrinsicCalibration(profileToApply);
+                                    strongSelf->_agnosticEngine.setExtrinsicCalibration(profileToApply);
                                 }
                             }
                         });
@@ -1884,8 +1885,8 @@ struct IosExtraLidarConfig {
             if (_qualityMonitor.attemptRelocalization(
                     deskewedBody, _scDatabase, _poseGraph.getSubmaps(), _gicpVerifier,
                     recoveredPose, matchedKf, rmse)) {
-                _slamEngine.resetPose(recoveredPose);
-                state = _slamEngine.getCurrentState();
+                _agnosticEngine.coreEngine().resetPose(recoveredPose);
+                state = _agnosticEngine.getCurrentState();
             }
         }
 
@@ -2052,7 +2053,7 @@ struct IosExtraLidarConfig {
     avscan::storage::PoiPhotoRecord rec;
     rec.photo_id = _poiPhotos.size() + 1;
     rec.timestamp_sec = CACurrentMediaTime();
-    rec.T_world_camera = _slamEngine.getCurrentState().T_world_body *
+    rec.T_world_camera = _agnosticEngine.getCurrentState().T_world_body *
                          _factoryCalib.T_imu_lidar *
                          _calibProfile.T_cam_lidar.inverse();
     rec.image_file_path = [[_activeProjectDir stringByAppendingPathComponent:
@@ -2095,7 +2096,7 @@ struct IosExtraLidarConfig {
     config.target_av_showcase_dir = "";
 
     // Trajectory frames -> evenly spaced virtual scan stations every 3.0 m (auto-renders 360° panos)
-    auto states = _usingVisualOnlyMode.load() ? _agnosticEngine.getTrajectory() : _slamEngine.getTrajectory();
+    auto states = _agnosticEngine.getTrajectory();
     std::vector<avscan::export_bundle::PanoStationRecord> stations =
         avscan::export_bundle::AvSpatialBundleExporter::generateVirtualStationsFromTrajectory(states, 3.0, 24);
     if (stations.empty()) {
@@ -2146,7 +2147,7 @@ struct IosExtraLidarConfig {
         stations.push_back(st);
     }
 
-    auto states = _slamEngine.getTrajectory();
+    auto states = _agnosticEngine.getTrajectory();
 
     bool ok = avscan::export_bundle::AvSpatialBundleExporter::exportWalkthroughBundle(
         showcaseRootDir.UTF8String, config, _cachedGlobalCloud, states, _latestFloorPlan, stations);
@@ -2198,6 +2199,13 @@ struct IosExtraLidarConfig {
         if (active.uses_external_usb_camera) {
             NSString *hint = [NSString stringWithUTF8String:active.preferred_usb_camera_name.c_str()];
             [_cameraManager setPreferredExternalCameraName:hint fallbackIntrinsics:active.default_intrinsics];
+            // Auto-add any connected external USB-C camera (e.g. Orbbec Gemini 336L) when ScanAR profile is selected
+            if (avscan::licensing::LicenseManager::instance().currentEntitlements().external_sensors) {
+                NSArray<NSString *> *exts = [self connectedExternalUsbCameras];
+                if (exts.count > 0) {
+                    [_enabledCameraSet addObject:exts.firstObject];
+                }
+            }
         }
         auto ext = avscan::core::DeviceProfileRegistry::instance().activeExtrinsics();
         [self applyCalibrationProfile:ext];
@@ -2261,24 +2269,23 @@ struct IosExtraLidarConfig {
 
 - (avscan::core::SlamState)currentSlamState {
     std::lock_guard<std::mutex> lock(_stateMutex);
-    return (_usingVisualOnlyMode.load() || _usingMultiLidarAgnostic.load())
-        ? _agnosticEngine.getCurrentState()
-        : _slamEngine.getCurrentState();
+    return _agnosticEngine.getCurrentState();
 }
 
 - (avscan::slam::AvSlamRuntimeStats)currentAvSlamStats {
     std::lock_guard<std::mutex> lock(_stateMutex);
-    return _slamEngine.getRuntimeStats();
+    return _agnosticEngine.coreEngine().getRuntimeStats();
 }
 
 - (NSString *)slamEngineIdentifier {
     std::lock_guard<std::mutex> lock(_stateMutex);
-    return [NSString stringWithUTF8String:_slamEngine.getLicenseIdentifier().c_str()];
+    return [NSString stringWithUTF8String:_agnosticEngine.coreEngine().getLicenseIdentifier().c_str()];
 }
 
 - (void)configureSensorRig:(const avscan::sensors::GenericSensorRigConfig &)rigConfig {
     std::lock_guard<std::mutex> lock(_stateMutex);
     _slamEngine.setSensorRigConfig(rigConfig);
+    _agnosticEngine.setSensorRigConfig(rigConfig);
 }
 
 - (avscan::quality::ScanQualityReport)latestQualityReport {
@@ -2320,9 +2327,7 @@ struct IosExtraLidarConfig {
 
 - (std::vector<avscan::core::SlamState>)currentTrajectory {
     std::lock_guard<std::mutex> lock(_stateMutex);
-    auto traj = (_usingVisualOnlyMode.load() || _usingMultiLidarAgnostic.load())
-        ? _agnosticEngine.getTrajectory()
-        : _slamEngine.getTrajectory();
+    auto traj = _agnosticEngine.getTrajectory();
     if (_isCslamEnabled && _cslamEngine) {
         auto peerTraj = _cslamEngine->getAlignedPeerTrajectories();
         if (!peerTraj.empty()) {
@@ -2368,7 +2373,7 @@ struct IosExtraLidarConfig {
                 uint32_t kfCount = 0;
                 {
                     std::lock_guard<std::mutex> lock(strongSelf->_stateMutex);
-                    pose = strongSelf->_slamEngine.getCurrentState().T_world_body;
+                    pose = strongSelf->_agnosticEngine.getCurrentState().T_world_body;
                     kfCount = static_cast<uint32_t>(strongSelf->_poseGraph.getSubmaps().size());
                 }
                 NSString *devName = [[UIDevice currentDevice] name] ?: @"iPad";
@@ -2408,7 +2413,7 @@ struct IosExtraLidarConfig {
         uint32_t kfCount = 0;
         {
             std::lock_guard<std::mutex> lock(_stateMutex);
-            pose = _slamEngine.getCurrentState().T_world_body;
+            pose = _agnosticEngine.getCurrentState().T_world_body;
             kfCount = static_cast<uint32_t>(_poseGraph.getSubmaps().size());
         }
         auto beacon = _cslamEngine->serializeBeacon(pose, kfCount);
@@ -2484,6 +2489,7 @@ struct IosExtraLidarConfig {
     std::lock_guard<std::mutex> lock(_stateMutex);
     _calibProfile = profile;
     _slamEngine.setExtrinsicCalibration(profile);
+    _agnosticEngine.setExtrinsicCalibration(profile);
     _synchronizer.setCalibratedCameraTimeOffset(profile.camera_time_offset_sec);
 }
 
@@ -2547,7 +2553,7 @@ struct IosExtraLidarConfig {
         // Hybrid Flash Station during active SLAM: pause SLAM trajectory, anchor pose
         _isSlamPausedForStation = YES;
         std::lock_guard<std::mutex> lock(_stateMutex);
-        _flashStationAnchorPose = _slamEngine.getCurrentState().T_world_body;
+        _flashStationAnchorPose = _agnosticEngine.getCurrentState().T_world_body;
         _acquisitionMode = AVScanAcquisitionModeHybridFlashStation;
     } else {
         if (_isScanning) {
@@ -2673,7 +2679,7 @@ struct IosExtraLidarConfig {
                 {1500.0, 1500.0, 1500.0, 3000.0, 3000.0, 3000.0},
                 avscan::backend::FactorType::FLASH_ANCHOR);
             // Lock stationary flash-scan surfels as zero-drift anchors in AV-SLAM
-            _slamEngine.injectTerrestrialAnchor(_flashStationAnchorPose, statCloud);
+            _agnosticEngine.coreEngine().injectTerrestrialAnchor(_flashStationAnchorPose, statCloud);
 
             _cachedGlobalCloud = _poseGraph.buildGloballyConsistentPointCloud(2, kLiveDisplayVoxelM);
             rebuildLiveVoxelIndex(_cachedGlobalCloud, _liveDisplayVoxelIndex);
@@ -2709,7 +2715,7 @@ struct IosExtraLidarConfig {
     _isSlamPausedForStation = NO;
     _isTerrestrialStationActive = NO;
     _acquisitionMode = AVScanAcquisitionModeMobileSlam;
-    _slamEngine.resetPose(_flashStationAnchorPose);
+    _agnosticEngine.coreEngine().resetPose(_flashStationAnchorPose);
     return YES;
 }
 

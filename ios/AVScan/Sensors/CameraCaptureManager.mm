@@ -35,6 +35,7 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
 @implementation CameraCaptureManager {
     AVCaptureSession *_avSession;
     AVCaptureSession *_auxExternalSession;
+    AVCaptureDeviceDiscoverySession *_externalVideoDiscovery;
     AVCaptureDevice *_videoDevice;
     AVCaptureVideoDataOutput *_secondaryOutput;
     BOOL _currentBufferIsSecondary;
@@ -102,6 +103,13 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
         _waitingGeneration = 0;
         _captureQueue = dispatch_queue_create("com.artificialvision.avscan.camera", DISPATCH_QUEUE_SERIAL);
         _sessionQueue = dispatch_queue_create("com.artificialvision.avscan.camera.session", DISPATCH_QUEUE_SERIAL);
+        AVCaptureDeviceType extType = externalUsbCameraDeviceType();
+        if (extType) {
+            _externalVideoDiscovery = [AVCaptureDeviceDiscoverySession
+                discoverySessionWithDeviceTypes:@[extType]
+                                      mediaType:AVMediaTypeVideo
+                                       position:AVCaptureDevicePositionUnspecified];
+        }
 
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(onAvSessionRuntimeError:)
@@ -192,21 +200,77 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
     _hasExternalFallbackIntrinsics = (intrinsics.width > 0 && intrinsics.height > 0 && intrinsics.fx > 10.0) ? YES : NO;
 }
 
-- (NSArray<NSString *> *)connectedExternalCameraNames {
-    NSMutableArray<NSString *> *names = [NSMutableArray array];
+- (NSArray<AVCaptureDevice *> *)allExternalUsbDevices {
+    NSMutableArray<AVCaptureDevice *> *found = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenIds = [NSMutableSet set];
+    void (^addDev)(AVCaptureDevice *) = ^(AVCaptureDevice *dev) {
+        if (!dev) return;
+        NSString *uid = dev.uniqueID ?: (dev.localizedName ?: @"");
+        if (uid.length > 0 && ![seenIds containsObject:uid]) {
+            [seenIds addObject:uid];
+            [found addObject:dev];
+        }
+    };
+
+    // 1. Live persistent discovery session (tracks hot-plug USB-C UVC cameras on iPadOS 17+)
+    if (_externalVideoDiscovery) {
+        for (AVCaptureDevice *dev in _externalVideoDiscovery.devices) addDev(dev);
+    }
+
+    // 2. Fresh Video + Muxed discovery sessions for AVCaptureDeviceTypeExternal + ContinuityCamera
     AVCaptureDeviceType extType = externalUsbCameraDeviceType();
     if (extType) {
-        AVCaptureDeviceDiscoverySession *disc = [AVCaptureDeviceDiscoverySession
-            discoverySessionWithDeviceTypes:@[extType]
-                                  mediaType:AVMediaTypeVideo
-                                   position:AVCaptureDevicePositionUnspecified];
-        for (AVCaptureDevice *dev in disc.devices) {
-            if (dev.localizedName.length > 0) {
-                [names addObject:dev.localizedName];
-            }
+        NSMutableArray<AVCaptureDeviceType> *types = [NSMutableArray arrayWithObject:extType];
+        void *contSym = dlsym(RTLD_DEFAULT, "AVCaptureDeviceTypeContinuityCamera");
+        if (contSym) {
+            AVCaptureDeviceType contType = *reinterpret_cast<AVCaptureDeviceType __unsafe_unretained *>(contSym);
+            if (contType) [types addObject:contType];
+        }
+        for (AVMediaType mt in @[AVMediaTypeVideo, AVMediaTypeMuxed]) {
+            AVCaptureDeviceDiscoverySession *disc = [AVCaptureDeviceDiscoverySession
+                discoverySessionWithDeviceTypes:types
+                                      mediaType:mt
+                                       position:AVCaptureDevicePositionUnspecified];
+            for (AVCaptureDevice *dev in disc.devices) addDev(dev);
+        }
+    }
+
+    // 3. Broad fallback: catch any unspecified-position video device exposed by iPadOS outside extType
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    for (AVCaptureDevice *dev in [AVCaptureDevice devicesWithMediaType:AVMediaTypeVideo]) {
+        if (dev.position == AVCaptureDevicePositionUnspecified) {
+            addDev(dev);
+        }
+    }
+#pragma clang diagnostic pop
+    return found;
+}
+
+- (NSArray<NSString *> *)connectedExternalCameraNames {
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (AVCaptureDevice *dev in [self allExternalUsbDevices]) {
+        if (dev.localizedName.length > 0) {
+            [names addObject:dev.localizedName];
         }
     }
     return names;
+}
+
+- (NSString *)externalUsbDiagnosticSummary {
+    NSOperatingSystemVersion os = [[NSProcessInfo processInfo] operatingSystemVersion];
+    AVCaptureDeviceType extType = externalUsbCameraDeviceType();
+    NSArray<NSString *> *exts = [self connectedExternalCameraNames];
+    if (exts.count > 0) {
+        return [NSString stringWithFormat:@"iOS %ld.%ld · UVC=%@ · %lu USB Cam(s): %@",
+                (long)os.majorVersion, (long)os.minorVersion,
+                extType ? @"OK" : @"NO",
+                (unsigned long)exts.count,
+                [exts componentsJoinedByString:@", "]];
+    }
+    return [NSString stringWithFormat:@"iOS %ld.%ld · UVC=%@ · 0 USB Cams seen by OS (if 336L is on hub with 2 Airys, check hub PD power or plug direct)",
+            (long)os.majorVersion, (long)os.minorVersion,
+            extType ? @"OK" : @"NO"];
 }
 
 - (void)setStatusSummaryText:(NSString *)text {
@@ -263,16 +327,9 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
     if (uw) {
         [result addObject:@{@"name": @"Built-in Ultra-Wide", @"isExternal": @(NO), @"uniqueID": uw.uniqueID ?: @"ultrawide"}];
     }
-    AVCaptureDeviceType extType = externalUsbCameraDeviceType();
-    if (extType) {
-        AVCaptureDeviceDiscoverySession *disc = [AVCaptureDeviceDiscoverySession
-            discoverySessionWithDeviceTypes:@[extType]
-                                  mediaType:AVMediaTypeVideo
-                                   position:AVCaptureDevicePositionUnspecified];
-        for (AVCaptureDevice *dev in disc.devices) {
-            NSString *nm = dev.localizedName.length > 0 ? dev.localizedName : @"USB-C Camera";
-            [result addObject:@{@"name": nm, @"isExternal": @(YES), @"uniqueID": dev.uniqueID ?: nm}];
-        }
+    for (AVCaptureDevice *dev in [self allExternalUsbDevices]) {
+        NSString *nm = dev.localizedName.length > 0 ? dev.localizedName : @"USB-C Camera";
+        [result addObject:@{@"name": nm, @"isExternal": @(YES), @"uniqueID": dev.uniqueID ?: nm}];
     }
     return result;
 }
@@ -336,15 +393,8 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
 }
 
 - (AVCaptureDevice *)discoverBestExternalUsbCamera {
-    AVCaptureDeviceType extType = externalUsbCameraDeviceType();
-    if (!extType) {
-        return nil;
-    }
-    AVCaptureDeviceDiscoverySession *disc = [AVCaptureDeviceDiscoverySession
-        discoverySessionWithDeviceTypes:@[extType]
-                              mediaType:AVMediaTypeVideo
-                               position:AVCaptureDevicePositionUnspecified];
-    if (disc.devices.count == 0) {
+    NSArray<AVCaptureDevice *> *extDevs = [self allExternalUsbDevices];
+    if (extDevs.count == 0) {
         return nil;
     }
 
@@ -356,7 +406,7 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
 
     AVCaptureDevice *bestDev = nil;
     int bestScore = -10000;
-    for (AVCaptureDevice *dev in disc.devices) {
+    for (AVCaptureDevice *dev in extDevs) {
         NSString *nameLower = [(dev.localizedName ?: @"") lowercaseString];
         int score = 0;
         if ([nameLower containsString:@"color"] || [nameLower containsString:@"rgb"]) score += 100;
@@ -899,21 +949,15 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
                                                   mediaType:AVMediaTypeVideo
                                                    position:AVCaptureDevicePositionBack];
     }
-    AVCaptureDeviceType extType = externalUsbCameraDeviceType();
-    if (extType) {
-        AVCaptureDeviceDiscoverySession *disc = [AVCaptureDeviceDiscoverySession
-            discoverySessionWithDeviceTypes:@[extType]
-                                  mediaType:AVMediaTypeVideo
-                                   position:AVCaptureDevicePositionUnspecified];
-        for (AVCaptureDevice *dev in disc.devices) {
-            if ([dev.localizedName isEqualToString:name]) return dev;
-        }
-        NSString *lower = [name lowercaseString];
-        for (AVCaptureDevice *dev in disc.devices) {
-            if ([[dev.localizedName lowercaseString] containsString:lower]) return dev;
-        }
-        if (disc.devices.count > 0) return [self discoverBestExternalUsbCamera];
+    NSArray<AVCaptureDevice *> *extDevs = [self allExternalUsbDevices];
+    for (AVCaptureDevice *dev in extDevs) {
+        if ([dev.localizedName isEqualToString:name]) return dev;
     }
+    NSString *lower = [name lowercaseString];
+    for (AVCaptureDevice *dev in extDevs) {
+        if ([[dev.localizedName lowercaseString] containsString:lower]) return dev;
+    }
+    if (extDevs.count > 0) return [self discoverBestExternalUsbCamera];
     return nil;
 }
 

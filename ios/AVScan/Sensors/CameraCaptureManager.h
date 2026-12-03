@@ -36,6 +36,7 @@ typedef NS_ENUM(NSInteger, AVCameraAcquisitionMode) {
 - (NSArray<NSString *> *)availableBuiltInCameraNames;
 - (NSArray<NSDictionary<NSString *, id> *> *)discoverAllCameras;
 - (NSDictionary<NSString *, NSNumber *> *)perCameraMeasuredFps;
+- (NSString *)externalUsbDiagnosticSummary;
 - (void)setFrameCallback:(std::function<void(const avscan::core::RgbFrame &)>)frameCallback
    diagnosticPoseCallback:(std::function<void(double, const avscan::math::SE3d &)>)diagPoseCallback;
 - (void)setSecondaryFrameCallback:(std::function<void(const avscan::core::RgbFrame &)>)secondaryCallback;
