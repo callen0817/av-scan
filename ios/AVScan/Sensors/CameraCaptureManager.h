@@ -51,6 +51,9 @@ typedef NS_ENUM(NSInteger, AVCameraAcquisitionMode) {
 
 - (BOOL)startCaptureWithMode:(AVCameraAcquisitionMode)mode;
 - (BOOL)startCaptureWithCameraNames:(NSArray<NSString *> *)cameraNames enableArkitDepth:(BOOL)enableDepth;
+- (BOOL)startCaptureWithCameraNames:(NSArray<NSString *> *)cameraNames
+                   enableArkitDepth:(BOOL)enableDepth
+                  enableArkitPlanes:(BOOL)enablePlanes;
 - (void)stopCapture;
 - (avscan::core::SlamState)latestArkitDiagnosticState;
 

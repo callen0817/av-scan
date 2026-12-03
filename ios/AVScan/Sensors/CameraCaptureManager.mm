@@ -73,6 +73,9 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
     double _lastProcessedTimestamp;
     double _lastSecondaryProcessedTimestamp;
     double _lastFrameHostTime;
+    double _lastArDiagHostTime;
+    double _lastArHeavyHostTime;
+    BOOL _arPlanesEnabled;
     double _fpsWindowStart;
     uint32_t _fpsWindowFrames;
     double _measuredFpsValue;
@@ -99,6 +102,9 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
         _lastProcessedTimestamp = 0.0;
         _lastSecondaryProcessedTimestamp = 0.0;
         _lastFrameHostTime = 0.0;
+        _lastArDiagHostTime = 0.0;
+        _lastArHeavyHostTime = 0.0;
+        _arPlanesEnabled = NO;
         _fpsWindowStart = 0.0;
         _fpsWindowFrames = 0;
         _measuredFpsValue = 0.0;
@@ -408,6 +414,9 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
         _lastProcessedTimestamp = 0.0;
         _lastSecondaryProcessedTimestamp = 0.0;
         _lastFrameHostTime = 0.0;
+        _lastArDiagHostTime = 0.0;
+        _lastArHeavyHostTime = 0.0;
+        _arPlanesEnabled = NO;
         _fpsWindowStart = 0.0;
         _fpsWindowFrames = 0;
         _measuredFpsValue = 0.0;
@@ -1154,6 +1163,7 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
 
 - (BOOL)startMultiAnyCamerasLockedOnSessionQueue:(NSArray<NSString *> *)cameraNames
                                 enableArkitDepth:(BOOL)enableDepth
+                               enableArkitPlanes:(BOOL)enablePlanes
                                       generation:(uint64_t)generation {
     if (_sessionGeneration.load() != generation) return NO;
     if (cameraNames.count == 0) {
@@ -1171,20 +1181,27 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
                 ar.delegateQueue = _captureQueue;
                 ARWorldTrackingConfiguration *config = [[ARWorldTrackingConfiguration alloc] init];
                 config.worldAlignment = ARWorldAlignmentGravity;
-                config.planeDetection = ARPlaneDetectionHorizontal | ARPlaneDetectionVertical;
+                config.planeDetection = enablePlanes
+                    ? (ARPlaneDetectionHorizontal | ARPlaneDetectionVertical)
+                    : ARPlaneDetectionNone;
                 BOOL hasNativeDepth = NO;
-                if ([ARWorldTrackingConfiguration supportsFrameSemantics:ARFrameSemanticSmoothedSceneDepth]) {
-                    config.frameSemantics = ARFrameSemanticSmoothedSceneDepth;
-                    hasNativeDepth = YES;
-                } else if ([ARWorldTrackingConfiguration supportsFrameSemantics:ARFrameSemanticSceneDepth]) {
-                    config.frameSemantics = ARFrameSemanticSceneDepth;
-                    hasNativeDepth = YES;
+                if (enablePlanes) {
+                    if ([ARWorldTrackingConfiguration supportsFrameSemantics:ARFrameSemanticSmoothedSceneDepth]) {
+                        config.frameSemantics = ARFrameSemanticSmoothedSceneDepth;
+                        hasNativeDepth = YES;
+                    } else if ([ARWorldTrackingConfiguration supportsFrameSemantics:ARFrameSemanticSceneDepth]) {
+                        config.frameSemantics = ARFrameSemanticSceneDepth;
+                        hasNativeDepth = YES;
+                    }
                 }
+                _arPlanesEnabled = enablePlanes;
                 [ar runWithConfiguration:config options:ARSessionRunOptionResetTracking];
                 _arSession = ar;
                 _activeMode = AVCameraAcquisitionModeARKitSession;
                 _runningAtomic.store(true);
-                [self setStatusSummaryText:(hasNativeDepth ? @"ARKIT + LIDAR DEPTH" : @"ARKIT VIO LIVE")];
+                [self setStatusSummaryText:(hasNativeDepth
+                                                ? @"ARKIT + LIDAR DEPTH"
+                                                : (enablePlanes ? @"ARKIT VIO LIVE" : @"ARKIT RGB + POSE"))];
                 return YES;
             }
             return [self startAvFoundationLockedOnSessionQueue:generation];
@@ -1415,6 +1432,12 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
 }
 
 - (BOOL)startCaptureWithCameraNames:(NSArray<NSString *> *)cameraNames enableArkitDepth:(BOOL)enableDepth {
+    return [self startCaptureWithCameraNames:cameraNames enableArkitDepth:enableDepth enableArkitPlanes:enableDepth];
+}
+
+- (BOOL)startCaptureWithCameraNames:(NSArray<NSString *> *)cameraNames
+                   enableArkitDepth:(BOOL)enableDepth
+                  enableArkitPlanes:(BOOL)enablePlanes {
     const uint64_t gen = ++_sessionGeneration;
     NSArray<NSString *> *namesCopy = [cameraNames copy] ?: @[];
     _lastRequestedCamNames = namesCopy;
@@ -1436,7 +1459,10 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
             dispatch_async(strongSelf->_sessionQueue, ^{
                 if (strongSelf->_sessionGeneration.load() != gen) return;
                 [strongSelf stopCaptureLockedOnSessionQueue];
-                [strongSelf startMultiAnyCamerasLockedOnSessionQueue:namesCopy enableArkitDepth:enableDepth generation:gen];
+                [strongSelf startMultiAnyCamerasLockedOnSessionQueue:namesCopy
+                                                    enableArkitDepth:enableDepth
+                                                   enableArkitPlanes:enablePlanes
+                                                          generation:gen];
             });
         }];
         return YES;
@@ -1449,7 +1475,10 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
         if (!strongSelf || strongSelf->_sessionGeneration.load() != gen) return;
         [strongSelf stopCaptureLockedOnSessionQueue];
         if (strongSelf->_sessionGeneration.load() != gen) return;
-        [strongSelf startMultiAnyCamerasLockedOnSessionQueue:namesCopy enableArkitDepth:enableDepth generation:gen];
+        [strongSelf startMultiAnyCamerasLockedOnSessionQueue:namesCopy
+                                            enableArkitDepth:enableDepth
+                                           enableArkitPlanes:enablePlanes
+                                                  generation:gen];
     });
     return YES;
 }
@@ -1844,20 +1873,15 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     (void)session;
     if (!frame || !_runningAtomic.load()) return;
 
-    CVPixelBufferRef pix = frame.capturedImage;
-    size_t w = CVPixelBufferGetWidth(pix);
-    size_t h = CVPixelBufferGetHeight(pix);
-
-    matrix_float3x3 K = frame.camera.intrinsics;
-    avscan::core::CameraIntrinsics intr;
-    intr.width = static_cast<int>(w);
-    intr.height = static_cast<int>(h);
-    intr.fx = K.columns[0].x;
-    intr.fy = K.columns[1].y;
-    intr.cx = K.columns[2].x;
-    intr.cy = K.columns[2].y;
-
+    // EARLY 60Hz THROTTLE BEFORE touching CVPixelBuffers or ARAnchors:
+    // Keeps ARFrame pool drained instantaneously so ARSession NEVER stalls or freezes!
     const double nowHost = CACurrentMediaTime();
+    const bool doDiag = (_lastArDiagHostTime <= 0.0) || ((nowHost - _lastArDiagHostTime) >= 0.045);   // <= 20 Hz
+    const bool doHeavy = (_lastArHeavyHostTime <= 0.0) || ((nowHost - _lastArHeavyHostTime) >= 0.080); // <= 12.5 Hz
+    if (!doDiag && !doHeavy) {
+        return;
+    }
+
     const double ts = (std::isfinite(frame.timestamp) && std::abs(frame.timestamp - nowHost) <= 2.0)
         ? frame.timestamp
         : nowHost;
@@ -1873,15 +1897,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     avscan::math::Vec3d t(T_ar.columns[3].x, T_ar.columns[3].y, T_ar.columns[3].z);
     avscan::math::SE3d pose(R, t);
 
-    avscan::math::Mat3d C{};
-    C(0, 2) = -1.0;
-    C(1, 0) = -1.0;
-    C(2, 1) =  1.0;
-    avscan::math::Mat3d R_flu = C * R * C.transpose();
-    avscan::math::Vec3d t_flu(-t.z, -t.x, t.y);
-    avscan::math::SE3d poseFlu(R_flu, t_flu);
-    const bool trackingNormal = (frame.camera.trackingState == ARTrackingStateNormal);
-
     std::function<void(double, const avscan::math::SE3d &)> diagCb;
     std::function<void(double, const avscan::math::SE3d &, bool, const std::vector<avscan::core::LidarPointXYZIRT> &)> vioCb;
     {
@@ -1891,13 +1906,42 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         diagCb = _onDiagPose;
         vioCb = _onArkitVio;
     }
-    if (diagCb) {
-        diagCb(ts, pose);
+    if (doDiag) {
+        _lastArDiagHostTime = nowHost;
+        if (diagCb) {
+            diagCb(ts, pose);
+        }
     }
+    if (!doHeavy) {
+        return;
+    }
+    _lastArHeavyHostTime = nowHost;
+
+    CVPixelBufferRef pix = frame.capturedImage;
+    size_t w = CVPixelBufferGetWidth(pix);
+    size_t h = CVPixelBufferGetHeight(pix);
+
+    matrix_float3x3 K = frame.camera.intrinsics;
+    avscan::core::CameraIntrinsics intr;
+    intr.width = static_cast<int>(w);
+    intr.height = static_cast<int>(h);
+    intr.fx = K.columns[0].x;
+    intr.fy = K.columns[1].y;
+    intr.cx = K.columns[2].x;
+    intr.cy = K.columns[2].y;
+
+    avscan::math::Mat3d C{};
+    C(0, 2) = -1.0;
+    C(1, 0) = -1.0;
+    C(2, 1) =  1.0;
+    avscan::math::Mat3d R_flu = C * R * C.transpose();
+    avscan::math::Vec3d t_flu(-t.z, -t.x, t.y);
+    avscan::math::SE3d poseFlu(R_flu, t_flu);
+    const bool trackingNormal = (frame.camera.trackingState == ARTrackingStateNormal);
 
     // Extract native Apple LiDAR metric depth map (ARKit smoothedSceneDepth / sceneDepth) on supported iPad Pro / iPhone Pro
-    ARDepthData *arDepth = frame.smoothedSceneDepth ?: frame.sceneDepth;
-    if (vioCb && trackingNormal) {
+    ARDepthData *arDepth = _arPlanesEnabled ? (frame.smoothedSceneDepth ?: frame.sceneDepth) : nil;
+    if (_arPlanesEnabled && vioCb && trackingNormal) {
         std::vector<avscan::core::LidarPointXYZIRT> sparseBodyPts;
         // On non-LiDAR devices (e.g. iPad Air 4), extract metric ARKit feature points & architectural planes
         // visible in the current camera frustum so AV-SLAM colors & fuses them into clean 3D surfaces!
@@ -1905,8 +1949,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             const avscan::math::SE3d T_body_world = poseFlu.inverse();
             ARPointCloud *rawPc = frame.rawFeaturePoints;
             if (rawPc && rawPc.count > 0) {
-                const NSUInteger nPts = std::min<NSUInteger>(rawPc.count, 160);
-                sparseBodyPts.reserve(nPts + 160);
+                const NSUInteger nPts = std::min<NSUInteger>(rawPc.count, 100);
+                sparseBodyPts.reserve(nPts + 96);
                 for (NSUInteger i = 0; i < nPts; ++i) {
                     simd_float3 p = rawPc.points[i];
                     avscan::math::Vec3d pw(-p.z, -p.x, p.y);
@@ -1923,7 +1967,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             }
             // Sample detected horizontal/vertical architectural planes (floors, walls, ceilings, desks)
             size_t planePtsAdded = 0;
-            constexpr size_t kMaxPlanePtsPerFrame = 180;
+            constexpr size_t kMaxPlanePtsPerFrame = 90;
             for (ARAnchor *anc in frame.anchors) {
                 if (planePtsAdded >= kMaxPlanePtsPerFrame) break;
                 if (![anc isKindOfClass:[ARPlaneAnchor class]]) continue;

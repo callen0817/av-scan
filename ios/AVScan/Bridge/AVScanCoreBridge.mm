@@ -622,16 +622,9 @@ struct IosExtraLidarRuntime {
     [_cameraManager setFrameCallback:[weakSelf](const avscan::core::RgbFrame &rgbFrame) {
         AVScanCoreBridge *strongSelf = weakSelf;
         if (!strongSelf || !strongSelf->_primaryCameraEnabled) return;
-        {
-            std::lock_guard<std::mutex> vlock(strongSelf->_visualQueueMutex);
-            strongSelf->_latestVisualRgb = rgbFrame;
-            strongSelf->_hasNewVisualRgb = true;
-        }
+        // _onNamedFrame is the single authoritative RGB delivery path for _latestVisualRgb and _synchronizer
+        // (avoids double-copying 2.8 MB frames and double-pushing into TimeSynchronizer in ARKit/AVFoundation modes!).
         if (!strongSelf->_isTerrestrialStationActive) {
-            const bool anyLid = strongSelf->_lidarEnabled || [strongSelf hasAnyEnabledExtraLidar];
-            if (anyLid && !strongSelf->_usingVisualOnlyMode.load()) {
-                strongSelf->_synchronizer.pushRgbFrame(rgbFrame);
-            }
             return;
         }
         // Per-stop RGB capture during stationary Terrestrial / Hybrid Flash accumulation
@@ -1125,6 +1118,9 @@ struct IosExtraLidarRuntime {
     if (lidarEnabled) {
         std::lock_guard<std::mutex> slk(_secLidarMutex);
         _promotedPrimaryLidarId.clear();
+    } else if (![self hasAnyEnabledExtraLidar] && _primaryGeometryMode == 1) {
+        // Switching to iOS-only (no LiDAR enabled): never stay stuck in LiDAR-Only geometry mode
+        _primaryGeometryMode = 0;
     }
     [self syncExtraLidarReceiversForScanning:_isScanning];
 }
@@ -1347,7 +1343,11 @@ struct IosExtraLidarRuntime {
         if (_enabledCameraSet.count == 0) {
             [_cameraManager stopCapture];
         } else {
-            [_cameraManager startCaptureWithCameraNames:[self enabledCameraNames] enableArkitDepth:_depthEnabled];
+            const BOOL anyLid = (_lidarEnabled || [self hasAnyEnabledExtraLidar]) ? YES : NO;
+            const BOOL useArkit = anyLid ? (_autoCalibActive.load() ? YES : NO) : (_depthEnabled || _imuEnabled);
+            [_cameraManager startCaptureWithCameraNames:[self enabledCameraNames]
+                                       enableArkitDepth:useArkit
+                                      enableArkitPlanes:(!anyLid && useArkit)];
         }
     }
 }
@@ -1367,9 +1367,14 @@ struct IosExtraLidarRuntime {
 }
 
 - (NSArray<NSDictionary<NSString *, id> *> *)extraLidarConfigsWithStatus {
+    // Snapshot engine statuses under _stateMutex FIRST, then lock _secLidarMutex separately
+    // so we NEVER hold both mutexes simultaneously (eliminates ABBA lock-order inversion!).
+    decltype(_agnosticEngine.getLidarExtrinsicStatuses()) statuses;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        statuses = _agnosticEngine.getLidarExtrinsicStatuses();
+    }
     std::lock_guard<std::mutex> slk(_secLidarMutex);
-    std::lock_guard<std::mutex> lock(_stateMutex);
-    auto statuses = _agnosticEngine.getLidarExtrinsicStatuses();
     NSMutableArray<NSDictionary<NSString *, id> *> *arr = [NSMutableArray arrayWithCapacity:_extraLidarConfigs.size()];
     for (const auto &c : _extraLidarConfigs) {
         auto fIt = _extraLidarFrameCounts.find(c.id);
@@ -1935,7 +1940,11 @@ struct IosExtraLidarRuntime {
         if (!_primaryCameraEnabled || _enabledCameraSet.count == 0) {
             [_cameraManager stopCapture];
         } else {
-            [_cameraManager startCaptureWithCameraNames:[self enabledCameraNames] enableArkitDepth:_depthEnabled];
+            const BOOL anyLid = (_lidarEnabled || [self hasAnyEnabledExtraLidar]) ? YES : NO;
+            const BOOL useArkit = anyLid ? (_autoCalibActive.load() ? YES : NO) : (_depthEnabled || _imuEnabled);
+            [_cameraManager startCaptureWithCameraNames:[self enabledCameraNames]
+                                       enableArkitDepth:useArkit
+                                      enableArkitPlanes:(!anyLid && useArkit)];
         }
     }
     return [NSString stringWithFormat:@"Optimized: %@", [self sensorConfigSummary]];
@@ -2190,7 +2199,16 @@ struct IosExtraLidarRuntime {
             [allowedCams addObject:cn];
         }
         if (allowedCams.count > 0) {
-            [_cameraManager startCaptureWithCameraNames:allowedCams enableArkitDepth:_depthEnabled];
+            // When external Airy LiDAR is active, NEVER run heavy ARKit plane detection / sceneDepth:
+            // use lightweight ARKit pose-only if auto-calib is active, or pure AVFoundation otherwise.
+            // When running iOS-only (no external LiDAR), enable full ARKit VIO + Apple Native LiDAR Depth + planes!
+            const BOOL useArkit = anyLidarRequested
+                ? (_autoCalibActive.load() ? YES : NO)
+                : (_depthEnabled || _imuEnabled);
+            const BOOL useArkitPlanes = (!anyLidarRequested) && useArkit;
+            [_cameraManager startCaptureWithCameraNames:allowedCams
+                                       enableArkitDepth:useArkit
+                                      enableArkitPlanes:useArkitPlanes];
         }
     }
 
@@ -2266,14 +2284,16 @@ struct IosExtraLidarRuntime {
             continue;
         }
 
-        // Camera engagement watchdog: if 2.5 s have elapsed since Start Scan with zero RGB frames delivered,
+        // Camera engagement watchdog: if 5.0 s have elapsed since Start Scan with zero RGB frames delivered,
         // automatically re-engage the operator's selected cameras (without ARKit contention).
         if (!_cameraWatchdogKicked && _scanStartHostTime > 0.0 &&
-            (CACurrentMediaTime() - _scanStartHostTime) > 2.5) {
+            (CACurrentMediaTime() - _scanStartHostTime) > 5.0) {
             if (_cameraManager.framesDelivered == _scanStartCamFrames && _cameraManager.cameraAuthorized &&
                 _primaryCameraEnabled && _enabledCameraSet.count > 0) {
                 _cameraWatchdogKicked = YES;
-                [_cameraManager startCaptureWithCameraNames:[self enabledCameraNames] enableArkitDepth:NO];
+                [_cameraManager startCaptureWithCameraNames:[self enabledCameraNames]
+                                           enableArkitDepth:NO
+                                          enableArkitPlanes:NO];
             } else if (_cameraManager.framesDelivered > _scanStartCamFrames) {
                 _cameraWatchdogKicked = YES;
             }
@@ -2287,7 +2307,7 @@ struct IosExtraLidarRuntime {
             // Standalone iOS Visual-Inertial / Native Apple LiDAR Depth / Dual-Cam / GPS SLAM when LiDAR is OFF or absent > 1.5 s
             const double nowSec = CACurrentMediaTime();
             const bool lidarAbsent = (!anyLidarEnabled) || ((nowSec - _lastLidarArrivalSec.load()) > 1.5);
-            const bool allowVisualFallback = (_primaryGeometryMode != 1);
+            const bool allowVisualFallback = (!anyLidarEnabled) || (_primaryGeometryMode != 1);
             if (lidarAbsent && allowVisualFallback && (_primaryCameraEnabled || _depthEnabled)) {
                 avscan::slam::UniversalSensorBundle agBundle;
                 bool gotInput = false;
@@ -2375,6 +2395,9 @@ struct IosExtraLidarRuntime {
                     avscan::core::LidarFrame deskewedBody;
                     avscan::core::LidarFrame worldFrame;
                     avscan::slam::EstimatorMetrics metrics;
+                    avscan::core::KeyframeSubmap walSubmapToWrite;
+                    bool writeWalSubmap = false;
+                    {
                     std::lock_guard<std::mutex> lock(_stateMutex);
                     if (!_appliedIosDepthRigFallback) {
                         auto rgbdRig = avscan::sensors::GenericSensorRigConfig::presetAppleArkitDepth();
@@ -2401,13 +2424,14 @@ struct IosExtraLidarRuntime {
                         mergePointsIntoLiveCloud(worldFrame.points, 1, _cachedGlobalCloud, _liveDisplayVoxelIndex);
 
                         const double kfDist = _hasVisualKeyframePos ? (state.T_world_body.t - _lastVisualKeyframePos).norm() : 10.0;
-                        if (!deskewedBody.points.empty() && (kfDist >= 0.35 || metrics.keyframe_emitted || (_visualFrameCount % 15 == 0))) {
+                        if (!deskewedBody.points.empty() && (kfDist >= 0.40 || metrics.keyframe_emitted || (_visualFrameCount % 30 == 0))) {
                             avscan::core::KeyframeSubmap submap;
                             submap.keyframe_id = _nextKeyframeId++;
                             submap.timestamp_sec = agBundle.timestamp_sec;
                             submap.T_world_keyframe = state.T_world_body;
                             submap.local_points = deskewedBody.points;
-                            _projectStore.appendKeyframeToWal(submap);
+                            walSubmapToWrite = submap;
+                            writeWalSubmap = true;
                             _poseGraph.addKeyframeSubmap(submap);
                             _keyframeTraveledDist[submap.keyframe_id] = _totalTraveledDistM;
                             // Evict older submap point vectors from RAM (disk WAL retains full density for Save & Refine)
@@ -2495,6 +2519,10 @@ struct IosExtraLidarRuntime {
                                 _cachedGlobalCloud, _poseGraph.getSubmaps(), _poseGraph.getFactors(), 0.10);
                         }
                     }
+                    } // release _stateMutex BEFORE disk WAL write so Main UI thread NEVER stalls!
+                    if (writeWalSubmap) {
+                        _projectStore.appendKeyframeToWal(walSubmapToWrite);
+                    }
                     continue;
                 }
             }
@@ -2578,6 +2606,9 @@ struct IosExtraLidarRuntime {
             }
         }
 
+        avscan::core::KeyframeSubmap lidarWalSubmap;
+        bool writeLidarWal = false;
+        {
         std::lock_guard<std::mutex> lock(_stateMutex);
         // UNIFIED ENGINE (Identical to Windows & Linux DesktopSessionController):
         // Always route Single-LiDAR, Standalone LiDAR #2, Dual-LiDAR, Multi-Camera & GPS through _agnosticEngine
@@ -2710,7 +2741,8 @@ struct IosExtraLidarRuntime {
             submap.T_world_keyframe = state.T_world_body;
             submap.local_points = deskewedBody.points;  // Consistent sweep-end IMU body frame
 
-            _projectStore.appendKeyframeToWal(submap);
+            lidarWalSubmap = submap;
+            writeLidarWal = true;
             _poseGraph.addKeyframeSubmap(submap);
             _keyframeTraveledDist[submap.keyframe_id] = _totalTraveledDistM;
             // Evict older submap point clouds from RAM to prevent iPadOS Jetsam OOM on long scans
@@ -2800,6 +2832,10 @@ struct IosExtraLidarRuntime {
                     [_multipeerTransport broadcastData:kfPkt reliable:YES];
                 }
             }
+        }
+        } // release _stateMutex BEFORE disk WAL write so Main UI thread NEVER stalls!
+        if (writeLidarWal) {
+            _projectStore.appendKeyframeToWal(lidarWalSubmap);
         }
     }
 }
@@ -3028,7 +3064,11 @@ struct IosExtraLidarRuntime {
         if (_isScanning) {
             if (_primaryCameraEnabled && _enabledCameraSet.count > 0) {
                 // Preserve user's multi-camera selection (e.g. 336L + Built-in Rear) instead of forcing single-cam!
-                [_cameraManager startCaptureWithCameraNames:[self enabledCameraNames] enableArkitDepth:_depthEnabled];
+                const BOOL anyLid = (_lidarEnabled || [self hasAnyEnabledExtraLidar]) ? YES : NO;
+                const BOOL useArkit = anyLid ? (_autoCalibActive.load() ? YES : NO) : (_depthEnabled || _imuEnabled);
+                [_cameraManager startCaptureWithCameraNames:[self enabledCameraNames]
+                                           enableArkitDepth:useArkit
+                                          enableArkitPlanes:(!anyLid && useArkit)];
             } else {
                 [_cameraManager stopCapture];
             }
