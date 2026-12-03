@@ -139,7 +139,7 @@ typedef NS_ENUM(NSInteger, AVMotorVerificationStatus) {
 - (NSArray<NSString *> *)connectedExternalUsbCameras;
 - (avscan::processing::CleanupStats)lastCleanupStats;
 
-// Multi-Sensor Selection, Per-Sensor On/Off Toggles & Smart Optimize (Parity with Desktop AV Scan)
+// Multi-Sensor Selection, Per-Sensor On/Off Toggles & Smart Optimize (Full N-Sensor Parity with Windows & Linux AV Scan)
 @property (nonatomic, assign) BOOL lidarEnabled;
 @property (nonatomic, assign) BOOL secondaryLidarEnabled;
 @property (nonatomic, copy) NSString *secondaryLidarIp;
@@ -149,7 +149,7 @@ typedef NS_ENUM(NSInteger, AVMotorVerificationStatus) {
 @property (nonatomic, assign) BOOL depthEnabled;
 @property (nonatomic, assign) BOOL imuEnabled;
 @property (nonatomic, assign) BOOL gnssRtkEnabled;
-@property (nonatomic, copy) NSString *selectedCameraSource; // @"Auto", @"Built-in Rear", @"Built-in Front", @"Dual Front + Rear", or exact USB-C camera name
+@property (nonatomic, copy) NSString *selectedCameraSource;
 @property (nonatomic, assign) NSInteger primaryGeometryMode; // 0=Auto, 1=LiDAR, 2=Depth, 3=Mono
 
 - (NSString *)optimizeSensorsPreserveDisabled:(BOOL)preserveDisabled;
@@ -162,6 +162,23 @@ typedef NS_ENUM(NSInteger, AVMotorVerificationStatus) {
 - (NSString *)imuStatusSummary;
 - (NSString *)depthStatusSummary;
 - (NSString *)multiLidarSyncStatusSummary;
+
+// Arbitrary N-Camera & N-LiDAR Array Controls (Windows/Linux Parity: select ANY connected sensor & ANY number simultaneously!)
+- (NSArray<NSDictionary<NSString *, id> *> *)allCameraDevicesWithState;
+- (void)setCameraNamed:(NSString *)name enabled:(BOOL)enabled;
+- (NSArray<NSString *> *)enabledCameraNames;
+- (NSArray<NSString *> *)discoveredLidarIps;
+- (NSArray<NSDictionary<NSString *, id> *> *)extraLidarConfigsWithStatus;
+- (void)addExtraLidarConfig;
+- (void)updateExtraLidarAtIndex:(NSUInteger)index
+                        enabled:(BOOL)enabled
+                             ip:(NSString *)ip
+                       msopPort:(uint16_t)msopPort
+                      difopPort:(uint16_t)difopPort
+                      autoCalib:(BOOL)autoCalib;
+- (void)removeExtraLidarAtIndex:(NSUInteger)index;
+- (void)resetLidarAutoCalibrationForId:(NSString *)lidarId;
+- (void)refreshDetectedHardware;
 
 // Airy Live Environment Mode (0=Indoor 10Hz Strongest, 1=Outdoor 10Hz Dual Return, 2=Drone 20Hz Strongest)
 - (NSInteger)airyEnvironmentMode;

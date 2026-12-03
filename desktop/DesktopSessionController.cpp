@@ -1152,8 +1152,25 @@ bool DesktopSessionController::startScanning() {
         std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
         extra_lidar_receivers_.clear();
         extra_lidar_latest_.clear();
+
+        // Demux any additional Airy sensors sending on the primary UDP port (e.g. 6699) from distinct IPs
+        udp_receiver_->setSecondaryFrameCallback([this](const std::string& src_ip, const core::LidarFrame& f) {
+            std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+            for (const auto& cfg : extra_lidar_configs_) {
+                if (cfg.enabled && cfg.msop_port == net_config_.msop_port &&
+                    (cfg.sensor_ip.empty() || cfg.sensor_ip == src_ip)) {
+                    extra_lidar_latest_[cfg.id] = f;
+                    return;
+                }
+            }
+            // Also auto-store by IP so any auto-detected secondary Airy on port 6699 can be fused
+            extra_lidar_latest_[std::string("auto_") + src_ip] = f;
+        });
+
         for (const auto& cfg : extra_lidar_configs_) {
             if (!cfg.enabled) continue;
+            // Never open a colliding socket on the same MSOP port already bound by primary udp_receiver_
+            if (cfg.msop_port == net_config_.msop_port) continue;
             sensors::AiryNetworkConfig nc = net_config_;
             nc.sensor_ip = cfg.sensor_ip;
             nc.msop_port = cfg.msop_port;

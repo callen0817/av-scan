@@ -3,7 +3,7 @@
 #import "CalibrationViewController.h"
 #import <AuthenticationServices/AuthenticationServices.h>
 
-// Native iPad/iOS Multi-Sensor & Smart Optimize Control Sheet (Parity with Desktop AV Scan)
+// Native iPad/iOS Multi-Sensor & Smart Optimize Control Sheet (Full N-Sensor Parity with Windows & Linux AV Scan)
 @interface AVSensorControlSheetViewController : UIViewController
 - (instancetype)initWithBridge:(AVScanCoreBridge *)bridge;
 @end
@@ -16,26 +16,77 @@
     UISegmentedControl *_envModeSeg;
     UISegmentedControl *_primaryGeomSeg;
     UISwitch *_lidarSwitch;
-    UISwitch *_secLidarSwitch;
-    UIButton *_secLidarCfgBtn;
-    UISwitch *_camSwitch;
-    UISwitch *_dualCamSwitch;
+    UIStackView *_extraLidarsStack;
+    UIStackView *_camerasStack;
+    NSMutableArray<NSString *> *_cameraRowNames;
     UISwitch *_depthSwitch;
     UISwitch *_imuSwitch;
     UISwitch *_rtkSwitch;
-    UIButton *_camSourceBtn;
     NSTimer *_refreshTimer;
+    NSUInteger _lastCameraCount;
+    NSUInteger _lastExtraLidarCount;
 }
 
 - (instancetype)initWithBridge:(AVScanCoreBridge *)bridge {
     self = [super init];
-    if (self) { _bridge = bridge; }
+    if (self) {
+        _bridge = bridge;
+        _cameraRowNames = [NSMutableArray array];
+    }
     return self;
+}
+
+- (UIView *)buildSwitchCardWithTitle:(NSString *)title
+                            subtitle:(NSString *)sub
+                             initial:(BOOL)initial
+                              action:(SEL)action
+                                 tag:(NSInteger)tag
+                           outSwitch:(UISwitch **)outSw {
+    UIView *row = [[UIView alloc] init];
+    row.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
+    row.layer.cornerRadius = 10.0;
+
+    UILabel *tLbl = [[UILabel alloc] init];
+    tLbl.text = title;
+    tLbl.textColor = [UIColor whiteColor];
+    tLbl.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightSemibold];
+    tLbl.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UILabel *sLbl = [[UILabel alloc] init];
+    sLbl.text = sub;
+    sLbl.textColor = [UIColor colorWithWhite:0.72 alpha:1.0];
+    sLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightRegular];
+    sLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    sLbl.tag = 9001;
+
+    UISwitch *sw = [[UISwitch alloc] init];
+    sw.on = initial;
+    sw.tag = tag;
+    sw.onTintColor = [AppleGlassTheme goldPrimary];
+    sw.translatesAutoresizingMaskIntoConstraints = NO;
+    [sw addTarget:self action:action forControlEvents:UIControlEventValueChanged];
+
+    [row addSubview:tLbl];
+    [row addSubview:sLbl];
+    [row addSubview:sw];
+    [NSLayoutConstraint activateConstraints:@[
+        [row.heightAnchor constraintEqualToConstant:56.0],
+        [tLbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:14.0],
+        [tLbl.topAnchor constraintEqualToAnchor:row.topAnchor constant:9.0],
+        [tLbl.trailingAnchor constraintLessThanOrEqualToAnchor:sw.leadingAnchor constant:-10.0],
+        [sLbl.leadingAnchor constraintEqualToAnchor:tLbl.leadingAnchor],
+        [sLbl.topAnchor constraintEqualToAnchor:tLbl.bottomAnchor constant:2.0],
+        [sLbl.trailingAnchor constraintLessThanOrEqualToAnchor:sw.leadingAnchor constant:-10.0],
+        [sw.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-14.0],
+        [sw.centerYAnchor constraintEqualToAnchor:row.centerYAnchor]
+    ]];
+    if (outSw) *outSw = sw;
+    return row;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"Sensors & Multi-Rig Controls";
+    self.title = @"Sensors & Multi-Rig Array";
     self.view.backgroundColor = [UIColor colorWithRed:14.0/255.0 green:16.0/255.0 blue:22.0/255.0 alpha:1.0];
     self.navigationItem.rightBarButtonItem =
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
@@ -48,24 +99,24 @@
 
     UIStackView *stack = [[UIStackView alloc] init];
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 14.0;
+    stack.spacing = 12.0;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     [scroll addSubview:stack];
 
     [NSLayoutConstraint activateConstraints:@[
-        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:18.0],
-        [stack.leadingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.leadingAnchor constant:20.0],
-        [stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor constant:-20.0],
+        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:16.0],
+        [stack.leadingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.leadingAnchor constant:18.0],
+        [stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor constant:-18.0],
         [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-24.0]
     ]];
 
     _summaryLabel = [[UILabel alloc] init];
     _summaryLabel.textColor = [AppleGlassTheme goldBright];
-    _summaryLabel.font = [UIFont monospacedSystemFontOfSize:13.0 weight:UIFontWeightSemibold];
-    _summaryLabel.numberOfLines = 2;
+    _summaryLabel.font = [UIFont monospacedSystemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    _summaryLabel.numberOfLines = 3;
     [stack addArrangedSubview:_summaryLabel];
 
-    // Live Detected Sensor Inventory Card (Full Parity with Windows & Linux AV Scan)
+    // Live Detected Hardware Inventory Card
     UIView *invCard = [[UIView alloc] init];
     invCard.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
     invCard.layer.cornerRadius = 10.0;
@@ -85,28 +136,35 @@
     ]];
     [stack addArrangedSubview:invCard];
 
-    // Smart Optimize Row
+    // Smart Optimize & Refresh Row
     UIStackView *optRow = [[UIStackView alloc] init];
     optRow.axis = UILayoutConstraintAxisHorizontal;
     optRow.distribution = UIStackViewDistributionFillEqually;
-    optRow.spacing = 10.0;
+    optRow.spacing = 8.0;
     UIButton *optAll = [AppleGlassTheme createGlassButtonWithTitle:@"Optimize All"
                                                          baseColor:[AppleGlassTheme statusOk]
                                                       cornerRadius:10.0];
     [optAll addTarget:self action:@selector(onOptimizeAll) forControlEvents:UIControlEventTouchUpInside];
-    [optAll.heightAnchor constraintEqualToConstant:42.0].active = YES;
+    [optAll.heightAnchor constraintEqualToConstant:40.0].active = YES;
 
-    UIButton *optRem = [AppleGlassTheme createGlassButtonWithTitle:@"Optimize Remaining"
+    UIButton *optRem = [AppleGlassTheme createGlassButtonWithTitle:@"Keep Disabled"
                                                          baseColor:[AppleGlassTheme goldPrimary]
                                                       cornerRadius:10.0];
     [optRem addTarget:self action:@selector(onOptimizeRemaining) forControlEvents:UIControlEventTouchUpInside];
-    [optRem.heightAnchor constraintEqualToConstant:42.0].active = YES;
+    [optRem.heightAnchor constraintEqualToConstant:40.0].active = YES;
+
+    UIButton *refBtn = [AppleGlassTheme createGlassButtonWithTitle:@"Refresh HW"
+                                                         baseColor:[UIColor colorWithWhite:0.25 alpha:1.0]
+                                                      cornerRadius:10.0];
+    [refBtn addTarget:self action:@selector(onRefreshHardware) forControlEvents:UIControlEventTouchUpInside];
+    [refBtn.heightAnchor constraintEqualToConstant:40.0].active = YES;
 
     [optRow addArrangedSubview:optAll];
     [optRow addArrangedSubview:optRem];
+    [optRow addArrangedSubview:refBtn];
     [stack addArrangedSubview:optRow];
 
-    // Environment & Airy LiDAR Mode (Live UCWP 10Hz/20Hz & Single/Dual Return)
+    // Environment & Airy LiDAR Mode
     UILabel *envLbl = [[UILabel alloc] init];
     envLbl.text = @"ENVIRONMENT & AIRY LIDAR MODE";
     envLbl.textColor = [AppleGlassTheme goldPrimary];
@@ -136,81 +194,82 @@
     [_primaryGeomSeg addTarget:self action:@selector(onPrimaryGeomChanged) forControlEvents:UIControlEventValueChanged];
     [stack addArrangedSubview:_primaryGeomSeg];
 
-    // Sensor Switch Helper
-    __weak AVSensorControlSheetViewController *weakSelf = self;
-    UISwitch *(^addSwitchRow)(NSString *, NSString *, BOOL, SEL) = ^UISwitch *(NSString *title, NSString *sub, BOOL initial, SEL action) {
-        UIView *row = [[UIView alloc] init];
-        row.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
-        row.layer.cornerRadius = 10.0;
+    // === LIDAR ARRAY SECTION (Primary + Any Number of Secondary LiDARs) ===
+    UILabel *lidSecLbl = [[UILabel alloc] init];
+    lidSecLbl.text = @"LIDAR SENSORS (AUTO-DEMUX BY IP & LIVE GICP SYNC)";
+    lidSecLbl.textColor = [AppleGlassTheme goldPrimary];
+    lidSecLbl.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightBold];
+    [stack addArrangedSubview:lidSecLbl];
 
-        UILabel *tLbl = [[UILabel alloc] init];
-        tLbl.text = title;
-        tLbl.textColor = [UIColor whiteColor];
-        tLbl.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
-        tLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    UISwitch *lsw = nil;
+    [stack addArrangedSubview:[self buildSwitchCardWithTitle:@"Primary LiDAR (Ethernet Airy)"
+                                                    subtitle:@"192.168.1.200 : 6699 (Auto-demuxes multiple Airy IPs)"
+                                                     initial:_bridge.lidarEnabled
+                                                      action:@selector(onToggleChanged)
+                                                         tag:0
+                                                   outSwitch:&lsw]];
+    _lidarSwitch = lsw;
 
-        UILabel *sLbl = [[UILabel alloc] init];
-        sLbl.text = sub;
-        sLbl.textColor = [UIColor colorWithWhite:0.72 alpha:1.0];
-        sLbl.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightRegular];
-        sLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    _extraLidarsStack = [[UIStackView alloc] init];
+    _extraLidarsStack.axis = UILayoutConstraintAxisVertical;
+    _extraLidarsStack.spacing = 8.0;
+    [stack addArrangedSubview:_extraLidarsStack];
 
-        UISwitch *sw = [[UISwitch alloc] init];
-        sw.on = initial;
-        sw.onTintColor = [AppleGlassTheme goldPrimary];
-        sw.translatesAutoresizingMaskIntoConstraints = NO;
-        [sw addTarget:weakSelf action:action forControlEvents:UIControlEventValueChanged];
+    UIButton *addLidBtn = [AppleGlassTheme createGlassButtonWithTitle:@"+ Add Secondary LiDAR (Dual / Multi-LiDAR)"
+                                                            baseColor:[UIColor colorWithRed:0.18 green:0.32 blue:0.48 alpha:1.0]
+                                                         cornerRadius:10.0];
+    [addLidBtn addTarget:self action:@selector(onAddExtraLidar) forControlEvents:UIControlEventTouchUpInside];
+    [addLidBtn.heightAnchor constraintEqualToConstant:38.0].active = YES;
+    [stack addArrangedSubview:addLidBtn];
 
-        [row addSubview:tLbl];
-        [row addSubview:sLbl];
-        [row addSubview:sw];
-        [NSLayoutConstraint activateConstraints:@[
-            [row.heightAnchor constraintEqualToConstant:58.0],
-            [tLbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:14.0],
-            [tLbl.topAnchor constraintEqualToAnchor:row.topAnchor constant:10.0],
-            [tLbl.trailingAnchor constraintLessThanOrEqualToAnchor:sw.leadingAnchor constant:-10.0],
-            [sLbl.leadingAnchor constraintEqualToAnchor:tLbl.leadingAnchor],
-            [sLbl.topAnchor constraintEqualToAnchor:tLbl.bottomAnchor constant:2.0],
-            [sLbl.trailingAnchor constraintLessThanOrEqualToAnchor:sw.leadingAnchor constant:-10.0],
-            [sw.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-14.0],
-            [sw.centerYAnchor constraintEqualToAnchor:row.centerYAnchor]
-        ]];
-        [stack addArrangedSubview:row];
-        return sw;
-    };
+    // === RGB CAMERAS SECTION (Enable ANY Connected Built-in & USB-C Cameras Simultaneously!) ===
+    UILabel *camSecLbl = [[UILabel alloc] init];
+    camSecLbl.text = @"CONNECTED CAMERAS (SELECT ANY & ANY NUMBER SIMULTANEOUSLY)";
+    camSecLbl.textColor = [AppleGlassTheme goldPrimary];
+    camSecLbl.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightBold];
+    [stack addArrangedSubview:camSecLbl];
 
-    _lidarSwitch = addSwitchRow(@"Primary LiDAR (Ethernet Airy)", @"Metric 360° LiDAR sweep ingestion (Paid / Comp)", _bridge.lidarEnabled, @selector(onToggleChanged));
-    _secLidarSwitch = addSwitchRow(@"Secondary LiDAR (Live Multi-LiDAR Sync)", @"Real-time 12-yaw GICP auto-alignment with LiDAR #1", _bridge.secondaryLidarEnabled, @selector(onToggleChanged));
+    _camerasStack = [[UIStackView alloc] init];
+    _camerasStack.axis = UILayoutConstraintAxisVertical;
+    _camerasStack.spacing = 8.0;
+    [stack addArrangedSubview:_camerasStack];
 
-    _secLidarCfgBtn = [AppleGlassTheme createGlassButtonWithTitle:@"Configure LiDAR #2 IP / Port..."
-                                                        baseColor:[UIColor colorWithWhite:0.22 alpha:1.0]
-                                                     cornerRadius:10.0];
-    [_secLidarCfgBtn addTarget:self action:@selector(onConfigureSecondaryLidar) forControlEvents:UIControlEventTouchUpInside];
-    [_secLidarCfgBtn.heightAnchor constraintEqualToConstant:38.0].active = YES;
-    [stack addArrangedSubview:_secLidarCfgBtn];
-
-    _camSwitch = addSwitchRow(@"Primary RGB Camera", @"Built-in Rear/Front or external USB-C camera", _bridge.primaryCameraEnabled, @selector(onToggleChanged));
-
-    _camSourceBtn = [AppleGlassTheme createGlassButtonWithTitle:@"Camera Source: Auto ▾"
-                                                      baseColor:[UIColor colorWithWhite:0.25 alpha:1.0]
-                                                   cornerRadius:10.0];
-    [_camSourceBtn addTarget:self action:@selector(onPickCameraSource) forControlEvents:UIControlEventTouchUpInside];
-    [_camSourceBtn.heightAnchor constraintEqualToConstant:40.0].active = YES;
-    [stack addArrangedSubview:_camSourceBtn];
-
-    NSString *dualSub = [_bridge isDualFrontRearSupported]
-        ? @"Simultaneous Front + Rear MultiCam (Free built-in)"
-        : @"Not supported on this device model";
-    _dualCamSwitch = addSwitchRow(@"Dual Front + Rear Cameras", dualSub, _bridge.dualFrontRearCameraEnabled, @selector(onToggleChanged));
-    _dualCamSwitch.enabled = [_bridge isDualFrontRearSupported];
+    // === DEPTH, IMU & POSITIONING SECTION ===
+    UILabel *auxSecLbl = [[UILabel alloc] init];
+    auxSecLbl.text = @"DEPTH, INERTIAL (IMU) & POSITIONING (GPS / RTK)";
+    auxSecLbl.textColor = [AppleGlassTheme goldPrimary];
+    auxSecLbl.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightBold];
+    [stack addArrangedSubview:auxSecLbl];
 
     NSString *depthSub = [_bridge isNativeLidarDepthSupported]
         ? @"Apple Native LiDAR Depth (ARKit sceneDepth — Free)"
         : @"ARKit 6-DoF VIO metric scale (No native LiDAR on model)";
-    _depthSwitch = addSwitchRow(@"iOS Depth / ARKit VIO", depthSub, _bridge.depthEnabled, @selector(onToggleChanged));
-    _imuSwitch = addSwitchRow(@"iOS Built-in IMU (100Hz) / Airy IMU", @"CoreMotion Gyro+Accel+Gravity & external IMU", _bridge.imuEnabled, @selector(onToggleChanged));
-    _rtkSwitch = addSwitchRow(@"iOS Built-in GPS & Compass / RTK", @"CoreLocation positioning + heading prior (Free)", _bridge.gnssRtkEnabled, @selector(onToggleChanged));
+    UISwitch *dsw = nil, *isw = nil, *gsw = nil;
+    [stack addArrangedSubview:[self buildSwitchCardWithTitle:@"iOS Depth / ARKit VIO"
+                                                    subtitle:depthSub
+                                                     initial:_bridge.depthEnabled
+                                                      action:@selector(onToggleChanged)
+                                                         tag:0
+                                                   outSwitch:&dsw]];
+    _depthSwitch = dsw;
 
+    [stack addArrangedSubview:[self buildSwitchCardWithTitle:@"iOS Built-in IMU (100Hz) / Airy IMU"
+                                                    subtitle:@"CoreMotion Gyro+Accel+Gravity & external IMU"
+                                                     initial:_bridge.imuEnabled
+                                                      action:@selector(onToggleChanged)
+                                                         tag:0
+                                                   outSwitch:&isw]];
+    _imuSwitch = isw;
+
+    [stack addArrangedSubview:[self buildSwitchCardWithTitle:@"iOS Built-in GPS & Compass / RTK"
+                                                    subtitle:@"CoreLocation positioning + heading prior (Free)"
+                                                     initial:_bridge.gnssRtkEnabled
+                                                      action:@selector(onToggleChanged)
+                                                         tag:0
+                                                   outSwitch:&gsw]];
+    _rtkSwitch = gsw;
+
+    [self rebuildDynamicSensorRows];
     [self refreshUi];
     _refreshTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
                                                      target:self
@@ -225,39 +284,172 @@
     _refreshTimer = nil;
 }
 
+- (void)rebuildDynamicSensorRows {
+    // 1. Rebuild Extra LiDAR rows
+    for (UIView *v in [_extraLidarsStack.arrangedSubviews copy]) {
+        [_extraLidarsStack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    NSArray<NSDictionary<NSString *, id> *> *extraLids = [_bridge extraLidarConfigsWithStatus];
+    _lastExtraLidarCount = extraLids.count;
+    for (NSUInteger i = 0; i < extraLids.count; ++i) {
+        NSDictionary *cfg = extraLids[i];
+        BOOL en = [cfg[@"enabled"] boolValue];
+        NSString *lidId = cfg[@"id"] ?: @"lidar";
+        NSString *ip = cfg[@"ip"] ?: @"192.168.1.201";
+        uint16_t mp = [cfg[@"msopPort"] unsignedShortValue];
+        BOOL locked = [cfg[@"locked"] boolValue];
+        double rmseMm = [cfg[@"rmseMm"] doubleValue];
+        uint64_t frms = [cfg[@"frames"] unsignedLongLongValue];
+        NSString *syncTxt = locked
+            ? [NSString stringWithFormat:@"SYNCED (RMSE %.1fmm · %llu frms)", rmseMm, (unsigned long long)frms]
+            : (frms > 0
+                ? [NSString stringWithFormat:@"ALIGNING (%llu frms)", (unsigned long long)frms]
+                : @"Waiting for packets (tap Edit IP/Port)");
+
+        UIView *card = [[UIView alloc] init];
+        card.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
+        card.layer.cornerRadius = 10.0;
+
+        UIButton *editBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        editBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+        editBtn.titleLabel.numberOfLines = 2;
+        editBtn.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+        [editBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        [editBtn setTitle:[NSString stringWithFormat:@"%@ · %@:%u\n%@", lidId, ip, mp, syncTxt]
+                 forState:UIControlStateNormal];
+        editBtn.tag = static_cast<NSInteger>(i);
+        editBtn.translatesAutoresizingMaskIntoConstraints = NO;
+        [editBtn addTarget:self action:@selector(onEditExtraLidar:) forControlEvents:UIControlEventTouchUpInside];
+
+        UISwitch *sw = [[UISwitch alloc] init];
+        sw.on = en;
+        sw.onTintColor = [AppleGlassTheme goldPrimary];
+        sw.tag = static_cast<NSInteger>(i);
+        sw.translatesAutoresizingMaskIntoConstraints = NO;
+        [sw addTarget:self action:@selector(onExtraLidarToggle:) forControlEvents:UIControlEventValueChanged];
+
+        [card addSubview:editBtn];
+        [card addSubview:sw];
+        [NSLayoutConstraint activateConstraints:@[
+            [card.heightAnchor constraintEqualToConstant:58.0],
+            [editBtn.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14.0],
+            [editBtn.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
+            [editBtn.trailingAnchor constraintLessThanOrEqualToAnchor:sw.leadingAnchor constant:-10.0],
+            [sw.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14.0],
+            [sw.centerYAnchor constraintEqualToAnchor:card.centerYAnchor]
+        ]];
+        [_extraLidarsStack addArrangedSubview:card];
+    }
+
+    // 2. Rebuild Camera rows (ALL Built-in + Connected External USB-C Cameras, e.g. Orbbec 336L!)
+    for (UIView *v in [_camerasStack.arrangedSubviews copy]) {
+        [_camerasStack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    [_cameraRowNames removeAllObjects];
+    NSArray<NSDictionary<NSString *, id> *> *cams = [_bridge allCameraDevicesWithState];
+    _lastCameraCount = cams.count;
+    for (NSUInteger i = 0; i < cams.count; ++i) {
+        NSDictionary *c = cams[i];
+        NSString *nm = c[@"name"] ?: @"Camera";
+        BOOL isExt = [c[@"isExternal"] boolValue];
+        BOOL en = [c[@"enabled"] boolValue];
+        double fps = [c[@"fps"] doubleValue];
+        [_cameraRowNames addObject:nm];
+        NSString *sub = isExt
+            ? (fps >= 0.5 ? [NSString stringWithFormat:@"External USB-C · %.1f FPS LIVE", fps] : @"External USB-C (Orbbec / UVC — Toggle ON)")
+            : (fps >= 0.5 ? [NSString stringWithFormat:@"Built-in iOS (Free) · %.1f FPS LIVE", fps] : @"Built-in iOS (Free) — Can run alongside USB-C!");
+        UIView *row = [self buildSwitchCardWithTitle:nm
+                                            subtitle:sub
+                                             initial:en
+                                              action:@selector(onCameraSwitchChanged:)
+                                                 tag:static_cast<NSInteger>(i)
+                                           outSwitch:nil];
+        [_camerasStack addArrangedSubview:row];
+    }
+}
+
 - (void)refreshUi {
     _lidarSwitch.on = _bridge.lidarEnabled;
-    _secLidarSwitch.on = _bridge.secondaryLidarEnabled;
-    _camSwitch.on = _bridge.primaryCameraEnabled;
-    _dualCamSwitch.on = _bridge.dualFrontRearCameraEnabled;
     _depthSwitch.on = _bridge.depthEnabled;
     _imuSwitch.on = _bridge.imuEnabled;
     _rtkSwitch.on = _bridge.gnssRtkEnabled;
     _primaryGeomSeg.selectedSegmentIndex = _bridge.primaryGeometryMode;
     _envModeSeg.selectedSegmentIndex = [_bridge airyEnvironmentMode];
     _airyModeLabel.text = [_bridge liveAiryModeSummary];
-    [_secLidarCfgBtn setTitle:[NSString stringWithFormat:@"LiDAR #2: %@:%u (%@)",
-                               _bridge.secondaryLidarIp, _bridge.secondaryLidarMsopPort,
-                               [_bridge multiLidarSyncStatusSummary]]
-                     forState:UIControlStateNormal];
-    NSString *src = (_bridge.selectedCameraSource.length > 0) ? _bridge.selectedCameraSource : @"Auto";
-    [_camSourceBtn setTitle:[NSString stringWithFormat:@"Camera Source: %@ ▾", src] forState:UIControlStateNormal];
     _summaryLabel.text = [NSString stringWithFormat:@"Active: %@", [_bridge sensorConfigSummary]];
     _inventoryLabel.text = [_bridge detectedSensorsInventorySummary];
+
+    NSArray *cams = [_bridge allCameraDevicesWithState];
+    NSArray *lids = [_bridge extraLidarConfigsWithStatus];
+    if (cams.count != _lastCameraCount || lids.count != _lastExtraLidarCount) {
+        [self rebuildDynamicSensorRows];
+    } else {
+        // Update live FPS / Sync labels in place without disturbing active switches
+        for (NSUInteger i = 0; i < cams.count && i < _camerasStack.arrangedSubviews.count; ++i) {
+            NSDictionary *c = cams[i];
+            BOOL isExt = [c[@"isExternal"] boolValue];
+            double fps = [c[@"fps"] doubleValue];
+            UILabel *subLbl = (UILabel *)[_camerasStack.arrangedSubviews[i] viewWithTag:9001];
+            if (subLbl) {
+                subLbl.text = isExt
+                    ? (fps >= 0.5 ? [NSString stringWithFormat:@"External USB-C · %.1f FPS LIVE", fps] : @"External USB-C (Orbbec / UVC — Toggle ON)")
+                    : (fps >= 0.5 ? [NSString stringWithFormat:@"Built-in iOS (Free) · %.1f FPS LIVE", fps] : @"Built-in iOS (Free) — Can run alongside USB-C!");
+            }
+        }
+    }
 }
 
-- (void)onConfigureSecondaryLidar {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Secondary LiDAR (Live Sync)"
-                                                                   message:@"Enter IP address and MSOP UDP port for LiDAR #2 (auto-aligns live via 12-yaw GICP):"
+- (void)onRefreshHardware {
+    [_bridge refreshDetectedHardware];
+    [self rebuildDynamicSensorRows];
+    [self refreshUi];
+}
+
+- (void)onAddExtraLidar {
+    [_bridge addExtraLidarConfig];
+    [self rebuildDynamicSensorRows];
+    [self refreshUi];
+}
+
+- (void)onExtraLidarToggle:(UISwitch *)sw {
+    NSUInteger idx = static_cast<NSUInteger>(sw.tag);
+    NSArray *lids = [_bridge extraLidarConfigsWithStatus];
+    if (idx >= lids.count) return;
+    NSDictionary *cfg = lids[idx];
+    [_bridge updateExtraLidarAtIndex:idx
+                             enabled:sw.on
+                                  ip:cfg[@"ip"]
+                            msopPort:[cfg[@"msopPort"] unsignedShortValue]
+                           difopPort:[cfg[@"difopPort"] unsignedShortValue]
+                           autoCalib:[cfg[@"autoCalib"] boolValue]];
+    [self refreshUi];
+}
+
+- (void)onEditExtraLidar:(UIButton *)btn {
+    NSUInteger idx = static_cast<NSUInteger>(btn.tag);
+    NSArray *lids = [_bridge extraLidarConfigsWithStatus];
+    if (idx >= lids.count) return;
+    NSDictionary *cfg = lids[idx];
+    NSString *lidId = cfg[@"id"] ?: @"lidar";
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Configure %@", lidId]
+                                                                   message:@"Set unique IP (e.g. 192.168.1.201) & MSOP port (6700 recommended; 6699 also auto-demuxes by IP!)."
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = @"Sensor IP (e.g. 192.168.1.201)";
-        tf.text = self->_bridge.secondaryLidarIp;
+        tf.text = cfg[@"ip"];
         tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
     }];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"MSOP Port (e.g. 6699 or 6700)";
-        tf.text = [NSString stringWithFormat:@"%u", self->_bridge.secondaryLidarMsopPort];
+        tf.placeholder = @"MSOP Port (6700 or 6699)";
+        tf.text = [NSString stringWithFormat:@"%u", [cfg[@"msopPort"] unsignedShortValue]];
+        tf.keyboardType = UIKeyboardTypeNumberPad;
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"DIFOP Port (7789 or 7788)";
+        tf.text = [NSString stringWithFormat:@"%u", [cfg[@"difopPort"] unsignedShortValue]];
         tf.keyboardType = UIKeyboardTypeNumberPad;
     }];
     __weak AVSensorControlSheetViewController *weakSelf = self;
@@ -266,13 +458,38 @@
         AVSensorControlSheetViewController *s = weakSelf;
         if (!s) return;
         NSString *ip = [alert.textFields[0].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        NSInteger port = [alert.textFields[1].text integerValue];
-        if (ip.length > 0) s->_bridge.secondaryLidarIp = ip;
-        if (port > 1024 && port <= 65535) s->_bridge.secondaryLidarMsopPort = static_cast<uint16_t>(port);
+        uint16_t mp = static_cast<uint16_t>(std::clamp<NSInteger>([alert.textFields[1].text integerValue], 1024, 65535));
+        uint16_t dp = static_cast<uint16_t>(std::clamp<NSInteger>([alert.textFields[2].text integerValue], 1024, 65535));
+        [s->_bridge updateExtraLidarAtIndex:idx enabled:[cfg[@"enabled"] boolValue] ip:ip msopPort:mp difopPort:dp autoCalib:YES];
+        [s rebuildDynamicSensorRows];
+        [s refreshUi];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Re-Run GICP Auto-Align" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        AVSensorControlSheetViewController *s = weakSelf;
+        if (!s) return;
+        [s->_bridge resetLidarAutoCalibrationForId:lidId];
+        [s rebuildDynamicSensorRows];
+        [s refreshUi];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Remove LiDAR" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        (void)a;
+        AVSensorControlSheetViewController *s = weakSelf;
+        if (!s) return;
+        [s->_bridge removeExtraLidarAtIndex:idx];
+        [s rebuildDynamicSensorRows];
         [s refreshUi];
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)onCameraSwitchChanged:(UISwitch *)sw {
+    NSUInteger idx = static_cast<NSUInteger>(sw.tag);
+    if (idx < _cameraRowNames.count) {
+        [_bridge setCameraNamed:_cameraRowNames[idx] enabled:sw.on];
+        [self refreshUi];
+    }
 }
 
 - (void)onEnvModeChanged {
@@ -287,9 +504,6 @@
 
 - (void)onToggleChanged {
     _bridge.lidarEnabled = _lidarSwitch.on;
-    _bridge.secondaryLidarEnabled = _secLidarSwitch.on;
-    _bridge.primaryCameraEnabled = _camSwitch.on;
-    _bridge.dualFrontRearCameraEnabled = _dualCamSwitch.on;
     _bridge.depthEnabled = _depthSwitch.on;
     _bridge.imuEnabled = _imuSwitch.on;
     _bridge.gnssRtkEnabled = _rtkSwitch.on;
@@ -298,48 +512,16 @@
 
 - (void)onOptimizeAll {
     NSString *msg = [_bridge optimizeSensorsPreserveDisabled:NO];
+    [self rebuildDynamicSensorRows];
     [self refreshUi];
     _summaryLabel.text = msg;
 }
 
 - (void)onOptimizeRemaining {
     NSString *msg = [_bridge optimizeSensorsPreserveDisabled:YES];
+    [self rebuildDynamicSensorRows];
     [self refreshUi];
     _summaryLabel.text = msg;
-}
-
-- (void)onPickCameraSource {
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Select Camera Source"
-                                                                   message:@"Choose built-in or connected USB-C camera:"
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
-    sheet.popoverPresentationController.sourceView = _camSourceBtn;
-    __weak AVSensorControlSheetViewController *weakSelf = self;
-    void (^addOpt)(NSString *) = ^(NSString *name) {
-        [sheet addAction:[UIAlertAction actionWithTitle:name style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            (void)a;
-            AVSensorControlSheetViewController *s = weakSelf;
-            if (!s) return;
-            s->_bridge.selectedCameraSource = name;
-            if ([name isEqualToString:@"Dual Front + Rear"]) {
-                s->_bridge.dualFrontRearCameraEnabled = YES;
-            } else if (![name isEqualToString:@"Auto"]) {
-                s->_bridge.dualFrontRearCameraEnabled = NO;
-            }
-            [s refreshUi];
-        }]];
-    };
-    addOpt(@"Auto");
-    addOpt(@"Built-in Rear");
-    addOpt(@"Built-in Rear (ARKit + Depth)");
-    addOpt(@"Built-in Front");
-    if ([_bridge isDualFrontRearSupported]) {
-        addOpt(@"Dual Front + Rear");
-    }
-    for (NSString *ext in [_bridge connectedExternalUsbCameras]) {
-        addOpt(ext);
-    }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)onDoneTapped {
@@ -609,7 +791,7 @@
 - (void)authorizationController:(ASAuthorizationController *)controller didCompleteWithError:(NSError *)error {
     (void)controller;
     _msgLabel.textColor = [AppleGlassTheme goldBright];
-    _msgLabel.text = [NSString stringWithFormat:@"Sign in with Apple canceled or unavailable (%@).", error.localizedDescription];
+    _msgLabel.text = [NSString stringWithFormat:@"Sign in with Apple requires App Store provisioning capability (%@). Use Email + Product Key or AVCOMP Comp Key below.", error.localizedDescription];
 }
 
 - (void)onSignInGoogle { [self openPortalWithProvider:@"google"]; }

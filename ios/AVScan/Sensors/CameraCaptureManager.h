@@ -12,7 +12,8 @@ typedef NS_ENUM(NSInteger, AVCameraAcquisitionMode) {
     AVCameraAcquisitionModeARKitSession = 1,     // ARSession Rear RGB + Native Apple LiDAR Depth (sceneDepth) + 6-DoF VIO
     AVCameraAcquisitionModeExternalUsbUvc = 2,   // External USB-C UVC camera only (e.g. AV ScanAR Stereo Orbbec 336L)
     AVCameraAcquisitionModeDualFrontRear = 3,    // Simultaneous Front + Rear AVCaptureMultiCamSession (360-deg fast colorization)
-    AVCameraAcquisitionModeBuiltInFront = 4      // Built-in Front RGB camera standalone
+    AVCameraAcquisitionModeBuiltInFront = 4,     // Built-in Front RGB camera standalone
+    AVCameraAcquisitionModeMultiAny = 5          // Arbitrary N-camera simultaneous capture (e.g. Rear + Front + External 336L)
 };
 
 @interface CameraCaptureManager : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate, ARSessionDelegate>
@@ -33,14 +34,18 @@ typedef NS_ENUM(NSInteger, AVCameraAcquisitionMode) {
                     fallbackIntrinsics:(const avscan::core::CameraIntrinsics &)intrinsics;
 - (NSArray<NSString *> *)connectedExternalCameraNames;
 - (NSArray<NSString *> *)availableBuiltInCameraNames;
+- (NSArray<NSDictionary<NSString *, id> *> *)discoverAllCameras;
+- (NSDictionary<NSString *, NSNumber *> *)perCameraMeasuredFps;
 - (void)setFrameCallback:(std::function<void(const avscan::core::RgbFrame &)>)frameCallback
    diagnosticPoseCallback:(std::function<void(double, const avscan::math::SE3d &)>)diagPoseCallback;
 - (void)setSecondaryFrameCallback:(std::function<void(const avscan::core::RgbFrame &)>)secondaryCallback;
+- (void)setNamedFrameCallback:(std::function<void(const std::string &cameraName, const avscan::core::RgbFrame &)>)namedCallback;
 - (void)setDepthCallback:(std::function<void(const avscan::sensors::DepthFrame &)>)depthCallback;
 + (BOOL)isDualFrontRearSupported;
 + (BOOL)isNativeLidarDepthSupported;
 
 - (BOOL)startCaptureWithMode:(AVCameraAcquisitionMode)mode;
+- (BOOL)startCaptureWithCameraNames:(NSArray<NSString *> *)cameraNames enableArkitDepth:(BOOL)enableDepth;
 - (void)stopCapture;
 - (avscan::core::SlamState)latestArkitDiagnosticState;
 
