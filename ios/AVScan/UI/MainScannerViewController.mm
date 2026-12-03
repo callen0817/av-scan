@@ -523,11 +523,33 @@
     NSDictionary *params = note.userInfo;
     NSString *key = params[@"key"] ?: @"";
     NSString *email = params[@"email"] ?: _emailField.text;
-    NSString *provider = params[@"provider"] ?: @"oauth";
+    NSString *provider = params[@"provider"] ?: @"google";
+    NSString *token = params[@"access_token"] ?: @"";
+    if (token.length > 0 && email.length == 0) {
+        // Decode JWT payload (2nd segment) to display signed-in user email
+        NSArray<NSString *> *parts = [token componentsSeparatedByString:@"."];
+        if (parts.count >= 2) {
+            NSString *b64 = [[parts[1] stringByReplacingOccurrencesOfString:@"-" withString:@"+"]
+                             stringByReplacingOccurrencesOfString:@"_" withString:@"/"];
+            while (b64.length % 4 != 0) b64 = [b64 stringByAppendingString:@"="];
+            NSData *decoded = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+            if (decoded) {
+                NSDictionary *jwt = [NSJSONSerialization JSONObjectWithData:decoded options:0 error:nil];
+                if ([jwt isKindOfClass:[NSDictionary class]] && [jwt[@"email"] isKindOfClass:[NSString class]]) {
+                    email = jwt[@"email"];
+                }
+            }
+        }
+    }
     if (email.length > 0) _emailField.text = email;
     if (key.length > 0) {
         _keyField.text = key;
         [self claimKeyWithProvider:provider];
+    } else if (token.length > 0) {
+        _msgLabel.textColor = [AppleGlassTheme statusOk];
+        _msgLabel.text = [NSString stringWithFormat:@"Signed in via %@ (%@). Enter Product Key or Comp Key to unlock external sensors.",
+                          provider, email.length > 0 ? email : @"verified"];
+        [self refreshStatus];
     }
 }
 
@@ -541,8 +563,8 @@
 }
 
 - (void)openPortalWithProvider:(NSString *)provider {
-    NSString *urlStr = [NSString stringWithFormat:@"https://admin.artificialviz.com/auth/av-scan?provider=%@&host_id=%@&redirect=avscan://auth",
-                        provider, [_bridge hostDeviceId]];
+    NSString *urlStr = [NSString stringWithFormat:@"https://fqrwessipldqmijkkkrc.supabase.co/auth/v1/authorize?provider=%@&redirect_to=avscan%%3A%%2F%%2Fauth",
+                        provider];
     NSURL *url = [NSURL URLWithString:urlStr];
     if (url) {
         [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
@@ -636,7 +658,7 @@
         [s->_bridge signOutLicense];
         [s refreshStatus];
         if (s->_onUpdated) s->_onUpdated();
-        NSURL *url = [NSURL URLWithString:@"https://admin.artificialviz.com/account/delete"];
+        NSURL *url = [NSURL URLWithString:@"https://artificialviz.com"];
         if (url) [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];

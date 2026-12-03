@@ -31,6 +31,20 @@
             params[item.name] = item.value;
         }
     }
+    // Also parse Supabase OAuth URL fragment (#access_token=...&refresh_token=...)
+    if (comps.fragment.length > 0) {
+        NSArray<NSString *> *pairs = [comps.fragment componentsSeparatedByString:@"&"];
+        for (NSString *pair in pairs) {
+            NSRange eq = [pair rangeOfString:@"="];
+            if (eq.location != NSNotFound) {
+                NSString *k = [[pair substringToIndex:eq.location] stringByRemovingPercentEncoding];
+                NSString *v = [[pair substringFromIndex:eq.location + 1] stringByRemovingPercentEncoding];
+                if (k.length > 0 && v.length > 0 && !params[k]) {
+                    params[k] = v;
+                }
+            }
+        }
+    }
     [[NSNotificationCenter defaultCenter] postNotificationName:@"AVScanAuthCallbackNotification"
                                                         object:nil
                                                       userInfo:params];

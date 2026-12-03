@@ -865,7 +865,7 @@ void rebuildLiveVoxelIndex(
         return;
     }
 
-    NSURL *url = [NSURL URLWithString:@"https://admin.artificialviz.com/api/av-scan-license/claim"];
+    NSURL *url = [NSURL URLWithString:@"https://fqrwessipldqmijkkkrc.supabase.co/functions/v1/av-scan-license/claim"];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     req.HTTPMethod = @"POST";
     req.timeoutInterval = 10.0;
@@ -886,7 +886,7 @@ void rebuildLiveVoxelIndex(
         AVScanCoreBridge *strongSelf = weakSelf;
         if (!strongSelf) return;
         if (err || !data) {
-            NSString *m = [NSString stringWithFormat:@"Could not reach admin.artificialviz.com (%@). Check internet connection.", err.localizedDescription ?: @"offline"];
+            NSString *m = [NSString stringWithFormat:@"Could not reach AV Scan license server (%@). Check internet connection or enter an offline AVCOMP key.", err.localizedDescription ?: @"offline"];
             dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(NO, m); });
             return;
         }

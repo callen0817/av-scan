@@ -1315,10 +1315,9 @@ int main(int argc, char** argv) {
             }
 
             ImGui::Separator();
-            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "SIGN IN / SIGN UP (admin.artificialviz.com)");
+            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "SIGN IN / SIGN UP (Supabase Auth)");
             auto openAuthUrl = [](const char* provider) {
-                std::string url = std::string("https://admin.artificialviz.com/auth/av-scan?provider=") + provider +
-                                  "&host_id=" + avscan::licensing::LicenseManager::instance().hostDeviceId();
+                std::string url = std::string("https://fqrwessipldqmijkkkrc.supabase.co/auth/v1/authorize?provider=") + provider;
 #if defined(_WIN32)
                 std::string cmd = "start \"\" \"" + url + "\"";
                 std::system(cmd.c_str());
