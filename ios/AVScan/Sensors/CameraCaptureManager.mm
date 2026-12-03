@@ -1930,13 +1930,17 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     intr.cx = K.columns[2].x;
     intr.cy = K.columns[2].y;
 
-    avscan::math::Mat3d C{};
+    // Exact orthogonal basis change from ARKit (+X right, +Y up, -Z forward) -> AV-SLAM FLU (+X fwd, +Y left, +Z up)
+    // CRITICAL: Mat3d default-initializes to Identity, so MUST use Mat3d::Zero() before filling off-diagonal entries!
+    avscan::math::Mat3d C = avscan::math::Mat3d::Zero();
     C(0, 2) = -1.0;
     C(1, 0) = -1.0;
     C(2, 1) =  1.0;
     avscan::math::Mat3d R_flu = C * R * C.transpose();
     avscan::math::Vec3d t_flu(-t.z, -t.x, t.y);
-    avscan::math::SE3d poseFlu(R_flu, t_flu);
+    avscan::math::SO3d so3Flu(R_flu);
+    so3Flu.normalize();
+    avscan::math::SE3d poseFlu(so3Flu, t_flu);
     const bool trackingNormal = (frame.camera.trackingState == ARTrackingStateNormal);
 
     // Extract native Apple LiDAR metric depth map (ARKit smoothedSceneDepth / sceneDepth) on supported iPad Pro / iPhone Pro

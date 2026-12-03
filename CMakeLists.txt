@@ -187,4 +187,15 @@ if(AVSCAN_BUILD_IOS_APP)
         XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
         XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET "16.0"
     )
+
+    # Always bundle AppIcon*.png and av_logo.png into AVScan.app so the AV logo appears on iOS home screen & splash!
+    file(GLOB AVSCAN_IOS_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/ios/AVScan/Assets/*.png")
+    foreach(ASSET_FILE ${AVSCAN_IOS_ASSETS})
+        get_filename_component(ASSET_NAME "${ASSET_FILE}" NAME)
+        add_custom_command(TARGET AVScan POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${ASSET_FILE}"
+                "$<TARGET_BUNDLE_DIR:AVScan>/${ASSET_NAME}"
+        )
+    endforeach()
 endif()

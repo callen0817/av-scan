@@ -608,38 +608,44 @@ void DesktopSessionController::setupCallbacks() {
 
     host_imu_.setImuCallback([this](const core::ImuMeasurement& imu) {
         if (sensor_toggles_.imu_mode == SensorSelectionMode::DISABLED_NONE) return;
+        // Built-in IMU Coupling Policy:
+        // When ANY Airy LiDAR with built-in 200Hz IMU is active, 336L/Host IMU is disabled for LiDAR LIO
+        // so an uncalibrated secondary IMU NEVER conflicts with Airy's rigidly fixed factory IMU!
+        const bool any_airy_active = (sensor_toggles_.lidar_mode != SensorSelectionMode::DISABLED_NONE);
+        if (any_airy_active && (last_lidar_arrival_sec_ > 0.0 && (steadyNowSec() - last_lidar_arrival_sec_) < 2.0)) {
+            return;
+        }
         if (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
             !isImuIdAllowed("viture_xr_imu") && !isImuIdAllowed("orbbec_336l_imu") &&
             !isImuIdAllowed("host_sensor_imu") && !isImuIdAllowed("linux_iio_imu")) {
-            return;
-        }
-        // In AUTO mode, yield to higher-priority Inertial Sense (Prio 120) if live!
-        if (sensor_toggles_.imu_mode == SensorSelectionMode::AUTO &&
-            inertial_sense_.isStreamingLive()) {
             return;
         }
         if (!is_terrestrial_active_.load()) {
             std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
             standalone_imu_queue_.push_back(imu);
             while (standalone_imu_queue_.size() > 120) standalone_imu_queue_.pop_front();
-            // If user explicitly chose Orbbec/VITURE/Host IMU while LiDAR is running, also feed synchronizer
-            if (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
-                !isImuIdAllowed("airy_imu")) {
-                synchronizer_.pushImu(imu, steadyNowSec());
-            }
         }
     });
 
-    // Priority-1 (120) Inertial Sense uINS-3 RUG-3 / IMX-5 Dual RTK IMU + NMEA RTK callback
+    // Standalone External IMU / Dual-RTK (Inertial Sense uINS-3 / IMX-5):
+    // When Airy LiDAR or Orbbec 336L is active, keep their rigidly fixed built-in IMU as Primary LIO
+    // and use Inertial Sense for RTK GNSS + global fine-tuning (NEVER overwrite rigid LiDAR-IMU LIO!).
     inertial_sense_.setCallbacks(
         [this](const core::ImuMeasurement& imu) {
             if (!isImuIdAllowed("inertial_sense_imu")) return;
-            double now = steadyNowSec();
+            const double now = steadyNowSec();
+            const bool rigid_lidar_or_336l_active =
+                (sensor_toggles_.lidar_mode != SensorSelectionMode::DISABLED_NONE &&
+                 last_lidar_arrival_sec_ > 0.0 && (now - last_lidar_arrival_sec_) < 2.0) ||
+                (depth_capture_.isRunning() && depth_capture_.framesDelivered() > 0);
             if (!is_terrestrial_active_.load()) {
-                synchronizer_.pushImu(imu, now);
-                std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
-                standalone_imu_queue_.push_back(imu);
-                while (standalone_imu_queue_.size() > 160) standalone_imu_queue_.pop_front();
+                // Only drive primary LIO IMU from standalone Inertial Sense if NO rigidly-fixed LiDAR/336L IMU is active!
+                if (!rigid_lidar_or_336l_active) {
+                    synchronizer_.pushImu(imu, now);
+                    std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
+                    standalone_imu_queue_.push_back(imu);
+                    while (standalone_imu_queue_.size() > 160) standalone_imu_queue_.pop_front();
+                }
             } else if (station_manager_) {
                 station_manager_->pushImuMeasurement(imu);
             }
@@ -1476,7 +1482,8 @@ bool DesktopSessionController::startScanning() {
     if (use_inertial_sense) {
         inertial_sense_.start();
     }
-    if (use_host_imu) {
+    // Built-in IMU Coupling Policy: when Airy LiDAR (with built-in 200Hz IMU) is active, disable 336L IMU!
+    if (use_host_imu && (!(primary_lidar_on || any_extra_lidar_on) || use_viture_stereo)) {
         std::string imu_pref;
         if (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC) {
             if (isImuIdAllowed("viture_xr_imu")) imu_pref = "viture_xr_imu";

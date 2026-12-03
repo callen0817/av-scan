@@ -17,28 +17,70 @@
 namespace {
 
 constexpr double kLiveDisplayVoxelM = 0.03;
-constexpr size_t kMaxLiveDisplayPoints = 350000; // Bound live iOS RAM; full density persists in disk submaps
+constexpr size_t kMaxLiveDisplayPoints = 350000; // Bound live iOS RAM; auto-coarsens voxel size so new data NEVER stops!
 
-inline avscan::slam::VoxelKey liveVoxelKey(double x, double y, double z) {
+inline avscan::slam::VoxelKey liveVoxelKey(double x, double y, double z, double voxelM = kLiveDisplayVoxelM) {
+    const double invV = 1.0 / std::max(0.01, voxelM);
     return {
-        static_cast<int64_t>(std::floor(x / kLiveDisplayVoxelM)),
-        static_cast<int64_t>(std::floor(y / kLiveDisplayVoxelM)),
-        static_cast<int64_t>(std::floor(z / kLiveDisplayVoxelM))
+        static_cast<int64_t>(std::floor(x * invV)),
+        static_cast<int64_t>(std::floor(y * invV)),
+        static_cast<int64_t>(std::floor(z * invV))
     };
+}
+
+void rebuildLiveVoxelIndex(
+    const std::vector<avscan::core::LidarPointXYZIRT>& cloud,
+    std::unordered_map<avscan::slam::VoxelKey, size_t, avscan::slam::VoxelKeyHash>& voxelIndex,
+    double voxelM = kLiveDisplayVoxelM) {
+    voxelIndex.clear();
+    voxelIndex.reserve(cloud.size());
+    for (size_t i = 0; i < cloud.size(); ++i) {
+        const auto& p = cloud[i];
+        voxelIndex[liveVoxelKey(p.x, p.y, p.z, voxelM)] = i;
+    }
+}
+
+void coarsenLiveCloudInPlace(
+    std::vector<avscan::core::LidarPointXYZIRT>& cloud,
+    std::unordered_map<avscan::slam::VoxelKey, size_t, avscan::slam::VoxelKeyHash>& voxelIndex,
+    double& ioVoxelM) {
+    ioVoxelM = std::min(0.25, ioVoxelM * 1.55);
+    std::vector<avscan::core::LidarPointXYZIRT> nextCloud;
+    nextCloud.reserve(cloud.size() / 2 + 1024);
+    voxelIndex.clear();
+    voxelIndex.reserve(cloud.size() / 2 + 1024);
+    for (const auto& p : cloud) {
+        const auto key = liveVoxelKey(p.x, p.y, p.z, ioVoxelM);
+        auto it = voxelIndex.find(key);
+        if (it == voxelIndex.end()) {
+            voxelIndex.emplace(key, nextCloud.size());
+            nextCloud.push_back(p);
+        } else if (p.colorized && !nextCloud[it->second].colorized) {
+            nextCloud[it->second] = p;
+        }
+    }
+    cloud.swap(nextCloud);
 }
 
 void mergePointsIntoLiveCloud(
     const std::vector<avscan::core::LidarPointXYZIRT>& pts,
     size_t stride,
     std::vector<avscan::core::LidarPointXYZIRT>& cloud,
-    std::unordered_map<avscan::slam::VoxelKey, size_t, avscan::slam::VoxelKeyHash>& voxelIndex) {
+    std::unordered_map<avscan::slam::VoxelKey, size_t, avscan::slam::VoxelKeyHash>& voxelIndex,
+    double& ioVoxelM) {
     static constexpr int64_t kAdj6[6][3] = {
         {1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}
     };
     const size_t step = std::max<size_t>(1, stride);
     for (size_t i = 0; i < pts.size(); i += step) {
         const auto& p = pts[i];
-        const auto key = liveVoxelKey(p.x, p.y, p.z);
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+        // If live display cloud nears RAM cap, smoothly coarsen display voxel grid so NEW LiDAR data
+        // NEVER stops rendering on screen (full-density submaps stay untouched on disk for Export!)
+        if (cloud.size() >= kMaxLiveDisplayPoints - 10000) {
+            coarsenLiveCloudInPlace(cloud, voxelIndex, ioVoxelM);
+        }
+        const auto key = liveVoxelKey(p.x, p.y, p.z, ioVoxelM);
         auto it = voxelIndex.find(key);
         if (it == voxelIndex.end()) {
             // Color-Priority Filter: when lingering in an area for higher density, NEVER let uncolorized
@@ -55,10 +97,8 @@ void mergePointsIntoLiveCloud(
                 }
                 if (nearColorized) continue;
             }
-            if (cloud.size() < kMaxLiveDisplayPoints) {
-                voxelIndex.emplace(key, cloud.size());
-                cloud.push_back(p);
-            }
+            voxelIndex.emplace(key, cloud.size());
+            cloud.push_back(p);
         } else if (p.colorized) {
             auto& dst = cloud[it->second];
             const uint8_t newQ = static_cast<uint8_t>((p.status_flags >> 2) & 0x3Fu);
@@ -72,17 +112,6 @@ void mergePointsIntoLiveCloud(
                 dst.status_flags = p.status_flags;
             }
         }
-    }
-}
-
-void rebuildLiveVoxelIndex(
-    const std::vector<avscan::core::LidarPointXYZIRT>& cloud,
-    std::unordered_map<avscan::slam::VoxelKey, size_t, avscan::slam::VoxelKeyHash>& voxelIndex) {
-    voxelIndex.clear();
-    voxelIndex.reserve(cloud.size());
-    for (size_t i = 0; i < cloud.size(); ++i) {
-        const auto& p = cloud[i];
-        voxelIndex[liveVoxelKey(p.x, p.y, p.z)] = i;
     }
 }
 
@@ -194,6 +223,7 @@ struct IosExtraLidarRuntime {
     std::thread _slamWorkerThread;
     std::mutex _stateMutex;
     uint64_t _nextKeyframeId;
+    double _liveDisplayVoxelM;
     double _unclosedTrajectoryDistM;
     double _totalTraveledDistM;
     std::unordered_map<uint64_t, double> _keyframeTraveledDist;
@@ -220,6 +250,7 @@ struct IosExtraLidarRuntime {
         _workerRunning = false;
         _autoCalibActive = false;
         _nextKeyframeId = 1;
+        _liveDisplayVoxelM = kLiveDisplayVoxelM;
         _unclosedTrajectoryDistM = 0.0;
         _totalTraveledDistM = 0.0;
         _lastLoopKeyframeId = 0;
@@ -331,10 +362,27 @@ struct IosExtraLidarRuntime {
 }
 
 - (BOOL)isImuIdAllowed:(NSString *)imuId {
-    if (!_imuEnabled) return NO;
-    if (!imuId || imuId.length == 0) return YES;
+    if (!imuId || imuId.length == 0) return _imuEnabled;
+    // Built-in IMU Coupling Policy:
+    // - Airy #1 built-in 200Hz IMU is ALWAYS coupled ON whenever Airy #1 is enabled.
+    // - Airy #2+ built-in 200Hz IMU is ALWAYS coupled ON whenever that LiDAR is enabled.
+    // - iOS CoreMotion IMU is enabled ONLY when using iOS onboard sensors (no external Airy LiDAR)
+    //   so iPad screen-frame gravity NEVER corrupts Airy's 45-deg LiDAR LIO!
+    if ([imuId isEqualToString:@"airy_1_imu"]) {
+        return _lidarEnabled;
+    }
+    if ([imuId isEqualToString:@"ios_coremotion_imu"]) {
+        const bool anyLid = _lidarEnabled || [self hasAnyEnabledExtraLidar];
+        return (!anyLid) && _imuEnabled;
+    }
     std::lock_guard<std::mutex> lk(_secLidarMutex);
-    return [_enabledImuIds containsObject:imuId];
+    for (const auto &c : _extraLidarConfigs) {
+        NSString *expected = [NSString stringWithUTF8String:(c.id + "_imu").c_str()];
+        if ([imuId isEqualToString:expected]) {
+            return c.enabled ? YES : NO;
+        }
+    }
+    return _imuEnabled && [_enabledImuIds containsObject:imuId];
 }
 
 - (BOOL)hasAnyEnabledExtraLidar {
@@ -1236,6 +1284,11 @@ struct IosExtraLidarRuntime {
 
 - (NSString *)multiLidarSyncStatusSummary {
     const auto discIps = _udpReceiver ? _udpReceiver->discoveredSourceIps() : std::vector<std::string>{};
+    decltype(_agnosticEngine.getLidarExtrinsicStatuses()) statuses;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        statuses = _agnosticEngine.getLidarExtrinsicStatuses();
+    }
     std::lock_guard<std::mutex> slk(_secLidarMutex);
     size_t enabledExtra = 0;
     for (const auto &c : _extraLidarConfigs) if (c.enabled) enabledExtra++;
@@ -1247,8 +1300,6 @@ struct IosExtraLidarRuntime {
     }
     if (enabledExtra == 0 && discIps.size() <= 1) return _lidarEnabled ? @"Single LiDAR" : @"LiDAR OFF";
     const uint64_t secCnt = _secLidarFrameCount.load();
-    std::lock_guard<std::mutex> lock(_stateMutex);
-    auto statuses = _agnosticEngine.getLidarExtrinsicStatuses();
     for (const auto &kv : statuses) {
         if (kv.second.locked) {
             return [NSString stringWithFormat:@"Multi-LiDAR SYNCED (RMSE %.1fmm · %llu frms)",
@@ -1931,20 +1982,26 @@ struct IosExtraLidarRuntime {
         _imuEnabled = YES;
         _gnssRtkEnabled = YES;
         [_enabledCameraSet removeAllObjects];
-        // Enable Built-in Rear + any connected external USB-C camera (if licensed).
-        // When using native iPhone/iPad sensors without external Airy, keep Built-in Rear exclusive
-        // so ARKit + Apple Native dToF LiDAR Depth + 6-DoF VIO run at full 60Hz (MultiCam disables ARKit!).
+        // Enable connected external USB-C rig camera (e.g. ScanAR 336L / VITURE) OR Built-in Rear.
+        // Front camera stays OFF during Optimize (user can still add Built-in Front manually anytime!).
+        bool hasExternalCam = false;
         for (NSDictionary *c in allCams) {
             NSString *nm = c[@"name"];
             BOOL isExt = [c[@"isExternal"] boolValue];
             if (isExt && allowExt) {
                 [_enabledCameraSet addObject:nm];
-            } else if ([nm isEqualToString:@"Built-in Rear"]) {
-                [_enabledCameraSet addObject:nm];
+                hasExternalCam = true;
             }
         }
-        if (externalLidarLive && _enabledCameraSet.count == 1 && [CameraCaptureManager isDualFrontRearSupported]) {
-            [_enabledCameraSet addObject:@"Built-in Front"];
+        // Only add Built-in Rear when no standalone external rig camera (ScanAR/VITURE) is active
+        if (!hasExternalCam) {
+            for (NSDictionary *c in allCams) {
+                NSString *nm = c[@"name"];
+                if ([nm isEqualToString:@"Built-in Rear"]) {
+                    [_enabledCameraSet addObject:nm];
+                    break;
+                }
+            }
         }
         if (_enabledCameraSet.count == 0) {
             [_enabledCameraSet addObject:@"Built-in Rear"];
@@ -2099,6 +2156,7 @@ struct IosExtraLidarRuntime {
         _liveDisplayVoxelIndex.clear();
         _keyframeTraveledDist.clear();
         _nextKeyframeId = 1;
+        _liveDisplayVoxelM = kLiveDisplayVoxelM;
         _unclosedTrajectoryDistM = 0.0;
         _totalTraveledDistM = 0.0;
         _lastLoopKeyframeId = 0;
@@ -2229,8 +2287,9 @@ struct IosExtraLidarRuntime {
         }
     }
 
-    // Start 100Hz iPad/iPhone built-in CoreMotion IMU when enabled in per-IMU selection (0/1/N parity!)
-    if ([self isImuIdAllowed:@"ios_coremotion_imu"] && _motionManager.isDeviceMotionAvailable) {
+    // Start 100Hz iPad/iPhone built-in CoreMotion IMU ONLY when using iOS onboard sensors (NO external Airy LiDAR!).
+    // NEVER mix iOS screen-frame CoreMotion IMU into Airy's 45-deg LiDAR LIO — that caused 45-deg Z ramps & elevation jumps!
+    if (!anyLidarRequested && [self isImuIdAllowed:@"ios_coremotion_imu"] && _motionManager.isDeviceMotionAvailable) {
         _motionManager.deviceMotionUpdateInterval = 0.01; // 100 Hz
         AVScanCoreBridge * __weak weakSelf = self;
         [_motionManager startDeviceMotionUpdatesToQueue:_imuQueue withHandler:^(CMDeviceMotion *motion, NSError *error) {
@@ -2246,12 +2305,6 @@ struct IosExtraLidarRuntime {
                 (motion.gravity.y + motion.userAcceleration.y) * 9.80665,
                 (motion.gravity.z + motion.userAcceleration.z) * 9.80665);
             strongSelf->_hostImuSampleCount.fetch_add(1);
-            // If active LiDAR (Primary OR Standalone LiDAR #2) has no Airy IMU (>0.5s gap), feed iOS 100Hz IMU
-            const bool anyLid = strongSelf->_lidarEnabled || [strongSelf hasAnyEnabledExtraLidar];
-            if (anyLid && (nowSec - strongSelf->_lastAiryImuArrivalSec.load()) > 0.5 &&
-                !strongSelf->_isTerrestrialStationActive) {
-                strongSelf->_synchronizer.pushImu(imu, nowSec);
-            }
             std::lock_guard<std::mutex> vlock(strongSelf->_visualQueueMutex);
             if (strongSelf->_hostImuBuffer.size() > 400) {
                 strongSelf->_hostImuBuffer.erase(strongSelf->_hostImuBuffer.begin(),
@@ -2438,7 +2491,7 @@ struct IosExtraLidarRuntime {
                         _prevOdomPos = state.T_world_body.t;
                         _hasPrevOdomPos = true;
                         _latestQuality = _qualityMonitor.evaluateFrameQuality(state, metrics, _unclosedTrajectoryDistM);
-                        mergePointsIntoLiveCloud(worldFrame.points, 1, _cachedGlobalCloud, _liveDisplayVoxelIndex);
+                        mergePointsIntoLiveCloud(worldFrame.points, 1, _cachedGlobalCloud, _liveDisplayVoxelIndex, _liveDisplayVoxelM);
 
                         const double kfDist = _hasVisualKeyframePos ? (state.T_world_body.t - _lastVisualKeyframePos).norm() : 10.0;
                         if (!deskewedBody.points.empty() && (kfDist >= 0.40 || metrics.keyframe_emitted || (_visualFrameCount % 30 == 0))) {
@@ -2509,8 +2562,8 @@ struct IosExtraLidarRuntime {
                                                         _poseGraph.optimizeGlobalPoseGraph(8);
                                                         _lastLoopKeyframeId = submap.keyframe_id;
                                                         _unclosedTrajectoryDistM = 0.0;
-                                                        _cachedGlobalCloud = _poseGraph.buildGloballyConsistentPointCloud(2, kLiveDisplayVoxelM);
-                                                        rebuildLiveVoxelIndex(_cachedGlobalCloud, _liveDisplayVoxelIndex);
+                                                        _cachedGlobalCloud = _poseGraph.buildGloballyConsistentPointCloud(2, _liveDisplayVoxelM);
+                                                        rebuildLiveVoxelIndex(_cachedGlobalCloud, _liveDisplayVoxelIndex, _liveDisplayVoxelM);
                                                     }
                                                 }
                                             }
@@ -2657,7 +2710,7 @@ struct IosExtraLidarRuntime {
 
         // Incrementally accumulate a single unified 3 cm voxel cloud on every 10 Hz sweep
         // (upgrading previously gray voxels in place once verified RGB observes them)
-        mergePointsIntoLiveCloud(worldFrame.points, 3, _cachedGlobalCloud, _liveDisplayVoxelIndex);
+        mergePointsIntoLiveCloud(worldFrame.points, 3, _cachedGlobalCloud, _liveDisplayVoxelIndex, _liveDisplayVoxelM);
 
         if (_autoCalibActive.load()) {
             const avscan::math::SE3d T_world_lidar = state.T_world_body * _factoryCalib.T_imu_lidar;
@@ -2825,8 +2878,8 @@ struct IosExtraLidarRuntime {
                                     _unclosedTrajectoryDistM = 0.0;
                                     // Decouple frontend LIO from backend PGO (never teleport frontend away from local_map_)
                                     // Rebuild the unified live display cloud on the optimized pose graph
-                                    _cachedGlobalCloud = _poseGraph.buildGloballyConsistentPointCloud(2, kLiveDisplayVoxelM);
-                                    rebuildLiveVoxelIndex(_cachedGlobalCloud, _liveDisplayVoxelIndex);
+                                    _cachedGlobalCloud = _poseGraph.buildGloballyConsistentPointCloud(2, _liveDisplayVoxelM);
+                                    rebuildLiveVoxelIndex(_cachedGlobalCloud, _liveDisplayVoxelIndex, _liveDisplayVoxelM);
                                 }
                             }
                         }
