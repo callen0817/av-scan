@@ -62,6 +62,7 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
     std::function<void(const std::string &, const avscan::core::RgbFrame &)> _onNamedFrame;
     std::function<void(const avscan::sensors::DepthFrame &)> _onDepth;
     std::function<void(double, const avscan::math::SE3d &)> _onDiagPose;
+    std::function<void(double, const avscan::math::SE3d &, bool, const std::vector<avscan::core::LidarPointXYZIRT> &)> _onArkitVio;
 
     std::atomic<uint64_t> _frameCounter;
     std::atomic<uint64_t> _depthFrameCounter;
@@ -724,6 +725,11 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
     _onDepth = std::move(depthCallback);
 }
 
+- (void)setArkitVioCallback:(std::function<void(double, const avscan::math::SE3d &, bool, const std::vector<avscan::core::LidarPointXYZIRT> &)>)vioCallback {
+    std::lock_guard<std::mutex> lock(_cbMutex);
+    _onArkitVio = std::move(vioCallback);
+}
+
 - (AVCaptureDeviceFormat *)selectMultiCamFormatForDevice:(AVCaptureDevice *)dev maxWidth:(int)maxW {
     AVCaptureDeviceFormat *bestFmt = nil;
     int bestWidth = 0;
@@ -935,6 +941,7 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
             ar.delegateQueue = strongSelf->_captureQueue;
             ARWorldTrackingConfiguration *config = [[ARWorldTrackingConfiguration alloc] init];
             config.worldAlignment = ARWorldAlignmentGravity;
+            config.planeDetection = ARPlaneDetectionHorizontal | ARPlaneDetectionVertical;
             BOOL hasNativeDepth = NO;
             if ([ARWorldTrackingConfiguration supportsFrameSemantics:ARFrameSemanticSmoothedSceneDepth]) {
                 config.frameSemantics = ARFrameSemanticSmoothedSceneDepth;
@@ -1164,6 +1171,7 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
                 ar.delegateQueue = _captureQueue;
                 ARWorldTrackingConfiguration *config = [[ARWorldTrackingConfiguration alloc] init];
                 config.worldAlignment = ARWorldAlignmentGravity;
+                config.planeDetection = ARPlaneDetectionHorizontal | ARPlaneDetectionVertical;
                 BOOL hasNativeDepth = NO;
                 if ([ARWorldTrackingConfiguration supportsFrameSemantics:ARFrameSemanticSmoothedSceneDepth]) {
                     config.frameSemantics = ARFrameSemanticSmoothedSceneDepth;
@@ -1854,7 +1862,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         ? frame.timestamp
         : nowHost;
 
-    // Extract ARKit pose strictly for diagnostic comparison / scratch Hand-Eye calibration
+    // Extract ARKit 6-DoF VIO pose:
+    // 1) Raw OpenGL pose for diagnostic comparison / scratch Hand-Eye calibration
+    // 2) Exact orthogonal basis-changed AV-SLAM FLU pose (X fwd = -Z_ar, Y left = -X_ar, Z up = +Y_ar)
     simd_float4x4 T_ar = frame.camera.transform;
     avscan::math::Mat3d R;
     for (int r = 0; r < 3; ++r)
@@ -1863,12 +1873,23 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     avscan::math::Vec3d t(T_ar.columns[3].x, T_ar.columns[3].y, T_ar.columns[3].z);
     avscan::math::SE3d pose(R, t);
 
+    avscan::math::Mat3d C{};
+    C(0, 2) = -1.0;
+    C(1, 0) = -1.0;
+    C(2, 1) =  1.0;
+    avscan::math::Mat3d R_flu = C * R * C.transpose();
+    avscan::math::Vec3d t_flu(-t.z, -t.x, t.y);
+    avscan::math::SE3d poseFlu(R_flu, t_flu);
+    const bool trackingNormal = (frame.camera.trackingState == ARTrackingStateNormal);
+
     std::function<void(double, const avscan::math::SE3d &)> diagCb;
+    std::function<void(double, const avscan::math::SE3d &, bool, const std::vector<avscan::core::LidarPointXYZIRT> &)> vioCb;
     {
         std::lock_guard<std::mutex> lock(_cbMutex);
         _latestArkitDiag.timestamp_sec = ts;
         _latestArkitDiag.T_world_body = pose;
         diagCb = _onDiagPose;
+        vioCb = _onArkitVio;
     }
     if (diagCb) {
         diagCb(ts, pose);
@@ -1876,6 +1897,74 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
     // Extract native Apple LiDAR metric depth map (ARKit smoothedSceneDepth / sceneDepth) on supported iPad Pro / iPhone Pro
     ARDepthData *arDepth = frame.smoothedSceneDepth ?: frame.sceneDepth;
+    if (vioCb && trackingNormal) {
+        std::vector<avscan::core::LidarPointXYZIRT> sparseBodyPts;
+        // On non-LiDAR devices (e.g. iPad Air 4), extract metric ARKit feature points & architectural planes
+        // visible in the current camera frustum so AV-SLAM colors & fuses them into clean 3D surfaces!
+        if (!arDepth) {
+            const avscan::math::SE3d T_body_world = poseFlu.inverse();
+            ARPointCloud *rawPc = frame.rawFeaturePoints;
+            if (rawPc && rawPc.count > 0) {
+                const NSUInteger nPts = std::min<NSUInteger>(rawPc.count, 160);
+                sparseBodyPts.reserve(nPts + 160);
+                for (NSUInteger i = 0; i < nPts; ++i) {
+                    simd_float3 p = rawPc.points[i];
+                    avscan::math::Vec3d pw(-p.z, -p.x, p.y);
+                    avscan::math::Vec3d pb = T_body_world.transform(pw);
+                    if (pb.x < 0.25 || pb.x > 8.0) continue;
+                    avscan::core::LidarPointXYZIRT lp;
+                    lp.x = pb.x; lp.y = pb.y; lp.z = pb.z;
+                    lp.range_m = static_cast<float>(pb.norm());
+                    lp.timestamp_sec = ts;
+                    lp.intensity = 220.0f;
+                    lp.colorized = false;
+                    sparseBodyPts.push_back(lp);
+                }
+            }
+            // Sample detected horizontal/vertical architectural planes (floors, walls, ceilings, desks)
+            size_t planePtsAdded = 0;
+            constexpr size_t kMaxPlanePtsPerFrame = 180;
+            for (ARAnchor *anc in frame.anchors) {
+                if (planePtsAdded >= kMaxPlanePtsPerFrame) break;
+                if (![anc isKindOfClass:[ARPlaneAnchor class]]) continue;
+                ARPlaneAnchor *pa = (ARPlaneAnchor *)anc;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                simd_float3 ext = pa.extent;
+                simd_float3 ctr = pa.center;
+#pragma clang diagnostic pop
+                if (ext.x < 0.15f || ext.z < 0.15f) continue;
+                const float hx = std::min(ext.x * 0.5f, 3.0f);
+                const float hz = std::min(ext.z * 0.5f, 3.0f);
+                const float stepM = 0.12f;
+                const simd_float4x4 Tp = pa.transform;
+                for (float lx = -hx; lx <= hx && planePtsAdded < kMaxPlanePtsPerFrame; lx += stepM) {
+                    for (float lz = -hz; lz <= hz && planePtsAdded < kMaxPlanePtsPerFrame; lz += stepM) {
+                        simd_float4 pl = simd_make_float4(ctr.x + lx, ctr.y, ctr.z + lz, 1.0f);
+                        simd_float4 pwAr = simd_mul(Tp, pl);
+                        avscan::math::Vec3d pw(-pwAr.z, -pwAr.x, pwAr.y);
+                        avscan::math::Vec3d pb = T_body_world.transform(pw);
+                        if (pb.x < 0.35 || pb.x > 5.5) continue;
+                        // Keep only plane points inside active camera frustum so they receive crisp live RGB color
+                        const double pu = intr.cx - intr.fx * (pb.y / pb.x);
+                        const double pv = intr.cy - intr.fy * (pb.z / pb.x);
+                        if (pu < 8.0 || pv < 8.0 || pu > static_cast<double>(w) - 8.0 || pv > static_cast<double>(h) - 8.0) {
+                            continue;
+                        }
+                        avscan::core::LidarPointXYZIRT lp;
+                        lp.x = pb.x; lp.y = pb.y; lp.z = pb.z;
+                        lp.range_m = static_cast<float>(pb.norm());
+                        lp.timestamp_sec = ts;
+                        lp.intensity = 185.0f;
+                        lp.colorized = false;
+                        sparseBodyPts.push_back(lp);
+                        planePtsAdded++;
+                    }
+                }
+            }
+        }
+        vioCb(ts, poseFlu, trackingNormal, sparseBodyPts);
+    }
     if (arDepth && arDepth.depthMap) {
         CVPixelBufferRef depthBuf = arDepth.depthMap;
         CVPixelBufferLockBaseAddress(depthBuf, kCVPixelBufferLock_ReadOnly);

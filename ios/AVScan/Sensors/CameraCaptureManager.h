@@ -42,6 +42,10 @@ typedef NS_ENUM(NSInteger, AVCameraAcquisitionMode) {
 - (void)setSecondaryFrameCallback:(std::function<void(const avscan::core::RgbFrame &)>)secondaryCallback;
 - (void)setNamedFrameCallback:(std::function<void(const std::string &cameraName, const avscan::core::RgbFrame &)>)namedCallback;
 - (void)setDepthCallback:(std::function<void(const avscan::sensors::DepthFrame &)>)depthCallback;
+- (void)setArkitVioCallback:(std::function<void(double timestampSec,
+                                                const avscan::math::SE3d &T_world_body_flu,
+                                                bool highConfidence,
+                                                const std::vector<avscan::core::LidarPointXYZIRT> &sparseBodyPts)>)vioCallback;
 + (BOOL)isDualFrontRearSupported;
 + (BOOL)isNativeLidarDepthSupported;
 

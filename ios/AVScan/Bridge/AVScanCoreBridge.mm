@@ -134,9 +134,12 @@ struct IosExtraLidarRuntime {
     avscan::core::RgbFrame _latestVisualRgb;
     avscan::core::RgbFrame _latestSecondaryRgb;
     avscan::sensors::DepthFrame _latestIosDepthFrame;
+    avscan::slam::ExternalPosePrior _latestArkitVioPrior;
+    std::vector<avscan::core::LidarPointXYZIRT> _latestArkitSparseBodyPts;
     bool _hasNewVisualRgb;
     bool _hasNewSecondaryRgb;
     bool _hasNewIosDepth;
+    bool _appliedIosDepthRigFallback;
     std::atomic<double> _lastLidarArrivalSec;
     std::atomic<bool> _usingVisualOnlyMode;
     std::atomic<bool> _usingMultiLidarAgnostic;
@@ -754,6 +757,24 @@ struct IosExtraLidarRuntime {
         std::lock_guard<std::mutex> vlock(strongSelf->_visualQueueMutex);
         strongSelf->_latestIosDepthFrame = depthFrame;
         strongSelf->_hasNewIosDepth = true;
+    }];
+
+    // Native Apple ARKit 6-DoF VIO Sensor Hub callback (FLU pose prior + non-LiDAR sparse features & planes)
+    // Strictly a hardware sensor feed into our proprietary avslam_core estimator!
+    [_cameraManager setArkitVioCallback:[weakSelf](double timestampSec,
+                                                   const avscan::math::SE3d &T_world_body_flu,
+                                                   bool highConfidence,
+                                                   const std::vector<avscan::core::LidarPointXYZIRT> &sparseBodyPts) {
+        AVScanCoreBridge *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        std::lock_guard<std::mutex> vlock(strongSelf->_visualQueueMutex);
+        strongSelf->_latestArkitVioPrior.timestamp_sec = timestampSec;
+        strongSelf->_latestArkitVioPrior.T_world_body = T_world_body_flu;
+        strongSelf->_latestArkitVioPrior.valid = true;
+        strongSelf->_latestArkitVioPrior.high_confidence = highConfidence;
+        if (!sparseBodyPts.empty()) {
+            strongSelf->_latestArkitSparseBodyPts = sparseBodyPts;
+        }
     }];
 }
 
@@ -1880,13 +1901,17 @@ struct IosExtraLidarRuntime {
     NSArray<NSDictionary<NSString *, id> *> *allCams = [_cameraManager discoverAllCameras];
     const bool allowExt = avscan::licensing::LicenseManager::instance().currentEntitlements().external_sensors;
     if (!preserveDisabled) {
-        _lidarEnabled = YES;
+        const auto pkt = [self currentPacketStats];
+        const bool externalLidarLive = allowExt && (pkt.msop_packets_valid > 0 || _secLidarFrameCount.load() > 0);
+        _lidarEnabled = externalLidarLive ? YES : NO;
         _primaryCameraEnabled = YES;
         _depthEnabled = YES;
         _imuEnabled = YES;
         _gnssRtkEnabled = YES;
         [_enabledCameraSet removeAllObjects];
-        // Enable Built-in Rear + every connected external USB-C camera (if licensed), or Front+Rear
+        // Enable Built-in Rear + any connected external USB-C camera (if licensed).
+        // When using native iPhone/iPad sensors without external Airy, keep Built-in Rear exclusive
+        // so ARKit + Apple Native dToF LiDAR Depth + 6-DoF VIO run at full 60Hz (MultiCam disables ARKit!).
         for (NSDictionary *c in allCams) {
             NSString *nm = c[@"name"];
             BOOL isExt = [c[@"isExternal"] boolValue];
@@ -1896,7 +1921,7 @@ struct IosExtraLidarRuntime {
                 [_enabledCameraSet addObject:nm];
             }
         }
-        if (_enabledCameraSet.count == 1 && [CameraCaptureManager isDualFrontRearSupported]) {
+        if (externalLidarLive && _enabledCameraSet.count == 1 && [CameraCaptureManager isDualFrontRearSupported]) {
             [_enabledCameraSet addObject:@"Built-in Front"];
         }
         if (_enabledCameraSet.count == 0) {
@@ -2069,11 +2094,14 @@ struct IosExtraLidarRuntime {
             std::lock_guard<std::mutex> vlock(_visualQueueMutex);
             _hostImuBuffer.clear();
             _extraCameraLatest.clear();
+            _latestArkitVioPrior = avscan::slam::ExternalPosePrior{};
+            _latestArkitSparseBodyPts.clear();
             _hasNewVisualRgb = false;
             _hasNewSecondaryRgb = false;
             _hasNewIosDepth = false;
             _hasNewGnssFix = false;
         }
+        _appliedIosDepthRigFallback = false;
         {
             std::lock_guard<std::mutex> slk(_secLidarMutex);
             _promotedPrimaryLidarId.clear();
@@ -2087,12 +2115,25 @@ struct IosExtraLidarRuntime {
             (_activeProjectId ?: @"PROJECT_001").UTF8String,
             (_activeScanName ?: @"Scan 01").UTF8String);
 
-        _slamEngine.setFactoryCalibration(_factoryCalib);
-        _slamEngine.setVisualFusionEnabled(enableVisual ? true : false);
-        _slamEngine.setExtrinsicCalibration(_calibProfile);
-        _agnosticEngine.coreEngine().setFactoryCalibration(_factoryCalib);
-        _agnosticEngine.coreEngine().setVisualFusionEnabled(enableVisual ? true : false);
-        _agnosticEngine.setExtrinsicCalibration(_calibProfile);
+        if (anyLidarOn) {
+            _slamEngine.setFactoryCalibration(_factoryCalib);
+            _slamEngine.setVisualFusionEnabled(enableVisual ? true : false);
+            _slamEngine.setExtrinsicCalibration(_calibProfile);
+            _agnosticEngine.coreEngine().setFactoryCalibration(_factoryCalib);
+            _agnosticEngine.coreEngine().setVisualFusionEnabled(enableVisual ? true : false);
+            _agnosticEngine.setExtrinsicCalibration(_calibProfile);
+        } else {
+            // Native iOS Apple LiDAR / ARKit VIO / Monocular mode:
+            // NEVER apply Airy's 45°/90° T_imu_lidar or ScanAR camera extrinsics to native iOS depth/RGB!
+            auto rgbdRig = avscan::sensors::GenericSensorRigConfig::presetAppleArkitDepth();
+            rgbdRig.T_imu_lidar = avscan::math::SE3d::Identity();
+            _agnosticEngine.setSensorRigConfig(rgbdRig);
+            auto depthExt = _calibProfile;
+            depthExt.verified = false;
+            _agnosticEngine.setExtrinsicCalibration(depthExt);
+            _agnosticEngine.coreEngine().setVisualFusionEnabled(false);
+            _appliedIosDepthRigFallback = true;
+        }
         _synchronizer.setCalibratedCameraTimeOffset(_calibProfile.camera_time_offset_sec);
     }
     _resourceController.setOperatingMode(avscan::core::OperatingMode::MAPPING_DENSE);
@@ -2309,6 +2350,15 @@ struct IosExtraLidarRuntime {
                             agBundle.depth_frame = _latestIosDepthFrame;
                             _hasNewIosDepth = false;
                         }
+                        // Attach ARKit 6-DoF VIO sensor prior + non-LiDAR sparse features/planes when not forced pure-Mono
+                        // and at least Depth or IMU is enabled (so disabling both lets you test pure RGB PnP SLAM too!)
+                        if (_primaryGeometryMode != 3 && (_depthEnabled || _imuEnabled) && _latestArkitVioPrior.valid) {
+                            agBundle.external_vio_pose = _latestArkitVioPrior;
+                            if (!hasDepth && !_latestArkitSparseBodyPts.empty()) {
+                                agBundle.auxiliary_sparse_points_body = std::move(_latestArkitSparseBodyPts);
+                                _latestArkitSparseBodyPts.clear();
+                            }
+                        }
                         if (_imuEnabled && !_hostImuBuffer.empty()) {
                             agBundle.imu_measurements = std::move(_hostImuBuffer);
                             _hostImuBuffer.clear();
@@ -2326,6 +2376,16 @@ struct IosExtraLidarRuntime {
                     avscan::core::LidarFrame worldFrame;
                     avscan::slam::EstimatorMetrics metrics;
                     std::lock_guard<std::mutex> lock(_stateMutex);
+                    if (!_appliedIosDepthRigFallback) {
+                        auto rgbdRig = avscan::sensors::GenericSensorRigConfig::presetAppleArkitDepth();
+                        rgbdRig.T_imu_lidar = avscan::math::SE3d::Identity();
+                        _agnosticEngine.setSensorRigConfig(rgbdRig);
+                        auto depthExt = _calibProfile;
+                        depthExt.verified = false;
+                        _agnosticEngine.setExtrinsicCalibration(depthExt);
+                        _appliedIosDepthRigFallback = true;
+                    }
+                    agBundle.sequence_id = ++_visualFrameCount;
                     if (_agnosticEngine.processUniversalBundle(agBundle, deskewedBody, worldFrame, metrics)) {
                         auto state = _agnosticEngine.getCurrentState();
                         if (_hasPrevOdomPos) {
@@ -2340,9 +2400,8 @@ struct IosExtraLidarRuntime {
                         _latestQuality = _qualityMonitor.evaluateFrameQuality(state, metrics, _unclosedTrajectoryDistM);
                         mergePointsIntoLiveCloud(worldFrame.points, 1, _cachedGlobalCloud, _liveDisplayVoxelIndex);
 
-                        ++_visualFrameCount;
                         const double kfDist = _hasVisualKeyframePos ? (state.T_world_body.t - _lastVisualKeyframePos).norm() : 10.0;
-                        if (kfDist >= 0.35 || (_visualFrameCount % 15 == 0)) {
+                        if (!deskewedBody.points.empty() && (kfDist >= 0.35 || metrics.keyframe_emitted || (_visualFrameCount % 15 == 0))) {
                             avscan::core::KeyframeSubmap submap;
                             submap.keyframe_id = _nextKeyframeId++;
                             submap.timestamp_sec = agBundle.timestamp_sec;
@@ -2350,6 +2409,7 @@ struct IosExtraLidarRuntime {
                             submap.local_points = deskewedBody.points;
                             _projectStore.appendKeyframeToWal(submap);
                             _poseGraph.addKeyframeSubmap(submap);
+                            _keyframeTraveledDist[submap.keyframe_id] = _totalTraveledDistM;
                             // Evict older submap point vectors from RAM (disk WAL retains full density for Save & Refine)
                             auto &vsms = _poseGraph.getMutableSubmaps();
                             if (vsms.size() > 8) {
@@ -2361,6 +2421,76 @@ struct IosExtraLidarRuntime {
                             }
                             _lastVisualKeyframePos = state.T_world_body.t;
                             _hasVisualKeyframePos = true;
+
+                            // Proprietary ScanContext + Planar GICP Loop Closure + 6-DOF Pose Graph Optimization
+                            // on Apple LiDAR / iOS standalone keyframes (closes multi-room drift that raw ARKit / Polycam cannot!)
+                            if (submap.local_points.size() >= 300) {
+                                auto scDesc = avscan::backend::ScanContextDatabase::computeDescriptor(
+                                    submap.keyframe_id, submap.timestamp_sec, submap.local_points,
+                                    agBundle.rgb_frame, state.T_world_body.so3);
+                                auto loopCand = _scDatabase.detectLoopClosure(scDesc);
+                                _scDatabase.addKeyframeDescriptor(scDesc);
+
+                                const bool cooldownOk = (_lastLoopKeyframeId == 0) ||
+                                                        ((submap.keyframe_id > _lastLoopKeyframeId) &&
+                                                         ((submap.keyframe_id - _lastLoopKeyframeId) >= 10));
+                                if (loopCand.valid && cooldownOk) {
+                                    for (auto &targetSm : _poseGraph.getMutableSubmaps()) {
+                                        if (targetSm.keyframe_id == loopCand.match_keyframe_id) {
+                                            const uint64_t kfGap = (submap.keyframe_id > targetSm.keyframe_id)
+                                                                       ? (submap.keyframe_id - targetSm.keyframe_id)
+                                                                       : 0;
+                                            auto distIt = _keyframeTraveledDist.find(targetSm.keyframe_id);
+                                            const double traveledGapM = (distIt != _keyframeTraveledDist.end())
+                                                                            ? (_totalTraveledDistM - distIt->second)
+                                                                            : 0.0;
+                                            const double spatialDistM = (submap.T_world_keyframe.t - targetSm.T_world_keyframe.t).norm();
+                                            if (kfGap >= 20 && traveledGapM >= 5.0 && spatialDistM < 4.0) {
+                                                if (targetSm.local_points.empty()) {
+                                                    _projectStore.loadSubmapFromDisk(targetSm);
+                                                }
+                                                const avscan::math::SE3d initGuess =
+                                                    targetSm.T_world_keyframe.inverse() * submap.T_world_keyframe;
+                                                auto ver = _gicpVerifier.verifyLoopConstraint(
+                                                    submap.local_points, targetSm.local_points, initGuess);
+                                                if (ver.verified) {
+                                                    const avscan::math::SE3d delta = initGuess.inverse() * ver.T_target_source;
+                                                    const double deltaRotDeg = delta.so3.log().norm() * (180.0 / 3.14159265358979323846);
+                                                    const double deltaTransM = delta.t.norm();
+                                                    if (deltaRotDeg < 15.0 && deltaTransM < 1.2 &&
+                                                        ver.fitness_rmse_m <= 0.06 && ver.inlier_overlap_ratio >= 0.50) {
+                                                        _poseGraph.addVerifiedLoopFactor(
+                                                            targetSm.keyframe_id,
+                                                            submap.keyframe_id,
+                                                            ver.T_target_source,
+                                                            ver.information_diagonal,
+                                                            true);
+                                                        _poseGraph.optimizeGlobalPoseGraph(8);
+                                                        _lastLoopKeyframeId = submap.keyframe_id;
+                                                        _unclosedTrajectoryDistM = 0.0;
+                                                        _cachedGlobalCloud = _poseGraph.buildGloballyConsistentPointCloud(2, kLiveDisplayVoxelM);
+                                                        rebuildLiveVoxelIndex(_cachedGlobalCloud, _liveDisplayVoxelIndex);
+                                                    }
+                                                }
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                // Collaborative SLAM (C-SLAM) broadcasting for iPhone/iPad native scans too!
+                                if (_isCslamEnabled && _cslamEngine) {
+                                    _cslamEngine->addLocalKeyframe(submap, scDesc);
+                                    auto kfPkt = _cslamEngine->serializeKeyframeSync(submap, scDesc, 1200);
+                                    if (_cslamLanTransport && _cslamLanTransport->isRunning()) {
+                                        _cslamLanTransport->broadcastTcpPacket(kfPkt);
+                                    }
+                                    if (_multipeerTransport && _multipeerTransport.isRunning) {
+                                        [_multipeerTransport broadcastData:kfPkt reliable:YES];
+                                    }
+                                }
+                            }
+
                             _latestFloorPlan = avscan::quality::QualityMonitor::generateLiveFloorPlan(
                                 _cachedGlobalCloud, _poseGraph.getSubmaps(), _poseGraph.getFactors(), 0.10);
                         }
