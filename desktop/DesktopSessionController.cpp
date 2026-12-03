@@ -239,6 +239,19 @@ DesktopSessionController::DesktopSessionController() {
     setupCallbacks();
     licensing::LicenseManager::instance().initialize(projectsRootDir());
 
+    // Pre-register LiDAR #2 slot (disabled by default) for instant 1-click Dual-LiDAR or LiDAR-2-alone parity with iOS!
+    {
+        ExtraLidarSourceConfig lid2;
+        lid2.id = "lidar_2";
+        lid2.enabled = false;
+        lid2.sensor_ip = "192.168.1.201";
+        lid2.msop_port = 6700;
+        lid2.difop_port = 7889;
+        lid2.imu_port = 6689;
+        lid2.auto_calibrate_extrinsic = true;
+        extra_lidar_configs_.push_back(lid2);
+    }
+
     // Default to ScanAR Orbbec Gemini 336L + Airy profile on Desktop if available
     const auto& profiles = core::DeviceProfileRegistry::instance().allProfiles();
     bool set_scanar = false;
@@ -286,7 +299,15 @@ void DesktopSessionController::refreshCachedSensorLists() {
                         "Inertial Sense uINS-3 / IMX-5 Dual RTK IMU (Auto Serial)",
                         120, true});
     }
-    imus.push_back({"airy_imu", "RoboSense Airy 200Hz IMU (Ethernet)", 100, true});
+    imus.push_back({"airy_imu", "RoboSense Airy #1 (Primary) 200Hz IMU (Ethernet)", 100, true});
+    {
+        std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
+        for (const auto& el : extra_lidar_configs_) {
+            imus.push_back({el.id + "_imu",
+                            "RoboSense Airy (" + el.id + " @ " + el.sensor_ip + ") 200Hz IMU",
+                            98, true});
+        }
+    }
     auto host_imus = host_imu_.enumerateAvailableImus();
     imus.insert(imus.end(), host_imus.begin(), host_imus.end());
     std::sort(imus.begin(), imus.end(), [](const DetectedImuInfo& a, const DetectedImuInfo& b) {
@@ -299,6 +320,7 @@ void DesktopSessionController::refreshCachedSensorLists() {
     bool has_viture_stereo = host_imu_.hasVitureStereoDepth();
     for (const auto& imu : host_imus) {
         if (imu.id == "orbbec_336l_imu") has_orbbec = true;
+        if (imu.id == "viture_xr_imu") has_viture_stereo = true;
     }
     for (const auto& d : hw_manager_.detectedDevices()) {
         if (!d.matched_registry) continue;
@@ -307,7 +329,7 @@ void DesktopSessionController::refreshCachedSensorLists() {
             has_orbbec = true;
         }
         if (d.registry_entry.device_id.find("viture") != std::string::npos ||
-            d.fingerprint.vid_pid == "35CA:1104" || d.fingerprint.vid_pid == "35CA:1101") {
+            d.fingerprint.vid_pid.rfind("35CA:", 0) == 0) {
             has_viture_stereo = true;
         }
     }
@@ -334,11 +356,145 @@ DesktopSessionController::~DesktopSessionController() {
     stopScanning();
 }
 
+bool DesktopSessionController::isImuIdAllowed(const std::string& imu_id) const {
+    if (sensor_toggles_.imu_mode == SensorSelectionMode::DISABLED_NONE) return false;
+    if (sensor_toggles_.imu_mode == SensorSelectionMode::AUTO) return true;
+    if (!sensor_toggles_.enabled_imu_ids.empty()) {
+        return std::find(sensor_toggles_.enabled_imu_ids.begin(),
+                         sensor_toggles_.enabled_imu_ids.end(),
+                         imu_id) != sensor_toggles_.enabled_imu_ids.end();
+    }
+    return sensor_toggles_.imu_source_id == imu_id;
+}
+
+bool DesktopSessionController::isDepthIdAllowed(const std::string& depth_id) const {
+    if (sensor_toggles_.depth_mode == SensorSelectionMode::DISABLED_NONE) return false;
+    if (sensor_toggles_.depth_mode == SensorSelectionMode::AUTO) return true;
+    if (!sensor_toggles_.enabled_depth_ids.empty()) {
+        return std::find(sensor_toggles_.enabled_depth_ids.begin(),
+                         sensor_toggles_.enabled_depth_ids.end(),
+                         depth_id) != sensor_toggles_.enabled_depth_ids.end();
+    }
+    return sensor_toggles_.depth_source_id == depth_id;
+}
+
+void DesktopSessionController::handleExtraLidarFrame(const std::string& lid_id, const core::LidarFrame& frame) {
+    const double now = steadyNowSec();
+    bool promote_now = false;
+    core::AiryFactoryCalibration promoted_cal{};
+    bool apply_promoted_cal = false;
+
+    {
+        std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+        auto& rt = extra_lidar_runtime_[lid_id];
+        rt.latest_frame = frame;
+        rt.latest_host_time_sec = now;
+        rt.frame_count++;
+        extra_lidar_latest_[lid_id] = frame;
+
+        const bool primary_absent =
+            (!primary_lidar_enabled_run_) ||
+            (last_primary_lidar_arrival_sec_ <= 0.0 && (now - scan_start_sec_) > 1.2);
+        if (primary_absent && promoted_primary_lidar_id_.empty()) {
+            promoted_primary_lidar_id_ = lid_id;
+            if (rt.has_factory_calib) {
+                promoted_cal = rt.factory_calib;
+                apply_promoted_cal = true;
+            }
+        }
+        promote_now = (promoted_primary_lidar_id_ == lid_id);
+    }
+
+    if (apply_promoted_cal) {
+        std::lock_guard<std::mutex> slk(state_mutex_);
+        factory_calib_ = promoted_cal;
+        agnostic_engine_.coreEngine().setFactoryCalibration(promoted_cal);
+    }
+
+    if (promote_now) {
+        last_lidar_arrival_sec_ = now;
+        if (!is_terrestrial_active_.load()) {
+            synchronizer_.pushLidarFrame(frame, now);
+        } else if (station_manager_) {
+            station_manager_->pushLidarFrame(frame);
+        }
+        std::lock_guard<std::mutex> slk(state_mutex_);
+        if (!is_scanning_.load() && !is_terrestrial_active_.load()) {
+            live_preview_cloud_ = frame.points;
+        }
+    }
+}
+
+void DesktopSessionController::handleExtraLidarImu(const std::string& lid_id, const core::ImuMeasurement& imu) {
+    bool is_promoted = false;
+    {
+        std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+        auto& rt = extra_lidar_runtime_[lid_id];
+        const double an = imu.accel_mps2.norm();
+        if (an > 5.0 && an < 16.0) {
+            if (!rt.has_gravity) {
+                rt.gravity_ema = imu.accel_mps2;
+                rt.has_gravity = true;
+            } else {
+                rt.gravity_ema = rt.gravity_ema * 0.92 + imu.accel_mps2 * 0.08;
+            }
+        }
+        is_promoted = (promoted_primary_lidar_id_ == lid_id);
+    }
+
+    if (sensor_toggles_.imu_mode == SensorSelectionMode::DISABLED_NONE) return;
+    const std::string imu_id = lid_id + "_imu";
+    const bool explicitly_selected =
+        (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC && isImuIdAllowed(imu_id));
+    const bool auto_promoted_ok =
+        (sensor_toggles_.imu_mode == SensorSelectionMode::AUTO && is_promoted && !inertial_sense_.isStreamingLive());
+    if (!explicitly_selected && !auto_promoted_ok) return;
+
+    const double now = steadyNowSec();
+    if (!is_terrestrial_active_.load()) {
+        synchronizer_.pushImu(imu, now);
+    } else if (station_manager_) {
+        station_manager_->pushImuMeasurement(imu);
+    }
+}
+
+void DesktopSessionController::handleExtraLidarDifop(const std::string& lid_id, const core::AiryFactoryCalibration& calib) {
+    bool is_promoted = false;
+    {
+        std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+        auto& rt = extra_lidar_runtime_[lid_id];
+        rt.factory_calib = calib;
+        rt.has_factory_calib = calib.valid;
+        is_promoted = (promoted_primary_lidar_id_ == lid_id);
+    }
+    if (is_promoted) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        const double dRotDeg =
+            (factory_calib_.T_imu_lidar.so3.inverse() * calib.T_imu_lidar.so3).log().norm() * math::kRadToDeg;
+        factory_calib_ = calib;
+        agnostic_engine_.coreEngine().setFactoryCalibration(calib);
+        if (dRotDeg > 5.0 && is_scanning_.load() && pose_graph_.getSubmaps().size() <= 5) {
+            pose_graph_.clear();
+            sc_db_.clear();
+            cached_global_cloud_.clear();
+            live_voxel_index_.clear();
+            live_voxel_hits_.clear();
+            keyframe_traveled_dist_.clear();
+            next_keyframe_id_ = 1;
+            total_traveled_dist_m_ = 0.0;
+            unclosed_dist_m_ = 0.0;
+            has_prev_odom_pos_ = false;
+        }
+    }
+}
+
 void DesktopSessionController::setupCallbacks() {
     udp_receiver_->setCallbacks(
         [this](const core::LidarFrame& frame) {
+            if (!primary_lidar_enabled_run_ && is_scanning_.load()) return;
             double now = steadyNowSec();
             last_lidar_arrival_sec_ = now;
+            last_primary_lidar_arrival_sec_ = now;
             if (!is_terrestrial_active_.load()) {
                 synchronizer_.pushLidarFrame(frame, now);
             } else if (station_manager_) {
@@ -350,11 +506,8 @@ void DesktopSessionController::setupCallbacks() {
             }
         },
         [this](const core::ImuMeasurement& imu) {
-            if (sensor_toggles_.imu_mode == SensorSelectionMode::DISABLED_NONE) return;
-            if (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
-                sensor_toggles_.imu_source_id != "airy_imu") {
-                return;
-            }
+            if (!primary_lidar_enabled_run_ && is_scanning_.load()) return;
+            if (!isImuIdAllowed("airy_imu")) return;
             // In AUTO mode, yield to higher-priority Inertial Sense uINS-3/IMX-5 (Prio 120) if live!
             if (sensor_toggles_.imu_mode == SensorSelectionMode::AUTO &&
                 inertial_sense_.isStreamingLive()) {
@@ -368,6 +521,7 @@ void DesktopSessionController::setupCallbacks() {
             }
         },
         [this](const core::AiryFactoryCalibration& calib) {
+            if (!primary_lidar_enabled_run_ && is_scanning_.load()) return;
             std::lock_guard<std::mutex> lock(state_mutex_);
             const double dRotDeg =
                 (factory_calib_.T_imu_lidar.so3.inverse() * calib.T_imu_lidar.so3).log().norm() * math::kRadToDeg;
@@ -400,11 +554,7 @@ void DesktopSessionController::setupCallbacks() {
     });
 
     depth_capture_.setDepthCallback([this](const sensors::DepthFrame& df) {
-        if (sensor_toggles_.depth_mode == SensorSelectionMode::DISABLED_NONE) return;
-        if (sensor_toggles_.depth_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
-            sensor_toggles_.depth_source_id == "viture_carina_stereo_depth") {
-            return;
-        }
+        if (!isDepthIdAllowed("orbbec_336l_depth")) return;
         if (!is_terrestrial_active_.load()) {
             std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
             last_depth_arrival_sec_ = steadyNowSec();
@@ -414,12 +564,8 @@ void DesktopSessionController::setupCallbacks() {
     });
 
     host_imu_.setVioDepthCallback([this](const sensors::DepthFrame& df, const CarinaVioPose& vp) {
-        if (sensor_toggles_.depth_mode == SensorSelectionMode::DISABLED_NONE) return;
+        if (!isDepthIdAllowed("viture_carina_stereo_depth")) return;
         if (sensor_toggles_.primary_geometry == PrimaryGeometrySensorMode::FORCE_MONOCULAR) return;
-        if (sensor_toggles_.depth_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
-            sensor_toggles_.depth_source_id != "viture_carina_stereo_depth") {
-            return;
-        }
         // In AUTO mode, yield to dedicated Orbbec 336L hardware depth if streaming live
         if (sensor_toggles_.depth_mode == SensorSelectionMode::AUTO &&
             depth_capture_.framesDelivered() > 0) {
@@ -429,11 +575,12 @@ void DesktopSessionController::setupCallbacks() {
             const double now_s = steadyNowSec();
             std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
             last_depth_arrival_sec_ = now_s;
-            if (vp.valid) {
+            // Respect IMU=OFF: only use Carina IMU-driven 6-DoF VIO when IMU is NOT disabled!
+            const bool allow_carina_vio = (sensor_toggles_.imu_mode != SensorSelectionMode::DISABLED_NONE);
+            if (allow_carina_vio && vp.valid) {
                 vio_depth_queue_.push_back({df, vp});
                 while (vio_depth_queue_.size() > 4) vio_depth_queue_.pop_front();
-            } else if ((now_s - scan_start_sec_) > 3.0) {
-                // Only fall back to ICP depth if Carina 6-DoF VIO failed to initialize after 3 seconds
+            } else if (!allow_carina_vio || (now_s - scan_start_sec_) > 3.0) {
                 standalone_depth_queue_.push_back(df);
                 while (standalone_depth_queue_.size() > 4) standalone_depth_queue_.pop_front();
             }
@@ -443,7 +590,8 @@ void DesktopSessionController::setupCallbacks() {
     host_imu_.setImuCallback([this](const core::ImuMeasurement& imu) {
         if (sensor_toggles_.imu_mode == SensorSelectionMode::DISABLED_NONE) return;
         if (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
-            (sensor_toggles_.imu_source_id == "airy_imu" || sensor_toggles_.imu_source_id == "inertial_sense_imu")) {
+            !isImuIdAllowed("viture_xr_imu") && !isImuIdAllowed("orbbec_336l_imu") &&
+            !isImuIdAllowed("host_sensor_imu") && !isImuIdAllowed("linux_iio_imu")) {
             return;
         }
         // In AUTO mode, yield to higher-priority Inertial Sense (Prio 120) if live!
@@ -455,9 +603,9 @@ void DesktopSessionController::setupCallbacks() {
             std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
             standalone_imu_queue_.push_back(imu);
             while (standalone_imu_queue_.size() > 120) standalone_imu_queue_.pop_front();
-            // If user explicitly chose Orbbec/Host IMU while LiDAR is running, also feed synchronizer
+            // If user explicitly chose Orbbec/VITURE/Host IMU while LiDAR is running, also feed synchronizer
             if (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
-                sensor_toggles_.imu_source_id != "airy_imu") {
+                !isImuIdAllowed("airy_imu")) {
                 synchronizer_.pushImu(imu, steadyNowSec());
             }
         }
@@ -466,11 +614,7 @@ void DesktopSessionController::setupCallbacks() {
     // Priority-1 (120) Inertial Sense uINS-3 RUG-3 / IMX-5 Dual RTK IMU + NMEA RTK callback
     inertial_sense_.setCallbacks(
         [this](const core::ImuMeasurement& imu) {
-            if (sensor_toggles_.imu_mode == SensorSelectionMode::DISABLED_NONE) return;
-            if (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
-                sensor_toggles_.imu_source_id != "inertial_sense_imu") {
-                return;
-            }
+            if (!isImuIdAllowed("inertial_sense_imu")) return;
             double now = steadyNowSec();
             if (!is_terrestrial_active_.load()) {
                 synchronizer_.pushImu(imu, now);
@@ -677,11 +821,143 @@ void DesktopSessionController::setRgbSelection(SensorSelectionMode mode, const s
 void DesktopSessionController::setDepthSelection(SensorSelectionMode mode, const std::string& depth_id) {
     sensor_toggles_.depth_mode = mode;
     sensor_toggles_.depth_source_id = (mode == SensorSelectionMode::ENABLED_SPECIFIC) ? depth_id : "";
+    sensor_toggles_.enabled_depth_ids.clear();
+    if (mode == SensorSelectionMode::ENABLED_SPECIFIC && !depth_id.empty()) {
+        sensor_toggles_.enabled_depth_ids.push_back(depth_id);
+    }
 }
 
 void DesktopSessionController::setImuSelection(SensorSelectionMode mode, const std::string& imu_id) {
     sensor_toggles_.imu_mode = mode;
     sensor_toggles_.imu_source_id = (mode == SensorSelectionMode::ENABLED_SPECIFIC) ? imu_id : "";
+    sensor_toggles_.enabled_imu_ids.clear();
+    if (mode == SensorSelectionMode::ENABLED_SPECIFIC && !imu_id.empty()) {
+        sensor_toggles_.enabled_imu_ids.push_back(imu_id);
+    }
+}
+
+bool DesktopSessionController::isCameraSelected(const std::string& cam_name) const {
+    if (sensor_toggles_.rgb_mode == SensorSelectionMode::DISABLED_NONE) return false;
+    if (sensor_toggles_.rgb_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
+        sensor_toggles_.rgb_device_name == cam_name) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+    for (const auto& c : extra_camera_configs_) {
+        if (c.enabled && c.camera_name == cam_name) return true;
+    }
+    return false;
+}
+
+void DesktopSessionController::setCameraSelected(const std::string& cam_name, bool enabled) {
+    if (cam_name.empty()) return;
+    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+    if (enabled) {
+        if (sensor_toggles_.rgb_mode != SensorSelectionMode::ENABLED_SPECIFIC ||
+            sensor_toggles_.rgb_device_name.empty()) {
+            sensor_toggles_.rgb_mode = SensorSelectionMode::ENABLED_SPECIFIC;
+            sensor_toggles_.rgb_device_name = cam_name;
+            camera_.setExactCameraNameOverride(cam_name);
+        } else if (sensor_toggles_.rgb_device_name != cam_name) {
+            bool found = false;
+            for (auto& c : extra_camera_configs_) {
+                if (c.camera_name == cam_name) { c.enabled = true; found = true; break; }
+            }
+            if (!found) {
+                ExtraCameraSourceConfig cfg;
+                cfg.id = "cam_" + std::to_string(extra_camera_configs_.size() + 2);
+                cfg.enabled = true;
+                cfg.camera_name = cam_name;
+                extra_camera_configs_.push_back(cfg);
+            }
+        }
+    } else {
+        // Remove from extras if present
+        extra_camera_configs_.erase(
+            std::remove_if(extra_camera_configs_.begin(), extra_camera_configs_.end(),
+                           [&](const ExtraCameraSourceConfig& c) { return c.camera_name == cam_name; }),
+            extra_camera_configs_.end());
+        if (sensor_toggles_.rgb_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
+            sensor_toggles_.rgb_device_name == cam_name) {
+            if (!extra_camera_configs_.empty()) {
+                sensor_toggles_.rgb_device_name = extra_camera_configs_.front().camera_name;
+                camera_.setExactCameraNameOverride(sensor_toggles_.rgb_device_name);
+                extra_camera_configs_.erase(extra_camera_configs_.begin());
+            } else {
+                sensor_toggles_.rgb_mode = SensorSelectionMode::DISABLED_NONE;
+                sensor_toggles_.rgb_device_name.clear();
+                camera_.setExactCameraNameOverride("");
+            }
+        }
+    }
+}
+
+bool DesktopSessionController::isDepthSourceSelected(const std::string& depth_id) const {
+    if (sensor_toggles_.depth_mode != SensorSelectionMode::ENABLED_SPECIFIC) return false;
+    return isDepthIdAllowed(depth_id);
+}
+
+void DesktopSessionController::setDepthSourceSelected(const std::string& depth_id, bool enabled) {
+    auto& ids = sensor_toggles_.enabled_depth_ids;
+    if (sensor_toggles_.depth_mode != SensorSelectionMode::ENABLED_SPECIFIC) {
+        ids.clear();
+    }
+    auto it = std::find(ids.begin(), ids.end(), depth_id);
+    if (enabled) {
+        if (it == ids.end()) ids.push_back(depth_id);
+        sensor_toggles_.depth_mode = SensorSelectionMode::ENABLED_SPECIFIC;
+        sensor_toggles_.depth_source_id = ids.front();
+    } else {
+        if (it != ids.end()) ids.erase(it);
+        if (ids.empty()) {
+            sensor_toggles_.depth_mode = SensorSelectionMode::DISABLED_NONE;
+            sensor_toggles_.depth_source_id.clear();
+        } else {
+            sensor_toggles_.depth_mode = SensorSelectionMode::ENABLED_SPECIFIC;
+            sensor_toggles_.depth_source_id = ids.front();
+        }
+    }
+}
+
+bool DesktopSessionController::isImuSourceSelected(const std::string& imu_id) const {
+    if (sensor_toggles_.imu_mode != SensorSelectionMode::ENABLED_SPECIFIC) return false;
+    return isImuIdAllowed(imu_id);
+}
+
+void DesktopSessionController::setImuSourceSelected(const std::string& imu_id, bool enabled) {
+    auto& ids = sensor_toggles_.enabled_imu_ids;
+    if (sensor_toggles_.imu_mode != SensorSelectionMode::ENABLED_SPECIFIC) {
+        ids.clear();
+    }
+    auto it = std::find(ids.begin(), ids.end(), imu_id);
+    if (enabled) {
+        if (it == ids.end()) ids.push_back(imu_id);
+        sensor_toggles_.imu_mode = SensorSelectionMode::ENABLED_SPECIFIC;
+        sensor_toggles_.imu_source_id = ids.front();
+    } else {
+        if (it != ids.end()) ids.erase(it);
+        if (ids.empty()) {
+            sensor_toggles_.imu_mode = SensorSelectionMode::DISABLED_NONE;
+            sensor_toggles_.imu_source_id.clear();
+        } else {
+            sensor_toggles_.imu_mode = SensorSelectionMode::ENABLED_SPECIFIC;
+            sensor_toggles_.imu_source_id = ids.front();
+        }
+    }
+}
+
+uint64_t DesktopSessionController::extraLidarFrameCount(const std::string& lidar_id) const {
+    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+    auto it = extra_lidar_runtime_.find(lidar_id);
+    return (it != extra_lidar_runtime_.end()) ? it->second.frame_count : 0;
+}
+
+std::string DesktopSessionController::activePrimaryLidarLabel() const {
+    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+    if (!promoted_primary_lidar_id_.empty()) {
+        return promoted_primary_lidar_id_ + " (Promoted Primary)";
+    }
+    return "lidar_1 (Primary " + net_config_.sensor_ip + ")";
 }
 
 std::vector<std::string> DesktopSessionController::availableCameraNames() const {
@@ -808,7 +1084,8 @@ std::string DesktopSessionController::activeDeviceProfileId() const {
 sensors::AiryNetworkConfig DesktopSessionController::currentNetworkConfig() const { return net_config_; }
 void DesktopSessionController::updateNetworkConfig(const sensors::AiryNetworkConfig& cfg) {
     net_config_ = cfg;
-    discovery_->setConfig(cfg);
+    if (discovery_) discovery_->setConfig(cfg);
+    if (udp_receiver_) udp_receiver_->updateConfig(cfg);
 }
 sensors::AiryDiscoveryReport DesktopSessionController::runAiryDiagnostics() { return discovery_->runDiagnostics(200, 200); }
 sensors::AiryPacketStats DesktopSessionController::currentPacketStats() const { return udp_receiver_->getPacketStats(); }
@@ -989,9 +1266,30 @@ bool DesktopSessionController::startScanning() {
         last_license_notice_.clear();
     }
 
-    bool use_lidar = (sensor_toggles_.lidar_mode != SensorSelectionMode::DISABLED_NONE) &&
-                     (sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_DEPTH) &&
-                     (sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_MONOCULAR);
+    bool primary_lidar_on = (sensor_toggles_.lidar_mode != SensorSelectionMode::DISABLED_NONE) &&
+                            (sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_DEPTH) &&
+                            (sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_MONOCULAR);
+    bool any_extra_lidar_on = false;
+    bool any_extra_sharing_primary_port = false;
+    std::vector<std::string> reserved_sec_ips;
+    {
+        std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
+        for (const auto& cfg : extra_lidar_configs_) {
+            if (!cfg.enabled) continue;
+            if (sensor_toggles_.primary_geometry == PrimaryGeometrySensorMode::FORCE_DEPTH ||
+                sensor_toggles_.primary_geometry == PrimaryGeometrySensorMode::FORCE_MONOCULAR) {
+                continue;
+            }
+            any_extra_lidar_on = true;
+            if (!cfg.sensor_ip.empty()) reserved_sec_ips.push_back(cfg.sensor_ip);
+            if (cfg.msop_port == net_config_.msop_port ||
+                cfg.difop_port == net_config_.difop_port ||
+                cfg.imu_port == net_config_.imu_port) {
+                any_extra_sharing_primary_port = true;
+            }
+        }
+    }
+    bool use_lidar = primary_lidar_on || any_extra_lidar_on;
     bool use_rgb   = (sensor_toggles_.rgb_mode != SensorSelectionMode::DISABLED_NONE);
     bool use_depth = (sensor_toggles_.depth_mode != SensorSelectionMode::DISABLED_NONE) &&
                      (sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_MONOCULAR);
@@ -1003,6 +1301,8 @@ bool DesktopSessionController::startScanning() {
             auto chk = licensing::LicenseManager::instance().checkSensorEntitlement(
                 licensing::SensorOrigin::EXTERNAL_AV, "RoboSense Airy LiDAR");
             use_lidar = false;
+            primary_lidar_on = false;
+            any_extra_lidar_on = false;
             std::lock_guard<std::mutex> lock(state_mutex_);
             last_license_notice_ = chk.upgrade_prompt;
         }
@@ -1039,20 +1339,23 @@ bool DesktopSessionController::startScanning() {
         }
     }
 
+    const bool want_orbbec_depth =
+        allow_ext && use_depth && isDepthIdAllowed("orbbec_336l_depth");
     const bool force_viture_depth =
         allow_ext && use_depth && (sensor_toggles_.depth_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
-                      sensor_toggles_.depth_source_id == "viture_carina_stereo_depth");
+                      isDepthIdAllowed("viture_carina_stereo_depth") && !want_orbbec_depth);
     const bool use_viture_stereo =
-        allow_ext && use_depth && (force_viture_depth ||
-                      (sensor_toggles_.depth_mode == SensorSelectionMode::AUTO && host_imu_.hasVitureStereoDepth()));
+        allow_ext && use_depth && (isDepthIdAllowed("viture_carina_stereo_depth") &&
+                      (sensor_toggles_.depth_mode == SensorSelectionMode::ENABLED_SPECIFIC ||
+                       host_imu_.hasVitureStereoDepth()));
     const bool use_inertial_sense = allow_ext && ((sensor_toggles_.imu_mode == SensorSelectionMode::AUTO) ||
                                     (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
-                                     sensor_toggles_.imu_source_id == "inertial_sense_imu") ||
+                                     isImuIdAllowed("inertial_sense_imu")) ||
                                     (sensor_toggles_.gnss_mode != SensorSelectionMode::DISABLED_NONE));
     const bool use_host_imu = (sensor_toggles_.imu_mode == SensorSelectionMode::AUTO) ||
                               (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
-                               sensor_toggles_.imu_source_id != "airy_imu" &&
-                               sensor_toggles_.imu_source_id != "inertial_sense_imu") ||
+                               (isImuIdAllowed("viture_xr_imu") || isImuIdAllowed("orbbec_336l_imu") ||
+                                isImuIdAllowed("host_sensor_imu") || isImuIdAllowed("linux_iio_imu"))) ||
                               use_viture_stereo;
 
     {
@@ -1123,70 +1426,130 @@ bool DesktopSessionController::startScanning() {
         standalone_imu_queue_.clear();
     }
 
-    if (use_lidar) {
-        fs::path raw_path = fs::path(active_scan_dir_) / (active_scan_id_ + "_raw.avraw");
-        udp_receiver_->startRawRecording(raw_path.string());
+    {
+        std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
+        primary_lidar_enabled_run_ = primary_lidar_on;
+        last_primary_lidar_arrival_sec_ = 0.0;
+        promoted_primary_lidar_id_.clear();
+        extra_lidar_runtime_.clear();
+        extra_lidar_latest_.clear();
+    }
+
+    if (primary_lidar_on || (allow_ext && (any_extra_sharing_primary_port || any_extra_lidar_on))) {
+        // Keep primary UDP receiver active when any LiDAR is on so even an extra Airy whose MSOP/DIFOP
+        // moved to 6700/7889 but whose IMU stayed on default port 6688 is automatically demuxed by IP!
+        udp_receiver_->setExpectedPrimaryIp(
+            primary_lidar_on ? net_config_.sensor_ip : std::string("__PRIMARY_DISABLED__"),
+            !primary_lidar_on);
+        udp_receiver_->setSecondaryReservedIps(reserved_sec_ips);
+        if (primary_lidar_on) {
+            fs::path raw_path = fs::path(active_scan_dir_) / (active_scan_id_ + "_raw.avraw");
+            udp_receiver_->startRawRecording(raw_path.string());
+        }
         udp_receiver_->start();
     }
     if (use_rgb) {
         camera_.start(30);
     }
-    if (use_depth && !force_viture_depth) {
+    if (want_orbbec_depth) {
         depth_capture_.start();
     }
     if (use_inertial_sense) {
         inertial_sense_.start();
     }
     if (use_host_imu) {
-        const std::string imu_pref =
-            (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC &&
-             sensor_toggles_.imu_source_id != "airy_imu" &&
-             sensor_toggles_.imu_source_id != "inertial_sense_imu")
-            ? sensor_toggles_.imu_source_id
-            : (use_viture_stereo ? std::string("viture_xr_imu") : std::string());
+        std::string imu_pref;
+        if (sensor_toggles_.imu_mode == SensorSelectionMode::ENABLED_SPECIFIC) {
+            if (isImuIdAllowed("viture_xr_imu")) imu_pref = "viture_xr_imu";
+            else if (isImuIdAllowed("orbbec_336l_imu")) imu_pref = "orbbec_336l_imu";
+            else if (isImuIdAllowed("host_sensor_imu")) imu_pref = "host_sensor_imu";
+            else if (isImuIdAllowed("linux_iio_imu")) imu_pref = "linux_iio_imu";
+            else if (use_viture_stereo) imu_pref = "viture_xr_imu";
+        } else if (use_viture_stereo) {
+            imu_pref = "viture_xr_imu";
+        }
         host_imu_.start(imu_pref);
     }
 
-    // Start any enabled auxiliary LiDARs (Multi-LiDAR fusion) and auxiliary RGB cameras (Multi-Camera 360 colorization)
+    // Start ALL enabled auxiliary LiDARs (works EVEN WHEN Primary LiDAR is OFF -> LiDAR #2 standalone!)
+    // and auxiliary RGB cameras (Multi-Camera 360 colorization)
     {
         std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
         extra_lidar_receivers_.clear();
-        extra_lidar_latest_.clear();
 
-        // Demux any additional Airy sensors sending on the primary UDP port (e.g. 6699) from distinct IPs
-        udp_receiver_->setSecondaryFrameCallback([this](const std::string& src_ip, const core::LidarFrame& f) {
-            std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+        auto resolveExtraIdForIp = [this](const std::string& src_ip) -> std::string {
+            // 1. Exact IP match across ANY port (handles Airy #2 with MSOP 6700/DIFOP 7889 + default IMU 6688!)
             for (const auto& cfg : extra_lidar_configs_) {
-                if (cfg.enabled && cfg.msop_port == net_config_.msop_port &&
-                    (cfg.sensor_ip.empty() || cfg.sensor_ip == src_ip)) {
-                    extra_lidar_latest_[cfg.id] = f;
-                    return;
+                if (cfg.enabled && !cfg.sensor_ip.empty() && cfg.sensor_ip == src_ip) {
+                    return cfg.id;
                 }
             }
-            // Also auto-store by IP so any auto-detected secondary Airy on port 6699 can be fused
-            extra_lidar_latest_[std::string("auto_") + src_ip] = f;
+            // 2. Wildcard IP slot sharing primary port or single enabled extra LiDAR fallback
+            for (const auto& cfg : extra_lidar_configs_) {
+                if (cfg.enabled && cfg.sensor_ip.empty() && cfg.msop_port == net_config_.msop_port) {
+                    return cfg.id;
+                }
+            }
+            if (!primary_lidar_enabled_run_) {
+                for (const auto& cfg : extra_lidar_configs_) {
+                    if (cfg.enabled) return cfg.id;
+                }
+            }
+            return std::string("auto_") + src_ip;
+        };
+
+        // Demux any additional Airy sensors sending on the primary UDP port (e.g. 6699) from distinct IPs
+        udp_receiver_->setSecondaryFrameCallback([this, resolveExtraIdForIp](const std::string& src_ip, const core::LidarFrame& f) {
+            std::string lid_id;
+            {
+                std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+                lid_id = resolveExtraIdForIp(src_ip);
+            }
+            handleExtraLidarFrame(lid_id, f);
+        });
+        udp_receiver_->setSecondaryImuCallback([this, resolveExtraIdForIp](const std::string& src_ip, const core::ImuMeasurement& imu) {
+            std::string lid_id;
+            {
+                std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+                lid_id = resolveExtraIdForIp(src_ip);
+            }
+            handleExtraLidarImu(lid_id, imu);
+        });
+        udp_receiver_->setSecondaryDifopCallback([this, resolveExtraIdForIp](const std::string& src_ip, const core::AiryFactoryCalibration& cal) {
+            std::string lid_id;
+            {
+                std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+                lid_id = resolveExtraIdForIp(src_ip);
+            }
+            handleExtraLidarDifop(lid_id, cal);
         });
 
-        for (const auto& cfg : extra_lidar_configs_) {
-            if (!cfg.enabled) continue;
-            // Never open a colliding socket on the same MSOP port already bound by primary udp_receiver_
-            if (cfg.msop_port == net_config_.msop_port) continue;
-            sensors::AiryNetworkConfig nc = net_config_;
-            nc.sensor_ip = cfg.sensor_ip;
-            nc.msop_port = cfg.msop_port;
-            nc.difop_port = cfg.difop_port;
-            nc.imu_port = cfg.imu_port;
-            auto rx = std::make_unique<sensors::AiryUdpReceiver>(nc);
-            std::string lid_id = cfg.id;
-            rx->setCallbacks(
-                [this, lid_id](const core::LidarFrame& f) {
-                    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
-                    extra_lidar_latest_[lid_id] = f;
-                },
-                [](const core::ImuMeasurement&) {},
-                [](const core::AiryFactoryCalibration&) {});
-            rx->start();
-            extra_lidar_receivers_.push_back(std::move(rx));
+        if (allow_ext &&
+            sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_DEPTH &&
+            sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_MONOCULAR) {
+            for (const auto& cfg : extra_lidar_configs_) {
+                if (!cfg.enabled) continue;
+                // Never open a colliding socket on the same MSOP port already bound by primary udp_receiver_
+                if (cfg.msop_port == net_config_.msop_port) continue;
+                sensors::AiryNetworkConfig nc = net_config_;
+                nc.sensor_ip = cfg.sensor_ip;
+                nc.msop_port = cfg.msop_port;
+                nc.difop_port = (cfg.difop_port == net_config_.difop_port) ? 0 : cfg.difop_port;
+                nc.imu_port = (cfg.imu_port == net_config_.imu_port) ? 0 : cfg.imu_port;
+                auto rx = std::make_unique<sensors::AiryUdpReceiver>(nc);
+                rx->setMultiSourceDemuxEnabled(false);
+                std::string lid_id = cfg.id;
+                rx->setCallbacks(
+                    [this, lid_id](const core::LidarFrame& f) { handleExtraLidarFrame(lid_id, f); },
+                    [this, lid_id](const core::ImuMeasurement& imu) { handleExtraLidarImu(lid_id, imu); },
+                    [this, lid_id](const core::AiryFactoryCalibration& cal) { handleExtraLidarDifop(lid_id, cal); });
+                if (!primary_lidar_on && extra_lidar_receivers_.empty()) {
+                    fs::path raw_path = fs::path(active_scan_dir_) / (active_scan_id_ + "_" + lid_id + "_raw.avraw");
+                    rx->startRawRecording(raw_path.string());
+                }
+                rx->start();
+                extra_lidar_receivers_.push_back(std::move(rx));
+            }
         }
 
         extra_camera_captures_.clear();
@@ -1273,6 +1636,7 @@ void DesktopSessionController::slamWorkerLoop() {
         if (synchronizer_.popSyncBundle(bundle)) {
             u_bundle.sequence_id = ++universal_seq_id_;
             u_bundle.timestamp_sec = bundle.lidar_frame.timestamp_end_sec;
+            u_bundle.host_receive_time_sec = steadyNowSec();
             u_bundle.lidar_frame = bundle.lidar_frame;
             u_bundle.imu_measurements = bundle.imu_measurements;
             u_bundle.rgb_frame = bundle.rgb_frame;
@@ -1454,17 +1818,24 @@ void DesktopSessionController::slamWorkerLoop() {
             continue;
         }
 
-        // Attach latest frames from any enabled auxiliary LiDARs & auxiliary RGB cameras
+        // Attach latest frames from any enabled non-promoted auxiliary LiDARs & auxiliary RGB cameras
         {
             std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
             for (const auto& cfg : extra_lidar_configs_) {
                 if (!cfg.enabled) continue;
-                auto it = extra_lidar_latest_.find(cfg.id);
-                if (it != extra_lidar_latest_.end() && !it->second.points.empty()) {
+                if (cfg.id == promoted_primary_lidar_id_) continue;  // Already driving Primary LIO!
+                auto rt_it = extra_lidar_runtime_.find(cfg.id);
+                if (rt_it != extra_lidar_runtime_.end() && !rt_it->second.latest_frame.points.empty()) {
+                    auto& rt = rt_it->second;
                     slam::ExtrinsicLidarInput inp;
                     inp.sensor_id = cfg.id;
-                    inp.frame = std::move(it->second);
-                    it->second.points.clear();
+                    inp.frame = std::move(rt.latest_frame);
+                    rt.latest_frame.points.clear();
+                    inp.host_receive_time_sec = rt.latest_host_time_sec;
+                    inp.has_sec_factory_calib = rt.has_factory_calib;
+                    if (rt.has_factory_calib) inp.T_sec_imu_lidar = rt.factory_calib.T_imu_lidar;
+                    inp.has_sec_gravity = rt.has_gravity;
+                    if (rt.has_gravity) inp.sec_gravity_body = rt.gravity_ema;
                     math::SO3d rot = math::SO3d::exp(math::Vec3d(
                         cfg.roll_deg * math::kDegToRad,
                         cfg.pitch_deg * math::kDegToRad,
@@ -1473,6 +1844,23 @@ void DesktopSessionController::slamWorkerLoop() {
                     inp.auto_calibrate_extrinsic = cfg.auto_calibrate_extrinsic;
                     u_bundle.extra_lidar_frames.push_back(std::move(inp));
                 }
+            }
+            // Also attach any auto-discovered secondary Airy IP sharing port 6699 (if not promoted)
+            for (auto& kv : extra_lidar_runtime_) {
+                if (kv.first.rfind("auto_", 0) != 0 || kv.first == promoted_primary_lidar_id_) continue;
+                auto& rt = kv.second;
+                if (rt.latest_frame.points.empty()) continue;
+                slam::ExtrinsicLidarInput inp;
+                inp.sensor_id = kv.first;
+                inp.frame = std::move(rt.latest_frame);
+                rt.latest_frame.points.clear();
+                inp.host_receive_time_sec = rt.latest_host_time_sec;
+                inp.has_sec_factory_calib = rt.has_factory_calib;
+                if (rt.has_factory_calib) inp.T_sec_imu_lidar = rt.factory_calib.T_imu_lidar;
+                inp.has_sec_gravity = rt.has_gravity;
+                if (rt.has_gravity) inp.sec_gravity_body = rt.gravity_ema;
+                inp.auto_calibrate_extrinsic = true;
+                u_bundle.extra_lidar_frames.push_back(std::move(inp));
             }
             for (const auto& cfg : extra_camera_configs_) {
                 if (!cfg.enabled) continue;

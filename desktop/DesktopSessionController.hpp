@@ -73,8 +73,10 @@ struct DesktopSensorToggles {
     std::string rgb_device_name;
     SensorSelectionMode depth_mode{SensorSelectionMode::AUTO};
     std::string depth_source_id;
+    std::vector<std::string> enabled_depth_ids;
     SensorSelectionMode imu_mode{SensorSelectionMode::AUTO};
     std::string imu_source_id;
+    std::vector<std::string> enabled_imu_ids;
     SensorSelectionMode gnss_mode{SensorSelectionMode::AUTO};
 };
 
@@ -229,7 +231,7 @@ public:
     void selectCameraOverride(const std::string& exact_name);
     std::string selectedCameraOverride() const { return camera_.exactCameraNameOverride(); }
 
-    // Per-Sensor Toggles (Auto / Specific Device / None-Off) & Primary Sensor Arbitration
+    // Per-Sensor Toggles (Auto / 0, 1, or N Specific Devices / None-Off) & Primary Sensor Arbitration
     DesktopSensorToggles sensorToggles() const { return sensor_toggles_; }
     void setPrimaryGeometryMode(PrimaryGeometrySensorMode m) { sensor_toggles_.primary_geometry = m; }
     std::string primaryGeometryStatusSummary() const;
@@ -238,6 +240,16 @@ public:
     void setDepthSelection(SensorSelectionMode mode, const std::string& depth_id = "");
     void setImuSelection(SensorSelectionMode mode, const std::string& imu_id = "");
     void setGnssSelection(SensorSelectionMode mode) { sensor_toggles_.gnss_mode = mode; }
+
+    // Universal 0 / 1 / N Multi-Select Helpers (Camera, Depth, IMU)
+    bool isCameraSelected(const std::string& cam_name) const;
+    void setCameraSelected(const std::string& cam_name, bool enabled);
+    bool isDepthSourceSelected(const std::string& depth_id) const;
+    void setDepthSourceSelected(const std::string& depth_id, bool enabled);
+    bool isImuSourceSelected(const std::string& imu_id) const;
+    void setImuSourceSelected(const std::string& imu_id, bool enabled);
+    uint64_t extraLidarFrameCount(const std::string& lidar_id) const;
+    std::string activePrimaryLidarLabel() const;
 
     // Multi-LiDAR & Multi-Camera Array Configuration
     std::vector<ExtraLidarSourceConfig> extraLidarConfigs() const;
@@ -381,10 +393,30 @@ private:
     double scan_start_sec_{0.0};
 
     // Multi-LiDAR & Multi-Camera runtime slots
+    struct ExtraLidarRuntime {
+        core::LidarFrame latest_frame;
+        double latest_host_time_sec{0.0};
+        uint64_t frame_count{0};
+        core::AiryFactoryCalibration factory_calib{};
+        bool has_factory_calib{false};
+        math::Vec3d gravity_ema{0.0, 0.0, 0.0};
+        bool has_gravity{false};
+    };
+
+    bool isImuIdAllowed(const std::string& imu_id) const;
+    bool isDepthIdAllowed(const std::string& depth_id) const;
+    void handleExtraLidarFrame(const std::string& lid_id, const core::LidarFrame& frame);
+    void handleExtraLidarImu(const std::string& lid_id, const core::ImuMeasurement& imu);
+    void handleExtraLidarDifop(const std::string& lid_id, const core::AiryFactoryCalibration& calib);
+
     mutable std::mutex multi_sensor_mutex_;
     std::vector<ExtraLidarSourceConfig> extra_lidar_configs_;
     std::vector<std::unique_ptr<sensors::AiryUdpReceiver>> extra_lidar_receivers_;
     std::unordered_map<std::string, core::LidarFrame> extra_lidar_latest_;
+    std::unordered_map<std::string, ExtraLidarRuntime> extra_lidar_runtime_;
+    std::string promoted_primary_lidar_id_;
+    bool primary_lidar_enabled_run_{true};
+    double last_primary_lidar_arrival_sec_{0.0};
 
     std::vector<ExtraCameraSourceConfig> extra_camera_configs_;
     std::vector<std::unique_ptr<DesktopCameraCapture>> extra_camera_captures_;

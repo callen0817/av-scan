@@ -141,9 +141,26 @@
 
 - (void)refreshLivePacketStats {
     auto pkt = [_bridge currentPacketStats];
-    if (pkt.msop_packets_valid > 0) {
-        [self onRunProbeTapped];
-    }
+    auto sync = [_bridge currentSyncDiagnostics];
+    if (pkt.msop_packets_valid == 0 && pkt.imu_packets_valid == 0 && sync.lidar_frames_received == 0) return;
+
+    NSMutableString *log = [NSMutableString string];
+    [log appendFormat:@"=== [LIVE UDP STREAM TELEMETRY] ===\n"];
+    [log appendFormat:@"Active Driver:    %@\n", [_bridge activePrimaryLidarLabel]];
+    [log appendFormat:@"Multi-LiDAR:      %@\n", [_bridge multiLidarSyncStatusSummary]];
+    [log appendFormat:@"MSOP Packets:     %llu valid (%llu gaps)\n", pkt.msop_packets_valid, pkt.msop_sequence_gaps];
+    [log appendFormat:@"DIFOP Packets:    %llu valid (%llu malformed)\n", pkt.difop_packets_valid, pkt.difop_packets_malformed];
+    [log appendFormat:@"IMU Packets:      %llu valid (%llu gaps)\n", pkt.imu_packets_valid, pkt.imu_sequence_gaps];
+    [log appendFormat:@"Packet Loss:      %.2f%%\n", pkt.msopPacketLossRatio() * 100.0];
+    [log appendFormat:@"Bytes Received:   %llu bytes\n\n", pkt.total_bytes_received];
+    [log appendFormat:@"=== [HARDWARE CLOCK SYNCHRONIZATION] ===\n"];
+    [log appendFormat:@"LiDAR Frames In:  %llu\n", sync.lidar_frames_received];
+    [log appendFormat:@"IMU Samples In:   %llu\n", sync.imu_samples_received];
+    [log appendFormat:@"Clock Offset:     %.4f s\n", sync.estimated_clock_offset_sec];
+    [log appendFormat:@"Camera Offset:    %.4f s\n", sync.calibrated_cam_offset_sec];
+    [log appendFormat:@"Clock Jitter:     %.3f ms\n", sync.clock_jitter_ms];
+    [log appendFormat:@"Clock Locked:     %@\n", sync.clock_locked ? @"YES" : @"SOFTWARE ES-EKF ESTIMATION"];
+    _diagnosticLogView.text = log;
 }
 
 @end

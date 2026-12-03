@@ -74,9 +74,20 @@ struct IosExtraLidarConfig {
     bool enabled{false};
     std::string sensor_ip{"192.168.1.201"};
     uint16_t msop_port{6700};
-    uint16_t difop_port{7789};
+    uint16_t difop_port{7889};
     uint16_t imu_port{6689};
     bool auto_calibrate_extrinsic{true};
+};
+
+struct IosExtraLidarRuntime {
+    avscan::core::LidarFrame latest_frame;
+    double latest_host_time_sec{0.0};
+    uint64_t frame_count{0};
+    avscan::core::AiryFactoryCalibration factory_calib;
+    bool has_factory_calib{false};
+    avscan::math::Vec3d gravity_ema{0.0, 0.0, 0.0};
+    bool has_gravity{false};
+    uint64_t imu_count{0};
 };
 
 }  // namespace
@@ -91,11 +102,18 @@ struct IosExtraLidarConfig {
     std::vector<IosExtraLidarConfig> _extraLidarConfigs;
     std::vector<std::unique_ptr<avscan::sensors::AiryUdpReceiver>> _extraLidarReceivers;
     std::mutex _secLidarMutex;
+    std::unordered_map<std::string, IosExtraLidarRuntime> _extraLidarRuntime;
     std::unordered_map<std::string, avscan::core::LidarFrame> _extraLidarLatest;
     std::unordered_map<std::string, uint64_t> _extraLidarFrameCounts;
+    std::string _promotedPrimaryLidarId;
+    std::atomic<double> _lastPrimaryLidarArrivalSec;
     std::atomic<uint64_t> _secLidarFrameCount;
     CameraCaptureManager *_cameraManager;
     NSMutableOrderedSet<NSString *> *_enabledCameraSet;
+    NSMutableSet<NSString *> *_enabledImuIds;
+    NSString *_activeUniversalProfileId;
+    NSString *_activeUniversalProfileName;
+    std::vector<avscan::backend::SurveyControlPoint> _controlPoints;
     std::unordered_map<std::string, avscan::core::RgbFrame> _extraCameraLatest;
 
     avscan::sync::TimeSynchronizer _synchronizer;
@@ -205,12 +223,15 @@ struct IosExtraLidarConfig {
             def2.enabled = false;
             def2.sensor_ip = "192.168.1.201";
             def2.msop_port = 6700;
-            def2.difop_port = 7789;
+            def2.difop_port = 7889;
             def2.imu_port = 6689;
             def2.auto_calibrate_extrinsic = true;
             _extraLidarConfigs.push_back(def2);
         }
         _enabledCameraSet = [NSMutableOrderedSet orderedSetWithObject:@"Built-in Rear"];
+        _enabledImuIds = [NSMutableSet setWithObjects:@"airy_1_imu", @"lidar_2_imu", @"ios_coremotion_imu", nil];
+        _activeUniversalProfileId = @"ios_mounted_airy";
+        _activeUniversalProfileName = @"AV ScanAR M (iOS / Android Mobile USB-C Mount + Airy)";
         _primaryCameraEnabled = YES;
         _dualFrontRearCameraEnabled = NO;
         _depthEnabled = YES;
@@ -222,6 +243,7 @@ struct IosExtraLidarConfig {
         _hasNewSecondaryRgb = false;
         _hasNewIosDepth = false;
         _hasNewGnssFix = false;
+        _lastPrimaryLidarArrivalSec.store(0.0);
         _secLidarFrameCount.store(0);
         _gpsFixCount.store(0);
         _latestCompassHeadingDeg = -1.0;
@@ -278,7 +300,7 @@ struct IosExtraLidarConfig {
             [self projectsRootDirectory].UTF8String, idfv.UTF8String);
         // Start listening on primary Airy UDP immediately when licensed so connected Airys appear live before Start Scan
         if (avscan::licensing::LicenseManager::instance().currentEntitlements().external_sensors) {
-            _udpReceiver->start();
+            [self syncExtraLidarReceiversForScanning:NO];
         }
     }
     return self;
@@ -286,6 +308,251 @@ struct IosExtraLidarConfig {
 
 - (void)dealloc {
     [self stopScanningSession];
+}
+
+- (BOOL)isImuIdAllowed:(NSString *)imuId {
+    if (!_imuEnabled) return NO;
+    if (!imuId || imuId.length == 0) return YES;
+    std::lock_guard<std::mutex> lk(_secLidarMutex);
+    return [_enabledImuIds containsObject:imuId];
+}
+
+- (BOOL)hasAnyEnabledExtraLidar {
+    std::lock_guard<std::mutex> slk(_secLidarMutex);
+    for (const auto &c : _extraLidarConfigs) {
+        if (c.enabled) return YES;
+    }
+    return NO;
+}
+
+- (std::string)resolveExtraLidarIdForIp:(const std::string &)srcIp {
+    // Caller holds _secLidarMutex
+    for (const auto &cfg : _extraLidarConfigs) {
+        if (cfg.enabled && !cfg.sensor_ip.empty() && cfg.sensor_ip == srcIp) {
+            return cfg.id;
+        }
+    }
+    for (const auto &cfg : _extraLidarConfigs) {
+        if (cfg.enabled && cfg.sensor_ip.empty() && cfg.msop_port == _netConfig.msop_port) {
+            return cfg.id;
+        }
+    }
+    if (!_lidarEnabled) {
+        for (const auto &cfg : _extraLidarConfigs) {
+            if (cfg.enabled) return cfg.id;
+        }
+    }
+    return std::string("auto_") + srcIp;
+}
+
+- (avscan::math::SE3d)extrinsicForCameraName:(const std::string &)camName {
+    if (camName == "Built-in Front") {
+        return avscan::math::SE3d(
+            avscan::math::SO3d::exp(avscan::math::Vec3d(0.0, 0.0, 3.14159265358979323846)),
+            avscan::math::Vec3d(0.0, 0.0, 0.0));
+    }
+    const auto active = avscan::core::DeviceProfileRegistry::instance().activeProfile();
+    const bool camIsBuiltIn = (camName.rfind("Built-in", 0) == 0);
+    if (camIsBuiltIn && active.uses_external_usb_camera) {
+        // Built-in rear camera running alongside external USB-C 336L: use host iPad mount extrinsics if available
+        struct utsname sysInfo {};
+        if (uname(&sysInfo) == 0 && sysInfo.machine[0]) {
+            auto hostProf = avscan::core::DeviceProfileRegistry::instance().getProfileForModel(sysInfo.machine);
+            if (hostProf.has_value()) {
+                return hostProf->T_cam_lidar;
+            }
+        }
+    }
+    return _calibProfile.T_cam_lidar;
+}
+
+- (void)handleExtraLidarFrame:(const avscan::core::LidarFrame &)frame lidarId:(const std::string &)lidId {
+    const double nowSec = CACurrentMediaTime();
+    bool drivePrimary = false;
+    avscan::core::AiryFactoryCalibration promotedCalib{};
+    bool applyPromotedCalib = false;
+    {
+        std::lock_guard<std::mutex> slk(_secLidarMutex);
+        auto &rt = _extraLidarRuntime[lidId];
+        rt.latest_frame = frame;
+        rt.latest_host_time_sec = nowSec;
+        rt.frame_count++;
+        _extraLidarLatest[lidId] = frame;
+        _extraLidarFrameCounts[lidId]++;
+        _secLidarFrameCount.fetch_add(1);
+
+        const double lastPrim = _lastPrimaryLidarArrivalSec.load();
+        const bool primaryAbsent =
+            (!_lidarEnabled) ||
+            (lastPrim <= 0.0 && (!_isScanning || (_scanStartHostTime > 0.0 && (nowSec - _scanStartHostTime) > 1.2))) ||
+            (lastPrim > 0.0 && (nowSec - lastPrim) > 1.5);
+
+        bool slotEnabled = (lidId.rfind("auto_", 0) == 0);
+        for (const auto &c : _extraLidarConfigs) {
+            if (c.id == lidId) { slotEnabled = c.enabled; break; }
+        }
+        if (slotEnabled && primaryAbsent && _promotedPrimaryLidarId.empty()) {
+            _promotedPrimaryLidarId = lidId;
+            if (rt.has_factory_calib) {
+                promotedCalib = rt.factory_calib;
+                applyPromotedCalib = true;
+            }
+        }
+        drivePrimary = (!_promotedPrimaryLidarId.empty() && _promotedPrimaryLidarId == lidId);
+    }
+
+    if (applyPromotedCalib) {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _factoryCalib = promotedCalib;
+        _slamEngine.setFactoryCalibration(promotedCalib);
+        _agnosticEngine.coreEngine().setFactoryCalibration(promotedCalib);
+    }
+
+    if (drivePrimary) {
+        _lastLidarArrivalSec.store(nowSec);
+        if (!_isTerrestrialStationActive) {
+            _synchronizer.pushLidarFrame(frame, nowSec);
+        } else if (_stationManager) {
+            _stationManager->pushLidarFrame(frame);
+        }
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        if (!_isScanning && !_isTerrestrialStationActive) {
+            _livePreviewCloud = frame.points;
+        }
+    }
+}
+
+- (void)handleExtraLidarImu:(const avscan::core::ImuMeasurement &)imu lidarId:(const std::string &)lidId {
+    const double nowSec = CACurrentMediaTime();
+    bool drivePrimary = false;
+    {
+        std::lock_guard<std::mutex> slk(_secLidarMutex);
+        auto &rt = _extraLidarRuntime[lidId];
+        rt.imu_count++;
+        const double aNorm = imu.accel_mps2.norm();
+        if (aNorm >= 7.5 && aNorm <= 12.0) {
+            if (!rt.has_gravity) {
+                rt.gravity_ema = imu.accel_mps2;
+                rt.has_gravity = true;
+            } else {
+                rt.gravity_ema = rt.gravity_ema * 0.92 + imu.accel_mps2 * 0.08;
+            }
+        }
+        drivePrimary = (!_promotedPrimaryLidarId.empty() && _promotedPrimaryLidarId == lidId);
+    }
+
+    if (!drivePrimary) return;
+    NSString *imuKey = [NSString stringWithUTF8String:(lidId + "_imu").c_str()];
+    const bool isAuto = (lidId.rfind("auto_", 0) == 0);
+    if (isAuto ? !_imuEnabled : ![self isImuIdAllowed:imuKey]) return;
+
+    _lastAiryImuArrivalSec.store(nowSec);
+    if (!_isTerrestrialStationActive) {
+        _synchronizer.pushImu(imu, nowSec);
+    } else if (_stationManager) {
+        _stationManager->pushImuMeasurement(imu);
+    }
+}
+
+- (void)handleExtraLidarDifop:(const avscan::core::AiryFactoryCalibration &)calib lidarId:(const std::string &)lidId {
+    bool drivePrimary = false;
+    {
+        std::lock_guard<std::mutex> slk(_secLidarMutex);
+        auto &rt = _extraLidarRuntime[lidId];
+        rt.factory_calib = calib;
+        rt.has_factory_calib = true;
+        drivePrimary = (!_lidarEnabled) || (!_promotedPrimaryLidarId.empty() && _promotedPrimaryLidarId == lidId);
+    }
+    if (!drivePrimary) return;
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    const double dRotDeg =
+        (_factoryCalib.T_imu_lidar.so3.inverse() * calib.T_imu_lidar.so3).log().norm() *
+        (180.0 / 3.14159265358979323846);
+    _factoryCalib = calib;
+    _slamEngine.setFactoryCalibration(calib);
+    _agnosticEngine.coreEngine().setFactoryCalibration(calib);
+    if (dRotDeg > 5.0 && _isScanning && _poseGraph.getSubmaps().size() <= 5) {
+        _poseGraph.clear();
+        _scDatabase.clear();
+        _cachedGlobalCloud.clear();
+        _liveDisplayVoxelIndex.clear();
+        _keyframeTraveledDist.clear();
+        _nextKeyframeId = 1;
+        _totalTraveledDistM = 0.0;
+        _unclosedTrajectoryDistM = 0.0;
+        _hasPrevOdomPos = false;
+    }
+}
+
+- (void)syncExtraLidarReceiversForScanning:(BOOL)forScanning {
+    const bool allowExt = avscan::licensing::LicenseManager::instance().currentEntitlements().external_sensors;
+    if (!allowExt) return;
+
+    std::vector<std::string> reservedIps;
+    bool anyExtraEnabled = false;
+    {
+        std::lock_guard<std::mutex> slk(_secLidarMutex);
+        for (auto &rx : _extraLidarReceivers) { if (rx) rx->stop(); }
+        _extraLidarReceivers.clear();
+        for (const auto &cfg : _extraLidarConfigs) {
+            if (!cfg.enabled) continue;
+            anyExtraEnabled = true;
+            if (!cfg.sensor_ip.empty()) reservedIps.push_back(cfg.sensor_ip);
+        }
+
+        // Keep primary UDP receiver configured for IP-based demux whenever ANY LiDAR is enabled
+        // (catches Airy #2 on shared 6699 OR Airy #2 whose MSOP/DIFOP moved to 6700/7889 but IMU stayed on 6688!)
+        if (_udpReceiver) {
+            _udpReceiver->setExpectedPrimaryIp(
+                _lidarEnabled ? _netConfig.sensor_ip : std::string("__PRIMARY_DISABLED__"),
+                !_lidarEnabled);
+            _udpReceiver->setSecondaryReservedIps(reservedIps);
+            if (_lidarEnabled || anyExtraEnabled) {
+                if (forScanning && _lidarEnabled && _activeProjectDir.length > 0) {
+                    NSString *rawPath = [_activeProjectDir stringByAppendingPathComponent:@"raw_capture.avraw"];
+                    _udpReceiver->startRawRecording(rawPath.UTF8String);
+                }
+                if (!_udpReceiver->isRunning()) {
+                    _udpReceiver->start();
+                }
+            }
+        }
+
+        // Start dedicated UDP receivers for ALL enabled extra LiDARs on distinct ports — EVEN WHEN Primary LiDAR is OFF!
+        for (const auto &cfg : _extraLidarConfigs) {
+            if (!cfg.enabled) continue;
+            if (cfg.msop_port == _netConfig.msop_port) continue; // Zero-collision IP demux via _udpReceiver
+            avscan::sensors::AiryNetworkConfig secCfg = _netConfig;
+            secCfg.sensor_ip = cfg.sensor_ip;
+            secCfg.msop_port = cfg.msop_port;
+            secCfg.difop_port = (cfg.difop_port == _netConfig.difop_port) ? 0 : cfg.difop_port;
+            secCfg.imu_port = (cfg.imu_port == _netConfig.imu_port) ? 0 : cfg.imu_port;
+            auto rx = std::make_unique<avscan::sensors::AiryUdpReceiver>(secCfg);
+            rx->setMultiSourceDemuxEnabled(false);
+            std::string lidId = cfg.id;
+            AVScanCoreBridge * __weak weakSelf = self;
+            rx->setCallbacks(
+                [weakSelf, lidId](const avscan::core::LidarFrame &secFrame) {
+                    AVScanCoreBridge *strongSelf = weakSelf;
+                    if (strongSelf) [strongSelf handleExtraLidarFrame:secFrame lidarId:lidId];
+                },
+                [weakSelf, lidId](const avscan::core::ImuMeasurement &secImu) {
+                    AVScanCoreBridge *strongSelf = weakSelf;
+                    if (strongSelf) [strongSelf handleExtraLidarImu:secImu lidarId:lidId];
+                },
+                [weakSelf, lidId](const avscan::core::AiryFactoryCalibration &secCal) {
+                    AVScanCoreBridge *strongSelf = weakSelf;
+                    if (strongSelf) [strongSelf handleExtraLidarDifop:secCal lidarId:lidId];
+                });
+            if (forScanning && !_lidarEnabled && _extraLidarReceivers.empty() && _activeProjectDir.length > 0) {
+                NSString *rawName = [NSString stringWithFormat:@"raw_%s.avraw", lidId.c_str()];
+                NSString *rawPath = [_activeProjectDir stringByAppendingPathComponent:rawName];
+                rx->startRawRecording(rawPath.UTF8String);
+            }
+            rx->start();
+            _extraLidarReceivers.push_back(std::move(rx));
+        }
+    }
 }
 
 - (void)setupCallbacks {
@@ -296,7 +563,12 @@ struct IosExtraLidarConfig {
             AVScanCoreBridge *strongSelf = weakSelf;
             if (!strongSelf || !strongSelf->_lidarEnabled) return;
             double nowSec = CACurrentMediaTime();
+            strongSelf->_lastPrimaryLidarArrivalSec.store(nowSec);
             strongSelf->_lastLidarArrivalSec.store(nowSec);
+            if (!strongSelf->_isScanning) {
+                std::lock_guard<std::mutex> slk(strongSelf->_secLidarMutex);
+                strongSelf->_promotedPrimaryLidarId.clear();
+            }
             if (!strongSelf->_isTerrestrialStationActive) {
                 strongSelf->_synchronizer.pushLidarFrame(frame, nowSec);
             } else if (strongSelf->_stationManager) {
@@ -310,7 +582,7 @@ struct IosExtraLidarConfig {
         },
         [weakSelf](const avscan::core::ImuMeasurement &imu) {
             AVScanCoreBridge *strongSelf = weakSelf;
-            if (!strongSelf || !strongSelf->_imuEnabled) return;
+            if (!strongSelf || !strongSelf->_lidarEnabled || ![strongSelf isImuIdAllowed:@"airy_1_imu"]) return;
             double nowSec = CACurrentMediaTime();
             strongSelf->_lastAiryImuArrivalSec.store(nowSec);
             if (!strongSelf->_isTerrestrialStationActive) {
@@ -321,7 +593,7 @@ struct IosExtraLidarConfig {
         },
         [weakSelf](const avscan::core::AiryFactoryCalibration &calib) {
             AVScanCoreBridge *strongSelf = weakSelf;
-            if (!strongSelf) return;
+            if (!strongSelf || !strongSelf->_lidarEnabled) return;
             std::lock_guard<std::mutex> lock(strongSelf->_stateMutex);
             const double dRotDeg =
                 (strongSelf->_factoryCalib.T_imu_lidar.so3.inverse() * calib.T_imu_lidar.so3).log().norm() *
@@ -353,7 +625,8 @@ struct IosExtraLidarConfig {
             strongSelf->_hasNewVisualRgb = true;
         }
         if (!strongSelf->_isTerrestrialStationActive) {
-            if (strongSelf->_lidarEnabled && !strongSelf->_usingVisualOnlyMode.load()) {
+            const bool anyLid = strongSelf->_lidarEnabled || [strongSelf hasAnyEnabledExtraLidar];
+            if (anyLid && !strongSelf->_usingVisualOnlyMode.load()) {
                 strongSelf->_synchronizer.pushRgbFrame(rgbFrame);
             }
             return;
@@ -418,42 +691,51 @@ struct IosExtraLidarConfig {
         strongSelf->_hasNewSecondaryRgb = true;
     }];
 
-    // Zero-collision per-IP secondary Airy demux on primary port (6699):
-    // If Airy #2 (e.g. 192.168.1.201) also sends to port 6699, route it directly without duplicate socket bind!
+    // Zero-collision per-IP secondary Airy demux on primary ports (6699/7788/6688):
+    // Routes secondary Airys sharing port 6699 OR whose IMU stayed on default port 6688!
     _udpReceiver->setSecondaryFrameCallback([weakSelf](const std::string &srcIp, const avscan::core::LidarFrame &secFrame) {
         AVScanCoreBridge *strongSelf = weakSelf;
         if (!strongSelf) return;
-        std::lock_guard<std::mutex> slk(strongSelf->_secLidarMutex);
-        bool matched = false;
-        for (const auto &cfg : strongSelf->_extraLidarConfigs) {
-            if (cfg.msop_port == strongSelf->_netConfig.msop_port &&
-                (cfg.sensor_ip.empty() || cfg.sensor_ip == srcIp)) {
-                strongSelf->_extraLidarLatest[cfg.id] = secFrame;
-                strongSelf->_extraLidarFrameCounts[cfg.id]++;
-                strongSelf->_secLidarFrameCount.fetch_add(1);
-                matched = true;
-                break;
-            }
+        std::string lidId;
+        {
+            std::lock_guard<std::mutex> slk(strongSelf->_secLidarMutex);
+            lidId = [strongSelf resolveExtraLidarIdForIp:srcIp];
         }
-        if (!matched) {
-            std::string autoId = "auto_" + srcIp;
-            strongSelf->_extraLidarLatest[autoId] = secFrame;
-            strongSelf->_extraLidarFrameCounts[autoId]++;
-            strongSelf->_secLidarFrameCount.fetch_add(1);
+        [strongSelf handleExtraLidarFrame:secFrame lidarId:lidId];
+    });
+    _udpReceiver->setSecondaryImuCallback([weakSelf](const std::string &srcIp, const avscan::core::ImuMeasurement &secImu) {
+        AVScanCoreBridge *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        std::string lidId;
+        {
+            std::lock_guard<std::mutex> slk(strongSelf->_secLidarMutex);
+            lidId = [strongSelf resolveExtraLidarIdForIp:srcIp];
         }
+        [strongSelf handleExtraLidarImu:secImu lidarId:lidId];
+    });
+    _udpReceiver->setSecondaryDifopCallback([weakSelf](const std::string &srcIp, const avscan::core::AiryFactoryCalibration &secCal) {
+        AVScanCoreBridge *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        std::string lidId;
+        {
+            std::lock_guard<std::mutex> slk(strongSelf->_secLidarMutex);
+            lidId = [strongSelf resolveExtraLidarIdForIp:srcIp];
+        }
+        [strongSelf handleExtraLidarDifop:secCal lidarId:lidId];
     });
 
-    // N-Camera named callback (simultaneous Built-in Rear + Front + External USB-C 336L!)
+    // N-Camera named callback (simultaneous Built-in Rear + Front + External USB-C 336L / VITURE!)
     [_cameraManager setNamedFrameCallback:[weakSelf](const std::string &camName, const avscan::core::RgbFrame &rgbFrame) {
         AVScanCoreBridge *strongSelf = weakSelf;
         if (!strongSelf || !strongSelf->_primaryCameraEnabled) return;
+        const bool anyLid = strongSelf->_lidarEnabled || [strongSelf hasAnyEnabledExtraLidar];
         std::lock_guard<std::mutex> vlock(strongSelf->_visualQueueMutex);
         NSString *primaryName = strongSelf->_enabledCameraSet.firstObject ?: @"Built-in Rear";
         if (camName == primaryName.UTF8String) {
             strongSelf->_latestVisualRgb = rgbFrame;
             strongSelf->_hasNewVisualRgb = true;
             if (!strongSelf->_isTerrestrialStationActive &&
-                strongSelf->_lidarEnabled && !strongSelf->_usingVisualOnlyMode.load()) {
+                anyLid && !strongSelf->_usingVisualOnlyMode.load()) {
                 strongSelf->_synchronizer.pushRgbFrame(rgbFrame);
             }
         } else {
@@ -741,6 +1023,11 @@ struct IosExtraLidarConfig {
     _liveDisplayVoxelIndex.clear();
     _keyframeTraveledDist.clear();
     _poiPhotos.clear();
+    _controlPoints.clear();
+    NSString *cpCsv = [scanDir stringByAppendingPathComponent:@"control_points.csv"];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:cpCsv]) {
+        avscan::backend::ControlPointManager::loadControlPointsCsv(cpCsv.UTF8String, _controlPoints);
+    }
     _nextKeyframeId = 1;
     _unclosedTrajectoryDistM = 0.0;
     _totalTraveledDistM = 0.0;
@@ -812,21 +1099,62 @@ struct IosExtraLidarConfig {
             _latestGnssFix.horizontal_sigma_m, hdg];
 }
 
+- (void)setLidarEnabled:(BOOL)lidarEnabled {
+    _lidarEnabled = lidarEnabled;
+    if (lidarEnabled) {
+        std::lock_guard<std::mutex> slk(_secLidarMutex);
+        _promotedPrimaryLidarId.clear();
+    }
+    [self syncExtraLidarReceiversForScanning:_isScanning];
+}
+
+- (void)setGnssRtkEnabled:(BOOL)gnssRtkEnabled {
+    _gnssRtkEnabled = gnssRtkEnabled;
+    if (!gnssRtkEnabled) {
+        {
+            std::lock_guard<std::mutex> vlock(_visualQueueMutex);
+            _hasNewGnssFix = false;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_locationManager) {
+                [self->_locationManager stopUpdatingLocation];
+                [self->_locationManager stopUpdatingHeading];
+            }
+        });
+    } else if (_isScanning) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_locationManager) {
+                [self->_locationManager requestWhenInUseAuthorization];
+                [self->_locationManager startUpdatingLocation];
+                if ([CLLocationManager headingAvailable]) {
+                    [self->_locationManager startUpdatingHeading];
+                }
+            }
+        });
+    }
+}
+
 - (NSString *)imuStatusSummary {
     if (!_imuEnabled) return @"OFF";
     const uint64_t hostCnt = _hostImuSampleCount.load();
     const auto pkt = [self currentPacketStats];
-    if (pkt.imu_packets_valid > 0 && hostCnt > 0) {
-        return [NSString stringWithFormat:@"Airy 200Hz (%llu) + iOS 100Hz (%llu)",
-                (unsigned long long)pkt.imu_packets_valid, (unsigned long long)hostCnt];
+    uint64_t secImuCnt = 0;
+    {
+        std::lock_guard<std::mutex> slk(_secLidarMutex);
+        for (const auto &kv : _extraLidarRuntime) secImuCnt += kv.second.imu_count;
     }
-    if (pkt.imu_packets_valid > 0) {
-        return [NSString stringWithFormat:@"Airy 200Hz IMU (%llu pkts)", (unsigned long long)pkt.imu_packets_valid];
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if ([self isImuIdAllowed:@"airy_1_imu"] && pkt.imu_packets_valid > 0) {
+        [parts addObject:[NSString stringWithFormat:@"Airy #1 200Hz (%llu)", (unsigned long long)pkt.imu_packets_valid]];
     }
-    if (_motionManager.isDeviceMotionAvailable) {
-        return [NSString stringWithFormat:@"iOS CoreMotion 100Hz IMU (%llu samples)", (unsigned long long)hostCnt];
+    if (secImuCnt > 0) {
+        [parts addObject:[NSString stringWithFormat:@"Airy #2+ 200Hz (%llu)", (unsigned long long)secImuCnt]];
     }
-    return @"No IMU detected";
+    if ([self isImuIdAllowed:@"ios_coremotion_imu"] && _motionManager.isDeviceMotionAvailable) {
+        [parts addObject:[NSString stringWithFormat:@"iOS 100Hz (%llu)", (unsigned long long)hostCnt]];
+    }
+    if (parts.count > 0) return [parts componentsJoinedByString:@" + "];
+    return @"IMU enabled (waiting)";
 }
 
 - (NSString *)depthStatusSummary {
@@ -840,12 +1168,50 @@ struct IosExtraLidarConfig {
     return @"ARKit 6-DoF VIO Scale (No native LiDAR on this model)";
 }
 
+- (NSString *)activePrimaryLidarLabel {
+    std::lock_guard<std::mutex> slk(_secLidarMutex);
+    if (!_promotedPrimaryLidarId.empty()) {
+        for (const auto &c : _extraLidarConfigs) {
+            if (c.id == _promotedPrimaryLidarId) {
+                return [NSString stringWithFormat:@"%s (%s:%u — PROMOTED PRIMARY)",
+                        c.id.c_str(), c.sensor_ip.c_str(), c.msop_port];
+            }
+        }
+        return [NSString stringWithFormat:@"%s (PROMOTED PRIMARY)", _promotedPrimaryLidarId.c_str()];
+    }
+    if (_lidarEnabled) {
+        return [NSString stringWithFormat:@"Primary Airy (%s:%u)", _netConfig.sensor_ip.c_str(), _netConfig.msop_port];
+    }
+    for (const auto &c : _extraLidarConfigs) {
+        if (c.enabled) {
+            return [NSString stringWithFormat:@"%s (%s:%u — Standby Standalone)",
+                    c.id.c_str(), c.sensor_ip.c_str(), c.msop_port];
+        }
+    }
+    return @"LiDAR OFF (Depth / Mono Mode)";
+}
+
+- (NSString *)agnosticModeSummary {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    auto st = _agnosticEngine.getAgnosticStatus();
+    if (!st.mode_summary.empty()) {
+        return [NSString stringWithUTF8String:st.mode_summary.c_str()];
+    }
+    return [NSString stringWithUTF8String:avscan::slam::SensorAgnosticSlamEngine::describeChannelMask(st.active_channels).c_str()];
+}
+
 - (NSString *)multiLidarSyncStatusSummary {
     const auto discIps = _udpReceiver ? _udpReceiver->discoveredSourceIps() : std::vector<std::string>{};
     std::lock_guard<std::mutex> slk(_secLidarMutex);
     size_t enabledExtra = 0;
     for (const auto &c : _extraLidarConfigs) if (c.enabled) enabledExtra++;
-    if (enabledExtra == 0 && discIps.size() <= 1) return @"Single LiDAR";
+    if (!_promotedPrimaryLidarId.empty() && (!_lidarEnabled || enabledExtra <= 1)) {
+        auto fIt = _extraLidarFrameCounts.find(_promotedPrimaryLidarId);
+        uint64_t frms = (fIt != _extraLidarFrameCounts.end()) ? fIt->second : 0;
+        return [NSString stringWithFormat:@"Standalone %s LIVE (%llu frms)",
+                _promotedPrimaryLidarId.c_str(), (unsigned long long)frms];
+    }
+    if (enabledExtra == 0 && discIps.size() <= 1) return _lidarEnabled ? @"Single LiDAR" : @"LiDAR OFF";
     const uint64_t secCnt = _secLidarFrameCount.load();
     std::lock_guard<std::mutex> lock(_stateMutex);
     auto statuses = _agnosticEngine.getLidarExtrinsicStatuses();
@@ -859,6 +1225,72 @@ struct IosExtraLidarConfig {
         return [NSString stringWithFormat:@"Multi-LiDAR ALIGNING (%llu frms)", (unsigned long long)secCnt];
     }
     return [NSString stringWithFormat:@"%zu Extra LiDAR(s) configured (waiting)", enabledExtra];
+}
+
+- (NSArray<NSDictionary<NSString *, id> *> *)allImuSourcesWithState {
+    NSMutableArray<NSDictionary<NSString *, id> *> *arr = [NSMutableArray array];
+    const auto pkt = [self currentPacketStats];
+    {
+        std::lock_guard<std::mutex> slk(_secLidarMutex);
+        BOOL airy1En = _imuEnabled && [_enabledImuIds containsObject:@"airy_1_imu"];
+        [arr addObject:@{
+            @"id": @"airy_1_imu",
+            @"name": @"Primary Airy 200Hz IMU",
+            @"subtitle": (pkt.imu_packets_valid > 0)
+                ? [NSString stringWithFormat:@"LIVE (%llu pkts · port %u)", (unsigned long long)pkt.imu_packets_valid, _netConfig.imu_port]
+                : [NSString stringWithFormat:@"Ethernet Airy #1 (port %u)", _netConfig.imu_port],
+            @"enabled": @(airy1En)
+        }];
+        for (const auto &c : _extraLidarConfigs) {
+            NSString *imuKey = [NSString stringWithUTF8String:(c.id + "_imu").c_str()];
+            BOOL en = _imuEnabled && [_enabledImuIds containsObject:imuKey];
+            auto rtIt = _extraLidarRuntime.find(c.id);
+            uint64_t cnt = (rtIt != _extraLidarRuntime.end()) ? rtIt->second.imu_count : 0;
+            [arr addObject:@{
+                @"id": imuKey,
+                @"name": [NSString stringWithFormat:@"%s 200Hz IMU", c.id.c_str()],
+                @"subtitle": (cnt > 0)
+                    ? [NSString stringWithFormat:@"LIVE (%llu pkts · ports %u/6688)", (unsigned long long)cnt, c.imu_port]
+                    : [NSString stringWithFormat:@"Ethernet %s (%s · ports %u/6688)", c.id.c_str(), c.sensor_ip.c_str(), c.imu_port],
+                @"enabled": @(en)
+            }];
+        }
+        BOOL iosEn = _imuEnabled && [_enabledImuIds containsObject:@"ios_coremotion_imu"];
+        const uint64_t hostCnt = _hostImuSampleCount.load();
+        [arr addObject:@{
+            @"id": @"ios_coremotion_imu",
+            @"name": @"iOS CoreMotion 100Hz IMU (Built-in)",
+            @"subtitle": _motionManager.isDeviceMotionAvailable
+                ? [NSString stringWithFormat:@"Built-in Free (%llu samples)", (unsigned long long)hostCnt]
+                : @"Unavailable on device",
+            @"enabled": @(iosEn)
+        }];
+    }
+    return arr;
+}
+
+- (void)setImuSourceId:(NSString *)imuId enabled:(BOOL)enabled {
+    if (imuId.length == 0) return;
+    std::lock_guard<std::mutex> slk(_secLidarMutex);
+    if (enabled) {
+        [_enabledImuIds addObject:imuId];
+        _imuEnabled = YES;
+    } else {
+        [_enabledImuIds removeObject:imuId];
+        if (_enabledImuIds.count == 0) _imuEnabled = NO;
+    }
+}
+
+- (void)updatePrimaryLidarIp:(NSString *)ip
+                    msopPort:(uint16_t)msopPort
+                   difopPort:(uint16_t)difopPort
+                     imuPort:(uint16_t)imuPort {
+    avscan::sensors::AiryNetworkConfig cfg = _netConfig;
+    if (ip.length > 0) cfg.sensor_ip = ip.UTF8String;
+    if (msopPort > 0) cfg.msop_port = msopPort;
+    if (difopPort > 0) cfg.difop_port = difopPort;
+    if (imuPort > 0) cfg.imu_port = imuPort;
+    [self updateNetworkConfig:cfg];
 }
 
 - (NSArray<NSDictionary<NSString *, id> *> *)allCameraDevicesWithState {
@@ -924,15 +1356,18 @@ struct IosExtraLidarConfig {
         auto sIt = statuses.find(c.id);
         BOOL locked = (sIt != statuses.end() && sIt->second.locked) ? YES : NO;
         double rmseMm = (sIt != statuses.end()) ? (sIt->second.rmse_m * 1000.0) : 0.0;
+        BOOL promoted = (!_promotedPrimaryLidarId.empty() && _promotedPrimaryLidarId == c.id) ? YES : NO;
         [arr addObject:@{
             @"id": [NSString stringWithUTF8String:c.id.c_str()],
             @"enabled": @(c.enabled),
             @"ip": [NSString stringWithUTF8String:c.sensor_ip.c_str()],
             @"msopPort": @(c.msop_port),
             @"difopPort": @(c.difop_port),
+            @"imuPort": @(c.imu_port),
             @"autoCalib": @(c.auto_calibrate_extrinsic),
             @"frames": @(frms),
             @"locked": @(locked),
+            @"promoted": @(promoted),
             @"rmseMm": @(rmseMm)
         }];
     }
@@ -940,18 +1375,24 @@ struct IosExtraLidarConfig {
 }
 
 - (void)addExtraLidarConfig {
-    std::lock_guard<std::mutex> slk(_secLidarMutex);
-    size_t idx = _extraLidarConfigs.size() + 2;
-    IosExtraLidarConfig cfg;
-    cfg.id = "lidar_" + std::to_string(idx);
-    cfg.enabled = true;
-    cfg.sensor_ip = "192.168.1." + std::to_string(199 + idx);
-    cfg.msop_port = static_cast<uint16_t>(6698 + idx);  // 6700, 6701, ... (no collision with 6699!)
-    cfg.difop_port = static_cast<uint16_t>(7787 + idx); // 7789, 7790, ...
-    cfg.imu_port = static_cast<uint16_t>(6687 + idx);
-    cfg.auto_calibrate_extrinsic = true;
-    _extraLidarConfigs.push_back(cfg);
-    _secondaryLidarEnabled = YES;
+    {
+        std::lock_guard<std::mutex> slk(_secLidarMutex);
+        size_t idx = _extraLidarConfigs.size() + 2;
+        IosExtraLidarConfig cfg;
+        cfg.id = "lidar_" + std::to_string(idx);
+        cfg.enabled = true;
+        cfg.sensor_ip = "192.168.1." + std::to_string(199 + idx);
+        cfg.msop_port = static_cast<uint16_t>(6698 + idx);  // 6700, 6701, ... (no collision with 6699!)
+        cfg.difop_port = static_cast<uint16_t>(7887 + idx); // 7889, 7890, ...
+        cfg.imu_port = static_cast<uint16_t>(6687 + idx);
+        cfg.auto_calibrate_extrinsic = true;
+        _extraLidarConfigs.push_back(cfg);
+        if (_imuEnabled) {
+            [_enabledImuIds addObject:[NSString stringWithUTF8String:(cfg.id + "_imu").c_str()]];
+        }
+        _secondaryLidarEnabled = YES;
+    }
+    [self syncExtraLidarReceiversForScanning:_isScanning];
 }
 
 - (void)updateExtraLidarAtIndex:(NSUInteger)index
@@ -960,26 +1401,49 @@ struct IosExtraLidarConfig {
                        msopPort:(uint16_t)msopPort
                       difopPort:(uint16_t)difopPort
                       autoCalib:(BOOL)autoCalib {
-    std::lock_guard<std::mutex> slk(_secLidarMutex);
-    if (index >= _extraLidarConfigs.size()) return;
-    auto &c = _extraLidarConfigs[index];
-    c.enabled = enabled ? true : false;
-    if (ip.length > 0) c.sensor_ip = ip.UTF8String;
-    if (msopPort > 0) c.msop_port = msopPort;
-    if (difopPort > 0) c.difop_port = difopPort;
-    c.auto_calibrate_extrinsic = autoCalib ? true : false;
-    bool anyEn = false;
-    for (const auto &e : _extraLidarConfigs) if (e.enabled) anyEn = true;
-    _secondaryLidarEnabled = anyEn ? YES : NO;
+    [self updateExtraLidarAtIndex:index enabled:enabled ip:ip msopPort:msopPort difopPort:difopPort imuPort:0 autoCalib:autoCalib];
+}
+
+- (void)updateExtraLidarAtIndex:(NSUInteger)index
+                        enabled:(BOOL)enabled
+                             ip:(NSString *)ip
+                       msopPort:(uint16_t)msopPort
+                      difopPort:(uint16_t)difopPort
+                        imuPort:(uint16_t)imuPort
+                      autoCalib:(BOOL)autoCalib {
+    {
+        std::lock_guard<std::mutex> slk(_secLidarMutex);
+        if (index >= _extraLidarConfigs.size()) return;
+        auto &c = _extraLidarConfigs[index];
+        c.enabled = enabled ? true : false;
+        if (ip.length > 0) c.sensor_ip = ip.UTF8String;
+        if (msopPort > 0) c.msop_port = msopPort;
+        if (difopPort > 0) c.difop_port = difopPort;
+        if (imuPort > 0) c.imu_port = imuPort;
+        c.auto_calibrate_extrinsic = autoCalib ? true : false;
+        if (!c.enabled && _promotedPrimaryLidarId == c.id) {
+            _promotedPrimaryLidarId.clear();
+        }
+        bool anyEn = false;
+        for (const auto &e : _extraLidarConfigs) if (e.enabled) anyEn = true;
+        _secondaryLidarEnabled = anyEn ? YES : NO;
+    }
+    [self syncExtraLidarReceiversForScanning:_isScanning];
 }
 
 - (void)removeExtraLidarAtIndex:(NSUInteger)index {
-    std::lock_guard<std::mutex> slk(_secLidarMutex);
-    if (index >= _extraLidarConfigs.size()) return;
-    _extraLidarConfigs.erase(_extraLidarConfigs.begin() + static_cast<ptrdiff_t>(index));
-    bool anyEn = false;
-    for (const auto &e : _extraLidarConfigs) if (e.enabled) anyEn = true;
-    _secondaryLidarEnabled = anyEn ? YES : NO;
+    {
+        std::lock_guard<std::mutex> slk(_secLidarMutex);
+        if (index >= _extraLidarConfigs.size()) return;
+        const std::string remId = _extraLidarConfigs[index].id;
+        if (_promotedPrimaryLidarId == remId) _promotedPrimaryLidarId.clear();
+        [_enabledImuIds removeObject:[NSString stringWithUTF8String:(remId + "_imu").c_str()]];
+        _extraLidarConfigs.erase(_extraLidarConfigs.begin() + static_cast<ptrdiff_t>(index));
+        bool anyEn = false;
+        for (const auto &e : _extraLidarConfigs) if (e.enabled) anyEn = true;
+        _secondaryLidarEnabled = anyEn ? YES : NO;
+    }
+    [self syncExtraLidarReceiversForScanning:_isScanning];
 }
 
 - (void)resetLidarAutoCalibrationForId:(NSString *)lidarId {
@@ -988,21 +1452,251 @@ struct IosExtraLidarConfig {
 }
 
 - (void)refreshDetectedHardware {
-    if (avscan::licensing::LicenseManager::instance().currentEntitlements().external_sensors) {
-        if (_udpReceiver && !_udpReceiver->isRunning()) {
-            _udpReceiver->start();
+    [self syncExtraLidarReceiversForScanning:_isScanning];
+}
+
+#pragma mark - Universal Sensor Profiles & Control Points / Auto-Merge (Windows/Linux Parity)
+
+- (NSArray<NSDictionary<NSString *, id> *> *)availableUniversalProfiles {
+    auto all = avscan::sensors::UniversalRigCatalog::allProfiles();
+    NSMutableArray<NSDictionary<NSString *, id> *> *out = [NSMutableArray arrayWithCapacity:all.size()];
+    for (const auto &p : all) {
+        [out addObject:@{
+            @"id": [NSString stringWithUTF8String:p.profile_id.c_str()],
+            @"name": [NSString stringWithUTF8String:p.display_name.c_str()],
+            @"description": [NSString stringWithUTF8String:p.description.c_str()]
+        }];
+    }
+    return out;
+}
+
+- (NSString *)activeUniversalProfileId {
+    return _activeUniversalProfileId ?: @"ios_mounted_airy";
+}
+
+- (NSString *)activeUniversalProfileName {
+    return _activeUniversalProfileName ?: @"AV ScanAR M";
+}
+
+- (void)setUniversalSensorProfileWithId:(NSString *)profileId {
+    if (profileId.length == 0) return;
+    const std::string target = profileId.UTF8String;
+    for (const auto &p : avscan::sensors::UniversalRigCatalog::allProfiles()) {
+        if (p.profile_id == target) {
+            _activeUniversalProfileId = [NSString stringWithUTF8String:p.profile_id.c_str()];
+            _activeUniversalProfileName = [NSString stringWithUTF8String:p.display_name.c_str()];
+            [self configureSensorRig:p.rig_config];
+
+            const uint32_t ch = p.expected_channels;
+            _lidarEnabled = ((ch & avscan::slam::SENSOR_LIDAR) != 0) ? YES : NO;
+            _depthEnabled = ((ch & avscan::slam::SENSOR_DEPTH_CAMERA) != 0) ? YES : NO;
+            _imuEnabled = ((ch & avscan::slam::SENSOR_IMU) != 0) ? YES : NO;
+            _gnssRtkEnabled = ((ch & avscan::slam::SENSOR_GNSS_RTK) != 0) ? YES : NO;
+            _primaryCameraEnabled = ((ch & avscan::slam::SENSOR_RGB_CAMERA) != 0) ? YES : NO;
+            if (!_lidarEnabled && _depthEnabled) _primaryGeometryMode = 2;
+            else if (!_lidarEnabled && !_depthEnabled) _primaryGeometryMode = 3;
+            else _primaryGeometryMode = 0;
+
+            if (p.profile_id == "scanar_v4_airy_336l" || p.profile_id == "scanar_stereo_dual_rtk" ||
+                p.profile_id == "orbbec_gemini_336l_standalone") {
+                [self setActiveDeviceProfileWithId:@"scanar_v4_airy_336l"];
+            }
+            if (p.profile_id == "viture_luma_ultra_xr") {
+                // Auto-select any plugged-in VITURE camera if present
+                for (NSString *ext in [self connectedExternalUsbCameras]) {
+                    if ([ext localizedCaseInsensitiveContainsString:@"VITURE"] ||
+                        [ext localizedCaseInsensitiveContainsString:@"Luma"] ||
+                        [ext localizedCaseInsensitiveContainsString:@"USB2.0"]) {
+                        [_enabledCameraSet removeAllObjects];
+                        [_enabledCameraSet addObject:ext];
+                        _primaryCameraEnabled = YES;
+                        break;
+                    }
+                }
+            }
+            [self syncExtraLidarReceiversForScanning:_isScanning];
+            return;
         }
     }
+}
+
+- (NSArray<NSDictionary<NSString *, id> *> *)controlPoints {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    NSMutableArray<NSDictionary<NSString *, id> *> *out = [NSMutableArray arrayWithCapacity:_controlPoints.size()];
+    for (const auto &cp : _controlPoints) {
+        [out addObject:@{
+            @"id": [NSString stringWithUTF8String:cp.unique_id.c_str()],
+            @"x": @(cp.measured_scan_pos_m.x),
+            @"y": @(cp.measured_scan_pos_m.y),
+            @"z": @(cp.measured_scan_pos_m.z),
+            @"hasCivil": @(cp.has_civil_coords),
+            @"east": @(cp.civil_target_pos_m.x),
+            @"north": @(cp.civil_target_pos_m.y),
+            @"elev": @(cp.civil_target_pos_m.z),
+            @"verified": @(cp.verified_by_user),
+            @"residualMm": @(cp.residual_error_m * 1000.0),
+            @"source": [NSString stringWithUTF8String:cp.source.c_str()]
+        }];
+    }
+    return out;
+}
+
+- (NSUInteger)autoDetectControlPoints {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    const auto &cloud = !_cachedGlobalCloud.empty() ? _cachedGlobalCloud : _livePreviewCloud;
+    auto detected = avscan::backend::ControlPointManager::autoDetectSurveyTargets(cloud, 12);
+    size_t added = 0;
+    for (auto &cp : detected) {
+        bool dup = false;
+        for (const auto &ex : _controlPoints) {
+            if ((ex.measured_scan_pos_m - cp.measured_scan_pos_m).norm() < 0.25) { dup = true; break; }
+        }
+        if (!dup) {
+            cp.unique_id = "CP-" + std::to_string(_controlPoints.size() + 1);
+            _controlPoints.push_back(cp);
+            added++;
+        }
+    }
+    return added;
+}
+
+- (void)addManualControlPointWithId:(NSString *)uid
+                                  x:(double)x y:(double)y z:(double)z
+                           hasCivil:(BOOL)hasCivil
+                               east:(double)e north:(double)n elev:(double)el {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    avscan::backend::SurveyControlPoint cp;
+    cp.unique_id = (uid.length > 0) ? uid.UTF8String : ("CP-" + std::to_string(_controlPoints.size() + 1));
+    cp.measured_scan_pos_m = avscan::math::Vec3d(x, y, z);
+    cp.has_civil_coords = hasCivil ? true : false;
+    cp.civil_target_pos_m = avscan::math::Vec3d(e, n, el);
+    cp.verified_by_user = true;
+    cp.source = "MANUAL_PICK";
+    _controlPoints.push_back(cp);
+}
+
+- (void)updateControlPointAtIndex:(NSUInteger)index
+                         uniqueId:(NSString *)uid
+                         verified:(BOOL)verified
+                         hasCivil:(BOOL)hasCivil
+                             east:(double)e north:(double)n elev:(double)el {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (index >= _controlPoints.size()) return;
+    auto &cp = _controlPoints[index];
+    if (uid.length > 0) cp.unique_id = uid.UTF8String;
+    cp.verified_by_user = verified ? true : false;
+    cp.has_civil_coords = hasCivil ? true : false;
+    cp.civil_target_pos_m = avscan::math::Vec3d(e, n, el);
+}
+
+- (void)removeControlPointAtIndex:(NSUInteger)index {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (index >= _controlPoints.size()) return;
+    _controlPoints.erase(_controlPoints.begin() + static_cast<ptrdiff_t>(index));
+}
+
+- (BOOL)saveControlPoints {
+    if (_activeProjectDir.length == 0) return NO;
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    NSString *csvPath = [_activeProjectDir stringByAppendingPathComponent:@"control_points.csv"];
+    return avscan::backend::ControlPointManager::saveControlPointsCsv(csvPath.UTF8String, _controlPoints) ? YES : NO;
+}
+
+- (NSString *)alignActiveScanToCivilCoordinates {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    auto res = avscan::backend::ControlPointManager::solveCivilAlignment(_controlPoints);
+    if (!res.success) {
+        return [NSString stringWithUTF8String:res.message.c_str()];
+    }
+    const avscan::math::SE3d T = res.T_target_source;
+    for (auto &p : _cachedGlobalCloud) {
+        avscan::math::Vec3d pw = T * avscan::math::Vec3d(p.x, p.y, p.z);
+        p.x = pw.x; p.y = pw.y; p.z = pw.z;
+    }
+    rebuildLiveVoxelIndex(_cachedGlobalCloud, _liveDisplayVoxelIndex);
+    for (auto &sm : _poseGraph.getMutableSubmaps()) {
+        sm.T_world_keyframe = T * sm.T_world_keyframe;
+    }
+    for (auto &cp : _controlPoints) {
+        cp.measured_scan_pos_m = T * cp.measured_scan_pos_m;
+    }
+    if (_activeProjectDir.length > 0) {
+        NSString *csvPath = [_activeProjectDir stringByAppendingPathComponent:@"control_points.csv"];
+        avscan::backend::ControlPointManager::saveControlPointsCsv(csvPath.UTF8String, _controlPoints);
+    }
+    return [NSString stringWithFormat:@"Aligned %zu GCPs (RMSE %.1f mm, Max %.1f mm)",
+            res.matched_points, res.rmse_3d_m * 1000.0, res.max_error_m * 1000.0];
+}
+
+- (NSString *)mergeOverlappingScansInActiveProject {
+    if (_activeProjectId.length == 0) return @"No active project selected.";
+    NSString *projDir = [[self projectsRootDirectory] stringByAppendingPathComponent:_activeProjectId];
+    NSString *scansDir = [projDir stringByAppendingPathComponent:@"scans"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:scansDir error:nil] ?: @[];
+
+    std::vector<std::pair<std::string, std::vector<avscan::core::LidarPointXYZIRT>>> clouds;
+    for (NSString *entry in entries) {
+        NSString *lodPath = [[scansDir stringByAppendingPathComponent:entry] stringByAppendingPathComponent:@"cache/lod0.bin"];
+        if (![fm fileExistsAtPath:lodPath]) continue;
+        std::vector<avscan::core::LidarPointXYZIRT> pts;
+        if (avscan::export_bundle::AvSpatialBundleExporter::readLod0Bin(lodPath.UTF8String, pts) && pts.size() >= 500) {
+            clouds.emplace_back(entry.UTF8String, std::move(pts));
+        }
+    }
+    if (clouds.size() < 2) {
+        return [NSString stringWithFormat:@"Need at least 2 exported scans with cache/lod0.bin in this project (found %zu). Run Export Bundle on each scan first.", clouds.size()];
+    }
+
+    std::vector<avscan::core::LidarPointXYZIRT> merged = clouds[0].second;
+    size_t alignedCount = 1;
+    double rmseSum = 0.0;
+    for (size_t i = 1; i < clouds.size(); ++i) {
+        avscan::backend::GicpVerificationResult best{};
+        best.fitness_rmse_m = 1e9;
+        for (int yawIdx = 0; yawIdx < 12; ++yawIdx) {
+            double yaw = static_cast<double>(yawIdx) * (30.0 * 3.14159265358979323846 / 180.0);
+            avscan::math::SE3d guess(avscan::math::SO3d::exp(avscan::math::Vec3d(0.0, 0.0, yaw)), avscan::math::Vec3d(0.0, 0.0, 0.0));
+            auto ver = _gicpVerifier.verifyLoopConstraint(clouds[i].second, merged, guess);
+            if (ver.verified && ver.fitness_rmse_m < best.fitness_rmse_m) {
+                best = ver;
+            }
+        }
+        avscan::math::SE3d T = best.verified ? best.T_target_source : avscan::math::SE3d::Identity();
+        if (best.verified) {
+            alignedCount++;
+            rmseSum += best.fitness_rmse_m;
+        }
+        merged.reserve(merged.size() + clouds[i].second.size());
+        for (auto p : clouds[i].second) {
+            avscan::math::Vec3d pw = T * avscan::math::Vec3d(p.x, p.y, p.z);
+            p.x = pw.x; p.y = pw.y; p.z = pw.z;
+            merged.push_back(p);
+        }
+    }
+
+    NSString *outPly = [projDir stringByAppendingPathComponent:@"merged_project_map.ply"];
+    avscan::exporters::PointCloudExporter::exportToPly(outPly.UTF8String, merged, true);
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _cachedGlobalCloud = std::move(merged);
+        rebuildLiveVoxelIndex(_cachedGlobalCloud, _liveDisplayVoxelIndex);
+        _latestFloorPlan = avscan::quality::QualityMonitor::generateLiveFloorPlan(
+            _cachedGlobalCloud, _poseGraph.getSubmaps(), _poseGraph.getFactors(), 0.08);
+    }
+    double meanRmseMm = (alignedCount > 1) ? (rmseSum / static_cast<double>(alignedCount - 1) * 1000.0) : 0.0;
+    return [NSString stringWithFormat:@"Merged %zu/%zu scans (%zu pts, avg GICP RMSE %.1f mm) -> merged_project_map.ply",
+            alignedCount, clouds.size(), _cachedGlobalCloud.size(), meanRmseMm];
 }
 
 - (NSString *)detectedSensorsInventorySummary {
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     NSArray<NSString *> *builtIn = [self availableBuiltInCameras];
+    [lines addObject:[NSString stringWithFormat:@"• Active Driver: %@", [self activePrimaryLidarLabel]]];
     [lines addObject:[NSString stringWithFormat:@"• Built-in Cameras: %@", [builtIn componentsJoinedByString:@", "]]];
-    [lines addObject:[NSString stringWithFormat:@"• Built-in IMU: %@",
-                      _motionManager.isDeviceMotionAvailable ? @"iOS CoreMotion 100Hz (Available)" : @"Unavailable"]];
-    [lines addObject:[NSString stringWithFormat:@"• Built-in Positioning: %@", [self gpsStatusSummary]]];
-    [lines addObject:[NSString stringWithFormat:@"• Built-in Depth: %@", [self depthStatusSummary]]];
+    [lines addObject:[NSString stringWithFormat:@"• IMU: %@", [self imuStatusSummary]]];
+    [lines addObject:[NSString stringWithFormat:@"• Positioning: %@", [self gpsStatusSummary]]];
+    [lines addObject:[NSString stringWithFormat:@"• Depth: %@", [self depthStatusSummary]]];
     NSString *usbDiag = _cameraManager ? [_cameraManager externalUsbDiagnosticSummary] : @"UVC unavailable";
     [lines addObject:[NSString stringWithFormat:@"• External USB-C Cameras: %@", usbDiag]];
     auto pkt = [self currentPacketStats];
@@ -1011,7 +1705,7 @@ struct IosExtraLidarConfig {
     [lines addObject:[NSString stringWithFormat:@"• Primary LiDAR: %@ (IPs seen: %@)",
                       pkt.msop_packets_valid > 0
                           ? [NSString stringWithFormat:@"LIVE (%llu pkts)", (unsigned long long)pkt.msop_packets_valid]
-                          : @"Waiting / Offline",
+                          : (_lidarEnabled ? @"Waiting / Offline" : @"OFF"),
                       ipList]];
     [lines addObject:[NSString stringWithFormat:@"• Multi-LiDAR Sync: %@", [self multiLidarSyncStatusSummary]]];
     return [lines componentsJoinedByString:@"\n"];
@@ -1224,17 +1918,17 @@ struct IosExtraLidarConfig {
 
 - (NSString *)sensorConfigSummary {
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    if (_lidarEnabled) {
-        size_t extraOn = 0;
-        {
-            std::lock_guard<std::mutex> slk(_secLidarMutex);
-            for (const auto &c : _extraLidarConfigs) if (c.enabled) extraOn++;
-        }
-        if (extraOn > 0) {
-            [parts addObject:[NSString stringWithFormat:@"%zu× LiDAR", extraOn + 1]];
-        } else {
-            [parts addObject:@"LiDAR"];
-        }
+    size_t extraOn = 0;
+    {
+        std::lock_guard<std::mutex> slk(_secLidarMutex);
+        for (const auto &c : _extraLidarConfigs) if (c.enabled) extraOn++;
+    }
+    if (_lidarEnabled && extraOn > 0) {
+        [parts addObject:[NSString stringWithFormat:@"%zu× LiDAR", extraOn + 1]];
+    } else if (_lidarEnabled) {
+        [parts addObject:@"LiDAR #1"];
+    } else if (extraOn > 0) {
+        [parts addObject:[NSString stringWithFormat:@"LiDAR #2+ (%zu Standalone)", extraOn]];
     }
     if (_primaryCameraEnabled && _enabledCameraSet.count > 0) {
         [parts addObject:[NSString stringWithFormat:@"%lu Cam (%@)",
@@ -1359,11 +2053,14 @@ struct IosExtraLidarConfig {
         _lastLoopKeyframeId = 0;
         _prevOdomPos = avscan::math::Vec3d(0.0, 0.0, 0.0);
         _hasPrevOdomPos = false;
+        const bool wantLidarGeom = (_primaryGeometryMode != 2 && _primaryGeometryMode != 3);
+        const bool anyLidarOn = wantLidarGeom && (_lidarEnabled || [self hasAnyEnabledExtraLidar]);
         _visualFrameCount = 0;
         _hasVisualKeyframePos = false;
-        _usingVisualOnlyMode.store(!_lidarEnabled);
+        _usingVisualOnlyMode.store(!anyLidarOn);
         _usingMultiLidarAgnostic.store(false);
-        _lastLidarArrivalSec.store(_lidarEnabled ? CACurrentMediaTime() : 0.0);
+        _lastPrimaryLidarArrivalSec.store(0.0);
+        _lastLidarArrivalSec.store(anyLidarOn ? CACurrentMediaTime() : 0.0);
         _lastAiryImuArrivalSec.store(0.0);
         _secLidarFrameCount.store(0);
         _hostImuSampleCount.store(0);
@@ -1379,6 +2076,8 @@ struct IosExtraLidarConfig {
         }
         {
             std::lock_guard<std::mutex> slk(_secLidarMutex);
+            _promotedPrimaryLidarId.clear();
+            _extraLidarRuntime.clear();
             _extraLidarLatest.clear();
             _extraLidarFrameCounts.clear();
         }
@@ -1399,58 +2098,23 @@ struct IosExtraLidarConfig {
     _resourceController.setOperatingMode(avscan::core::OperatingMode::MAPPING_DENSE);
 
     const bool allowExt = avscan::licensing::LicenseManager::instance().currentEntitlements().external_sensors;
+    const bool anyLidarRequested = (_primaryGeometryMode != 2 && _primaryGeometryMode != 3) &&
+                                   (_lidarEnabled || [self hasAnyEnabledExtraLidar]);
     _lastLicenseNotice = @"";
     if (!allowExt) {
         // Free tier: native iPad/iPhone Front+Rear cameras, iOS LiDAR/ARKit depth, and CoreMotion IMU are allowed.
         // External Ethernet Airy & external USB-C cameras require a paid or permanent comp license.
-        if (_lidarEnabled) {
+        if (anyLidarRequested) {
             auto chk = avscan::licensing::LicenseManager::instance().checkSensorEntitlement(
                 avscan::licensing::SensorOrigin::EXTERNAL_AV, "RoboSense Airy LiDAR");
             _lastLicenseNotice = [NSString stringWithUTF8String:chk.upgrade_prompt.c_str()];
         }
         _usingVisualOnlyMode.store(true);
         _lastLidarArrivalSec.store(0.0);
-    } else {
-        NSString *rawPath = [_activeProjectDir stringByAppendingPathComponent:@"raw_capture.avraw"];
-        _udpReceiver->startRawRecording(rawPath.UTF8String);
-        if (!_udpReceiver->isRunning()) {
-            _udpReceiver->start();
-        }
-
-        // Start dedicated UDP receivers ONLY for extra LiDARs on distinct non-colliding ports
-        // (Any extra LiDAR sharing primary port 6699 is automatically demuxed by source IP inside _udpReceiver!)
-        {
-            std::lock_guard<std::mutex> slk(_secLidarMutex);
-            for (auto &rx : _extraLidarReceivers) { if (rx) rx->stop(); }
-            _extraLidarReceivers.clear();
-            if (_lidarEnabled) {
-                for (const auto &cfg : _extraLidarConfigs) {
-                    if (!cfg.enabled) continue;
-                    if (cfg.msop_port == _netConfig.msop_port) continue; // Handled zero-collision by primary demux!
-                    avscan::sensors::AiryNetworkConfig secCfg = _netConfig;
-                    secCfg.sensor_ip = cfg.sensor_ip;
-                    secCfg.msop_port = cfg.msop_port;
-                    secCfg.difop_port = cfg.difop_port;
-                    secCfg.imu_port = cfg.imu_port;
-                    auto rx = std::make_unique<avscan::sensors::AiryUdpReceiver>(secCfg);
-                    std::string lidId = cfg.id;
-                    AVScanCoreBridge * __weak weakSelf = self;
-                    rx->setCallbacks(
-                        [weakSelf, lidId](const avscan::core::LidarFrame &secFrame) {
-                            AVScanCoreBridge *strongSelf = weakSelf;
-                            if (!strongSelf) return;
-                            std::lock_guard<std::mutex> lk(strongSelf->_secLidarMutex);
-                            strongSelf->_extraLidarLatest[lidId] = secFrame;
-                            strongSelf->_extraLidarFrameCounts[lidId]++;
-                            strongSelf->_secLidarFrameCount.fetch_add(1);
-                        },
-                        [](const avscan::core::ImuMeasurement &) {},
-                        [](const avscan::core::AiryFactoryCalibration &) {});
-                    rx->start();
-                    _extraLidarReceivers.push_back(std::move(rx));
-                }
-            }
-        }
+    } else if (anyLidarRequested) {
+        // Starts primary UDP receiver (with IP demux) AND ALL enabled extra LiDAR receivers — works for
+        // Primary alone, Dual/Multi-LiDAR, AND LiDAR #2 standalone when Primary is OFF!
+        [self syncExtraLidarReceiversForScanning:YES];
     }
 
     // Start built-in iOS CoreLocation GPS + Compass Positioning (Free Tier native sensor + external RTK fallback)
@@ -1484,17 +2148,18 @@ struct IosExtraLidarConfig {
             }
             [allowedCams addObject:cn];
         }
-        if (allowedCams.count == 0) [allowedCams addObject:@"Built-in Rear"];
-        [_cameraManager startCaptureWithCameraNames:allowedCams enableArkitDepth:_depthEnabled];
+        if (allowedCams.count > 0) {
+            [_cameraManager startCaptureWithCameraNames:allowedCams enableArkitDepth:_depthEnabled];
+        }
     }
 
-    // Start 100Hz iPad/iPhone built-in CoreMotion IMU so camera-only (LiDAR-less) VIO works standalone!
-    if (_imuEnabled && _motionManager.isDeviceMotionAvailable) {
+    // Start 100Hz iPad/iPhone built-in CoreMotion IMU when enabled in per-IMU selection (0/1/N parity!)
+    if ([self isImuIdAllowed:@"ios_coremotion_imu"] && _motionManager.isDeviceMotionAvailable) {
         _motionManager.deviceMotionUpdateInterval = 0.01; // 100 Hz
         AVScanCoreBridge * __weak weakSelf = self;
         [_motionManager startDeviceMotionUpdatesToQueue:_imuQueue withHandler:^(CMDeviceMotion *motion, NSError *error) {
             AVScanCoreBridge *strongSelf = weakSelf;
-            if (!strongSelf || !motion || error || !strongSelf->_imuEnabled) return;
+            if (!strongSelf || !motion || error || ![strongSelf isImuIdAllowed:@"ios_coremotion_imu"]) return;
             avscan::core::ImuMeasurement imu;
             const double nowSec = CACurrentMediaTime();
             imu.timestamp_sec = nowSec;
@@ -1505,8 +2170,9 @@ struct IosExtraLidarConfig {
                 (motion.gravity.y + motion.userAcceleration.y) * 9.80665,
                 (motion.gravity.z + motion.userAcceleration.z) * 9.80665);
             strongSelf->_hostImuSampleCount.fetch_add(1);
-            // If primary LiDAR is active without its own IMU stream (>0.5s gap), feed iOS 100Hz IMU to synchronizer
-            if (strongSelf->_lidarEnabled && (nowSec - strongSelf->_lastAiryImuArrivalSec.load()) > 0.5 &&
+            // If active LiDAR (Primary OR Standalone LiDAR #2) has no Airy IMU (>0.5s gap), feed iOS 100Hz IMU
+            const bool anyLid = strongSelf->_lidarEnabled || [strongSelf hasAnyEnabledExtraLidar];
+            if (anyLid && (nowSec - strongSelf->_lastAiryImuArrivalSec.load()) > 0.5 &&
                 !strongSelf->_isTerrestrialStationActive) {
                 strongSelf->_synchronizer.pushImu(imu, nowSec);
             }
@@ -1544,13 +2210,12 @@ struct IosExtraLidarConfig {
             [self->_locationManager stopUpdatingHeading];
         }
     });
-    {
-        std::lock_guard<std::mutex> slk(_secLidarMutex);
-        for (auto &rx : _extraLidarReceivers) { if (rx) rx->stop(); }
-        _extraLidarReceivers.clear();
-    }
     [_cameraManager stopCapture];
     _udpReceiver->stopRawRecording();
+    {
+        std::lock_guard<std::mutex> slk(_secLidarMutex);
+        for (auto &rx : _extraLidarReceivers) { if (rx) rx->stopRawRecording(); }
+    }
 }
 
 - (void)slamProcessingLoop {
@@ -1573,13 +2238,16 @@ struct IosExtraLidarConfig {
             }
         }
 
+        const bool wantLidarGeom = (_primaryGeometryMode != 2 && _primaryGeometryMode != 3);
+        const bool anyLidarEnabled = wantLidarGeom && (_lidarEnabled || [self hasAnyEnabledExtraLidar]);
         avscan::sync::SyncBundle bundle;
-        bool hasLidarBundle = _lidarEnabled && _synchronizer.popSyncBundle(bundle);
+        bool hasLidarBundle = anyLidarEnabled && _synchronizer.popSyncBundle(bundle);
         if (!hasLidarBundle) {
-            // Standalone iOS Visual-Inertial / Native Apple LiDAR Depth / Dual-Cam / GPS SLAM when external LiDAR is OFF or absent > 1.5 s
+            // Standalone iOS Visual-Inertial / Native Apple LiDAR Depth / Dual-Cam / GPS SLAM when LiDAR is OFF or absent > 1.5 s
             const double nowSec = CACurrentMediaTime();
-            const bool lidarAbsent = (!_lidarEnabled) || ((nowSec - _lastLidarArrivalSec.load()) > 1.5);
-            if (lidarAbsent && (_primaryCameraEnabled || _depthEnabled)) {
+            const bool lidarAbsent = (!anyLidarEnabled) || ((nowSec - _lastLidarArrivalSec.load()) > 1.5);
+            const bool allowVisualFallback = (_primaryGeometryMode != 1);
+            if (lidarAbsent && allowVisualFallback && (_primaryCameraEnabled || _depthEnabled)) {
                 avscan::slam::UniversalSensorBundle agBundle;
                 bool gotInput = false;
                 auto ensureGray = [](avscan::core::RgbFrame &f) {
@@ -1600,7 +2268,7 @@ struct IosExtraLidarConfig {
                     const bool hasSecondary = _dualFrontRearCameraEnabled && _hasNewSecondaryRgb &&
                                               (!_latestSecondaryRgb.rgb_bytes.empty() || !_latestSecondaryRgb.gray_bytes.empty());
                     const bool hasAnyExtraCam = !_extraCameraLatest.empty();
-                    const bool hasDepth = _depthEnabled && _hasNewIosDepth && _latestIosDepthFrame.valid();
+                    const bool hasDepth = (_primaryGeometryMode != 3) && _depthEnabled && _hasNewIosDepth && _latestIosDepthFrame.valid();
 
                     if (hasPrimary || hasSecondary || hasAnyExtraCam || hasDepth) {
                         if (hasPrimary) {
@@ -1630,10 +2298,7 @@ struct IosExtraLidarConfig {
                             extraCam.sensor_id = kv.first;
                             extraCam.frame = std::move(kv.second);
                             ensureGray(extraCam.frame);
-                            extraCam.T_cam_lidar = (kv.first == "Built-in Front")
-                                ? avscan::math::SE3d(avscan::math::SO3d::exp(avscan::math::Vec3d(0.0, 0.0, 3.14159265358979323846)),
-                                                     avscan::math::Vec3d(0.0, 0.0, 0.0))
-                                : _calibProfile.T_cam_lidar;
+                            extraCam.T_cam_lidar = [self extrinsicForCameraName:kv.first];
                             agBundle.extra_rgb_frames.push_back(std::move(extraCam));
                         }
                         _extraCameraLatest.clear();
@@ -1712,14 +2377,28 @@ struct IosExtraLidarConfig {
         avscan::core::LidarFrame worldFrame;
         avscan::slam::EstimatorMetrics metrics;
 
-        // Collect ALL live secondary/extra LiDAR frames (configured extra ports + auto-demuxed distinct IPs on 6699!)
+        // Collect ALL live secondary/extra LiDAR frames (skipping whichever LiDAR is currently promoted as Primary!)
+        const double bundleHostNow = CACurrentMediaTime();
         std::vector<avscan::slam::ExtrinsicLidarInput> extraLidarsNow;
-        bool hasAnyExtraLidarEnabled = false;
         {
             std::lock_guard<std::mutex> slk(_secLidarMutex);
+            auto populateExtraMeta = [&](const std::string &sid, avscan::slam::ExtrinsicLidarInput &inp) {
+                auto rtIt = _extraLidarRuntime.find(sid);
+                if (rtIt != _extraLidarRuntime.end()) {
+                    inp.host_receive_time_sec = rtIt->second.latest_host_time_sec;
+                    if (rtIt->second.has_factory_calib) {
+                        inp.T_sec_imu_lidar = rtIt->second.factory_calib.T_imu_lidar;
+                        inp.has_sec_factory_calib = true;
+                    }
+                    if (rtIt->second.has_gravity) {
+                        inp.sec_gravity_body = rtIt->second.gravity_ema;
+                        inp.has_sec_gravity = true;
+                    }
+                }
+            };
             for (const auto &cfg : _extraLidarConfigs) {
                 if (!cfg.enabled) continue;
-                hasAnyExtraLidarEnabled = true;
+                if (!_promotedPrimaryLidarId.empty() && cfg.id == _promotedPrimaryLidarId) continue;
                 auto it = _extraLidarLatest.find(cfg.id);
                 if (it != _extraLidarLatest.end() && !it->second.points.empty()) {
                     avscan::slam::ExtrinsicLidarInput inp;
@@ -1728,18 +2407,21 @@ struct IosExtraLidarConfig {
                     it->second.points.clear();
                     inp.T_primary_sensor = avscan::math::SE3d::Identity();
                     inp.auto_calibrate_extrinsic = cfg.auto_calibrate_extrinsic;
+                    populateExtraMeta(cfg.id, inp);
                     extraLidarsNow.push_back(std::move(inp));
                 }
             }
-            // Also fuse any auto-discovered secondary Airy IP streaming on primary port 6699 when multi-LiDAR is enabled
+            // Also fuse any auto-discovered secondary Airy IP streaming on primary port 6699 when Primary is active
             for (auto &kv : _extraLidarLatest) {
                 if (kv.first.rfind("auto_", 0) == 0 && !kv.second.points.empty()) {
+                    if (!_promotedPrimaryLidarId.empty() && kv.first == _promotedPrimaryLidarId) continue;
                     avscan::slam::ExtrinsicLidarInput inp;
                     inp.sensor_id = kv.first;
                     inp.frame = std::move(kv.second);
                     kv.second.points.clear();
                     inp.T_primary_sensor = avscan::math::SE3d::Identity();
                     inp.auto_calibrate_extrinsic = true;
+                    populateExtraMeta(kv.first, inp);
                     extraLidarsNow.push_back(std::move(inp));
                 }
             }
@@ -1755,7 +2437,7 @@ struct IosExtraLidarConfig {
                 avscan::slam::ExtrinsicRgbInput ec;
                 ec.sensor_id = kv.first;
                 ec.frame = std::move(kv.second);
-                ec.T_cam_lidar = _calibProfile.T_cam_lidar;
+                ec.T_cam_lidar = [self extrinsicForCameraName:kv.first];
                 extraCamsNow.push_back(std::move(ec));
             }
             _extraCameraLatest.clear();
@@ -1768,11 +2450,12 @@ struct IosExtraLidarConfig {
 
         std::lock_guard<std::mutex> lock(_stateMutex);
         // UNIFIED ENGINE (Identical to Windows & Linux DesktopSessionController):
-        // Always route Single-LiDAR, Dual-LiDAR, Multi-Camera & GPS through _agnosticEngine
+        // Always route Single-LiDAR, Standalone LiDAR #2, Dual-LiDAR, Multi-Camera & GPS through _agnosticEngine
         // with _factoryCalib applied so there is NEVER a split engine or missing T_imu_lidar!
         _usingMultiLidarAgnostic.store(true);
         avscan::slam::UniversalSensorBundle uBundle;
         uBundle.timestamp_sec = bundle.lidar_frame.timestamp_end_sec;
+        uBundle.host_receive_time_sec = bundleHostNow;
         uBundle.lidar_frame = bundle.lidar_frame;
         uBundle.imu_measurements = bundle.imu_measurements;
         if (bundle.rgb_frame.has_value()) uBundle.rgb_frame = bundle.rgb_frame;
@@ -2213,9 +2896,11 @@ struct IosExtraLidarConfig {
             _autoCalibrator.seedFromMountProfile(ext);
         }
         if (_isScanning) {
-            AVCameraAcquisitionMode targetMode = [self preferredCameraModeForActiveProfileUseArkit:NO];
-            if (_cameraManager.activeMode != targetMode) {
-                [_cameraManager startCaptureWithMode:targetMode];
+            if (_primaryCameraEnabled && _enabledCameraSet.count > 0) {
+                // Preserve user's multi-camera selection (e.g. 336L + Built-in Rear) instead of forcing single-cam!
+                [_cameraManager startCaptureWithCameraNames:[self enabledCameraNames] enableArkitDepth:_depthEnabled];
+            } else {
+                [_cameraManager stopCapture];
             }
         }
         return YES;
@@ -2253,6 +2938,10 @@ struct IosExtraLidarConfig {
 - (void)updateNetworkConfig:(const avscan::sensors::AiryNetworkConfig &)config {
     _netConfig = config;
     _discovery->setConfig(config);
+    if (_udpReceiver) {
+        _udpReceiver->updateConfig(config);
+    }
+    [self syncExtraLidarReceiversForScanning:_isScanning];
 }
 
 - (avscan::sensors::AiryNetworkConfig)currentNetworkConfig {

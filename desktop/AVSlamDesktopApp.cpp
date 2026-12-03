@@ -538,55 +538,87 @@ int main(int argc, char** argv) {
                 }
 
                 if (ImGui::BeginMenu("LiDAR")) {
-                    if (ImGui::MenuItem("Auto (RoboSense Airy UDP)", nullptr, tog.lidar_mode == avscan::desktop::SensorSelectionMode::AUTO)) {
-                        controller.setLidarSelection(avscan::desktop::SensorSelectionMode::AUTO);
-                    }
-                    if (ImGui::MenuItem("None (Off)", nullptr, tog.lidar_mode == avscan::desktop::SensorSelectionMode::DISABLED_NONE)) {
-                        controller.setLidarSelection(avscan::desktop::SensorSelectionMode::DISABLED_NONE);
+                    if (ImGui::MenuItem("Refresh Connected Sensors")) {
+                        controller.refreshDetectedHardware();
                     }
                     ImGui::Separator();
-                    if (ImGui::MenuItem("Multi-LiDAR / Multi-Camera Array...")) {
+                    bool prim_en = (tog.lidar_mode != avscan::desktop::SensorSelectionMode::DISABLED_NONE);
+                    auto ncfg = controller.currentNetworkConfig();
+                    std::string prim_lbl = "LiDAR #1 (Primary " + ncfg.sensor_ip + ":" + std::to_string(ncfg.msop_port) + ")";
+                    if (ImGui::MenuItem(prim_lbl.c_str(), nullptr, prim_en)) {
+                        controller.setLidarSelection(prim_en
+                            ? avscan::desktop::SensorSelectionMode::DISABLED_NONE
+                            : avscan::desktop::SensorSelectionMode::AUTO);
+                    }
+                    auto lids_menu = controller.extraLidarConfigs();
+                    for (size_t li = 0; li < lids_menu.size(); ++li) {
+                        auto lc = lids_menu[li];
+                        std::string llbl = lc.id + " (" + lc.sensor_ip + ":" + std::to_string(lc.msop_port) + ")";
+                        if (ImGui::MenuItem(llbl.c_str(), nullptr, lc.enabled)) {
+                            lc.enabled = !lc.enabled;
+                            controller.updateExtraLidarConfig(li, lc);
+                        }
+                    }
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("All LiDARs OFF (None)")) {
+                        controller.setLidarSelection(avscan::desktop::SensorSelectionMode::DISABLED_NONE);
+                        for (size_t li = 0; li < lids_menu.size(); ++li) {
+                            auto lc = lids_menu[li];
+                            lc.enabled = false;
+                            controller.updateExtraLidarConfig(li, lc);
+                        }
+                    }
+                    if (ImGui::MenuItem("Multi-LiDAR / Sensor Array Settings...")) {
                         show_multi_rig_window = true;
                     }
                     ImGui::EndMenu();
                 }
 
                 if (ImGui::BeginMenu("Camera")) {
+                    if (ImGui::MenuItem("Refresh Connected Cameras (USB-C / VITURE / 336L)")) {
+                        controller.refreshDetectedHardware();
+                    }
+                    ImGui::Separator();
                     if (ImGui::MenuItem("Auto-Select (Prefer Orbbec 336L / VITURE Central RGB)", nullptr, tog.rgb_mode == avscan::desktop::SensorSelectionMode::AUTO)) {
                         controller.setRgbSelection(avscan::desktop::SensorSelectionMode::AUTO);
                     }
-                    if (ImGui::MenuItem("None (Off)", nullptr, tog.rgb_mode == avscan::desktop::SensorSelectionMode::DISABLED_NONE)) {
+                    if (ImGui::MenuItem("None (All Cameras Off)", nullptr, tog.rgb_mode == avscan::desktop::SensorSelectionMode::DISABLED_NONE)) {
                         controller.setRgbSelection(avscan::desktop::SensorSelectionMode::DISABLED_NONE);
                     }
                     ImGui::Separator();
+                    ImGui::TextDisabled("Toggle 0, 1, or Multiple Cameras:");
                     for (const auto& cname : controller.availableCameraNames()) {
-                        bool sel = (tog.rgb_mode == avscan::desktop::SensorSelectionMode::ENABLED_SPECIFIC && tog.rgb_device_name == cname);
+                        bool sel = controller.isCameraSelected(cname);
                         if (ImGui::MenuItem(cname.c_str(), nullptr, sel)) {
-                            controller.setRgbSelection(avscan::desktop::SensorSelectionMode::ENABLED_SPECIFIC, cname);
+                            controller.setCameraSelected(cname, !sel);
                         }
                     }
                     ImGui::Separator();
-                    if (ImGui::MenuItem("Multi-Camera Array (Add Secondary Cams)...")) {
+                    if (ImGui::MenuItem("Multi-Camera Array & Offsets...")) {
                         show_multi_rig_window = true;
                     }
                     ImGui::EndMenu();
                 }
 
                 if (ImGui::BeginMenu("Depth")) {
+                    if (ImGui::MenuItem("Refresh Depth Sensors (336L / VITURE)")) {
+                        controller.refreshDetectedHardware();
+                    }
+                    ImGui::Separator();
                     if (ImGui::MenuItem("Auto (Best: Orbbec 336L / VITURE Stereo 136mm)", nullptr, tog.depth_mode == avscan::desktop::SensorSelectionMode::AUTO)) {
                         controller.setDepthSelection(avscan::desktop::SensorSelectionMode::AUTO);
                     }
-                    if (ImGui::MenuItem("None (Off)", nullptr, tog.depth_mode == avscan::desktop::SensorSelectionMode::DISABLED_NONE)) {
+                    if (ImGui::MenuItem("None (All Depth Off)", nullptr, tog.depth_mode == avscan::desktop::SensorSelectionMode::DISABLED_NONE)) {
                         controller.setDepthSelection(avscan::desktop::SensorSelectionMode::DISABLED_NONE);
                     }
                     auto depth_sources = controller.availableDepthSources();
                     if (!depth_sources.empty()) {
                         ImGui::Separator();
+                        ImGui::TextDisabled("Toggle 0, 1, or Multiple Depth Sources:");
                         for (const auto& ds : depth_sources) {
-                            bool sel = (tog.depth_mode == avscan::desktop::SensorSelectionMode::ENABLED_SPECIFIC &&
-                                        tog.depth_source_id == ds.id);
+                            bool sel = controller.isDepthSourceSelected(ds.id);
                             if (ImGui::MenuItem(ds.display_name.c_str(), nullptr, sel)) {
-                                controller.setDepthSelection(avscan::desktop::SensorSelectionMode::ENABLED_SPECIFIC, ds.id);
+                                controller.setDepthSourceSelected(ds.id, !sel);
                             }
                         }
                     }
@@ -594,29 +626,50 @@ int main(int argc, char** argv) {
                 }
 
                 if (ImGui::BeginMenu("IMU")) {
+                    if (ImGui::MenuItem("Refresh IMUs (uINS-3 / Airy / VITURE / 336L / Host)")) {
+                        controller.refreshDetectedHardware();
+                    }
+                    ImGui::Separator();
                     if (ImGui::MenuItem("Auto (Best: uINS-3/IMX-5 > Airy > VITURE > 336L > Host)", nullptr,
                                         tog.imu_mode == avscan::desktop::SensorSelectionMode::AUTO)) {
                         controller.setImuSelection(avscan::desktop::SensorSelectionMode::AUTO);
                     }
-                    if (ImGui::MenuItem("None (Off)", nullptr, tog.imu_mode == avscan::desktop::SensorSelectionMode::DISABLED_NONE)) {
+                    if (ImGui::MenuItem("None (All IMUs Off)", nullptr, tog.imu_mode == avscan::desktop::SensorSelectionMode::DISABLED_NONE)) {
                         controller.setImuSelection(avscan::desktop::SensorSelectionMode::DISABLED_NONE);
                     }
                     ImGui::Separator();
+                    ImGui::TextDisabled("Toggle 0, 1, or Multiple IMUs:");
                     for (const auto& imu : controller.availableImuSources()) {
-                        bool sel = (tog.imu_mode == avscan::desktop::SensorSelectionMode::ENABLED_SPECIFIC && tog.imu_source_id == imu.id);
+                        bool sel = controller.isImuSourceSelected(imu.id);
                         if (ImGui::MenuItem(imu.display_name.c_str(), nullptr, sel)) {
-                            controller.setImuSelection(avscan::desktop::SensorSelectionMode::ENABLED_SPECIFIC, imu.id);
+                            controller.setImuSourceSelected(imu.id, !sel);
                         }
                     }
                     ImGui::EndMenu();
                 }
 
                 if (ImGui::BeginMenu("GPS/RTK")) {
-                    if (ImGui::MenuItem("Auto (NMEA / RTK)", nullptr, tog.gnss_mode == avscan::desktop::SensorSelectionMode::AUTO)) {
+                    if (ImGui::MenuItem("ON / Auto (NMEA / Dual-RTK)", nullptr, tog.gnss_mode == avscan::desktop::SensorSelectionMode::AUTO)) {
                         controller.setGnssSelection(avscan::desktop::SensorSelectionMode::AUTO);
                     }
-                    if (ImGui::MenuItem("None (Off)", nullptr, tog.gnss_mode == avscan::desktop::SensorSelectionMode::DISABLED_NONE)) {
+                    if (ImGui::MenuItem("OFF (None)", nullptr, tog.gnss_mode == avscan::desktop::SensorSelectionMode::DISABLED_NONE)) {
                         controller.setGnssSelection(avscan::desktop::SensorSelectionMode::DISABLED_NONE);
+                    }
+                    auto g_list = controller.extraGnssConfigs();
+                    if (!g_list.empty()) {
+                        ImGui::Separator();
+                        for (size_t gi = 0; gi < g_list.size(); ++gi) {
+                            auto gc = g_list[gi];
+                            std::string gl = gc.id + " (" + gc.serial_port + ")";
+                            if (ImGui::MenuItem(gl.c_str(), nullptr, gc.enabled)) {
+                                gc.enabled = !gc.enabled;
+                                controller.updateExtraGnssConfig(gi, gc);
+                            }
+                        }
+                    }
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Configure Extra RTK/Serial Ports...")) {
+                        show_multi_rig_window = true;
                     }
                     ImGui::EndMenu();
                 }
@@ -814,9 +867,11 @@ int main(int argc, char** argv) {
                            controller.activeProjectName().c_str(),
                            controller.activeScanName().c_str(),
                            controller.activeScanFloorLevel().c_str());
+        const char* rtk_hud = (controller.sensorToggles().gnss_mode == avscan::desktop::SensorSelectionMode::DISABLED_NONE)
+            ? "OFF"
+            : (agnostic_status.gnss_rtk_locked ? "LOCKED" : "STANDBY");
         ImGui::TextColored(ImVec4(0.22f, 0.74f, 0.97f, 1.0f), "AGNOSTIC MODE: %s  |  RTK: %s",
-                           agnostic_status.mode_summary.c_str(),
-                           agnostic_status.gnss_rtk_locked ? "LOCKED" : "STANDBY");
+                           agnostic_status.mode_summary.c_str(), rtk_hud);
         ImGui::Text("PRIMARY: %s", controller.primaryGeometryStatusSummary().c_str());
         ImGui::Text("PTS: %zu  |  LOOPS: %zu  |  LOSS: %.2f%%  |  %.1f ms/sweep",
                     cloud.size(), controller.loopClosureCount(),
@@ -1186,9 +1241,41 @@ int main(int argc, char** argv) {
                 ImGui::TextDisabled("%s", rec.summary.c_str());
             }
             ImGui::Separator();
-            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "SECONDARY LiDAR SENSORS (Fused into Primary Sweep)");
+            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "LIDAR ARRAY (Enable None, #1 Alone, #2 Alone, or Multi-LiDAR!)");
+            ImGui::TextDisabled("Active SLAM Driver: %s", controller.activePrimaryLidarLabel().c_str());
+            {
+                auto tog_l = controller.sensorToggles();
+                bool prim_en = (tog_l.lidar_mode != avscan::desktop::SensorSelectionMode::DISABLED_NONE);
+                auto pcfg = controller.currentNetworkConfig();
+                bool pch = false;
+                if (ImGui::Checkbox("lidar_1 (Primary)", &prim_en)) {
+                    controller.setLidarSelection(prim_en
+                        ? avscan::desktop::SensorSelectionMode::AUTO
+                        : avscan::desktop::SensorSelectionMode::DISABLED_NONE);
+                }
+                ImGui::SameLine();
+                char pip[32]{};
+                std::strncpy(pip, pcfg.sensor_ip.c_str(), sizeof(pip) - 1);
+                ImGui::SetNextItemWidth(115);
+                if (ImGui::InputText("IP##prim", pip, sizeof(pip))) { pcfg.sensor_ip = pip; pch = true; }
+                ImGui::SameLine();
+                int pmp = pcfg.msop_port, pdp = pcfg.difop_port, pim = pcfg.imu_port;
+                ImGui::SetNextItemWidth(62);
+                if (ImGui::InputInt("MSOP##prim", &pmp, 0)) { pcfg.msop_port = static_cast<uint16_t>(std::clamp(pmp, 1, 65535)); pch = true; }
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(62);
+                if (ImGui::InputInt("DIFOP##prim", &pdp, 0)) { pcfg.difop_port = static_cast<uint16_t>(std::clamp(pdp, 1, 65535)); pch = true; }
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(62);
+                if (ImGui::InputInt("IMU##prim", &pim, 0)) { pcfg.imu_port = static_cast<uint16_t>(std::clamp(pim, 1, 65535)); pch = true; }
+                if (pch) controller.updateNetworkConfig(pcfg);
+            }
             if (ImGui::Button("+ Add Secondary LiDAR")) {
                 controller.addExtraLidarConfig();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Refresh Connected Sensors")) {
+                controller.refreshDetectedHardware();
             }
             auto lids = controller.extraLidarConfigs();
             auto lid_calibs = controller.lidarExtrinsicStatuses();

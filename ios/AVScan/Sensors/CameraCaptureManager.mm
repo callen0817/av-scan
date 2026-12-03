@@ -35,6 +35,12 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
 @implementation CameraCaptureManager {
     AVCaptureSession *_avSession;
     AVCaptureSession *_auxExternalSession;
+    dispatch_source_t _timeShareTimer;
+    NSArray<NSString *> *_timeShareBuiltInNames;
+    NSString *_timeShareExtName;
+    BOOL _timeShareShowingExt;
+    NSArray<NSString *> *_lastRequestedCamNames;
+    BOOL _lastRequestedEnableDepth;
     AVCaptureDeviceDiscoverySession *_externalVideoDiscovery;
     AVCaptureDevice *_videoDevice;
     AVCaptureVideoDataOutput *_secondaryOutput;
@@ -114,6 +120,10 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(onAvSessionRuntimeError:)
                                                      name:AVCaptureSessionRuntimeErrorNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onAvSessionWasInterrupted:)
+                                                     name:AVCaptureSessionWasInterruptedNotification
                                                    object:nil];
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(onAvSessionInterruptionEnded:)
@@ -328,7 +338,13 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
         [result addObject:@{@"name": @"Built-in Ultra-Wide", @"isExternal": @(NO), @"uniqueID": uw.uniqueID ?: @"ultrawide"}];
     }
     for (AVCaptureDevice *dev in [self allExternalUsbDevices]) {
-        NSString *nm = dev.localizedName.length > 0 ? dev.localizedName : @"USB-C Camera";
+        NSString *rawName = dev.localizedName.length > 0 ? dev.localizedName : @"USB-C Camera";
+        NSString *lo = [rawName lowercaseString];
+        NSString *nm = rawName;
+        if (([lo containsString:@"usb2.0 pc camera"] || [lo containsString:@"sonix"]) &&
+            ![lo containsString:@"viture"]) {
+            nm = [NSString stringWithFormat:@"VITURE / %@", rawName];
+        }
         [result addObject:@{@"name": nm, @"isExternal": @(YES), @"uniqueID": dev.uniqueID ?: nm}];
     }
     return result;
@@ -352,6 +368,13 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
 }
 
 - (void)stopCaptureLockedOnSessionQueue {
+    if (_timeShareTimer) {
+        dispatch_source_cancel(_timeShareTimer);
+        _timeShareTimer = nil;
+    }
+    _timeShareBuiltInNames = nil;
+    _timeShareExtName = nil;
+    _timeShareShowingExt = NO;
     if (_arSession) {
         _arSession.delegate = nil;
         [_arSession pause];
@@ -955,10 +978,171 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
     }
     NSString *lower = [name lowercaseString];
     for (AVCaptureDevice *dev in extDevs) {
-        if ([[dev.localizedName lowercaseString] containsString:lower]) return dev;
+        NSString *devLo = [(dev.localizedName ?: @"") lowercaseString];
+        if ([devLo containsString:lower] || (devLo.length > 0 && [lower containsString:devLo])) return dev;
     }
     if (extDevs.count > 0) return [self discoverBestExternalUsbCamera];
     return nil;
+}
+
+- (AVCaptureSession *)buildSingleExternalSessionLockedForName:(NSString *)extName {
+    AVCaptureDevice *extDev = [self findCaptureDeviceForName:extName];
+    if (!extDev) return nil;
+    AVCaptureSession *sess = [[AVCaptureSession alloc] init];
+    [sess beginConfiguration];
+    NSError *err = nil;
+    AVCaptureDeviceInput *extIn = [AVCaptureDeviceInput deviceInputWithDevice:extDev error:&err];
+    AVCaptureVideoDataOutput *extOut = [[AVCaptureVideoDataOutput alloc] init];
+    extOut.alwaysDiscardsLateVideoFrames = YES;
+    extOut.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA) };
+    [extOut setSampleBufferDelegate:self queue:_captureQueue];
+    if (!extIn || ![sess canAddInput:extIn] || ![sess canAddOutput:extOut]) {
+        [sess commitConfiguration];
+        return nil;
+    }
+    [sess addInput:extIn];
+    [sess addOutput:extOut];
+    // Prefer crisp 1280x800 / 1280x720 / 640x480 color format
+    AVCaptureDeviceFormat *bestUsb = nil;
+    int bestScore = -1000;
+    for (AVCaptureDeviceFormat *fmt in extDev.formats) {
+        CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription);
+        if (d.width <= 0 || d.height <= 0 || d.width > 1280) continue;
+        int sc = (d.width == 1280 && d.height == 800) ? 100 : ((d.width == 1280) ? 80 : ((d.width == 640) ? 60 : 20));
+        if (sc > bestScore) { bestScore = sc; bestUsb = fmt; }
+    }
+    if (bestUsb && [extDev lockForConfiguration:nil]) {
+        extDev.activeFormat = bestUsb;
+        [extDev unlockForConfiguration];
+    }
+    [sess commitConfiguration];
+    {
+        std::lock_guard<std::mutex> lock(_cbMutex);
+        _outputToCamName[(__bridge const void *)extOut] = extName.UTF8String;
+        _connectedExternalCamNameValue = [extName copy];
+    }
+    _videoDevice = extDev;
+    return sess;
+}
+
+- (AVCaptureSession *)buildBuiltInGroupSessionLockedForNames:(NSArray<NSString *> *)builtInNames {
+    if (builtInNames.count == 0) return nil;
+    if (builtInNames.count == 1 || ![AVCaptureMultiCamSession isMultiCamSupported]) {
+        NSString *nm = builtInNames.firstObject;
+        AVCaptureDevice *dev = [self findCaptureDeviceForName:nm];
+        if (!dev) return nil;
+        AVCaptureSession *sess = [[AVCaptureSession alloc] init];
+        [sess beginConfiguration];
+        if ([sess canSetSessionPreset:AVCaptureSessionPreset1280x720]) sess.sessionPreset = AVCaptureSessionPreset1280x720;
+        AVCaptureDeviceInput *inp = [AVCaptureDeviceInput deviceInputWithDevice:dev error:nil];
+        AVCaptureVideoDataOutput *out = [[AVCaptureVideoDataOutput alloc] init];
+        out.alwaysDiscardsLateVideoFrames = YES;
+        out.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA) };
+        [out setSampleBufferDelegate:self queue:_captureQueue];
+        if (!inp || ![sess canAddInput:inp] || ![sess canAddOutput:out]) {
+            [sess commitConfiguration];
+            return nil;
+        }
+        [sess addInput:inp];
+        [sess addOutput:out];
+        AVCaptureConnection *conn = [out connectionWithMediaType:AVMediaTypeVideo];
+        if (conn && conn.isCameraIntrinsicMatrixDeliverySupported) conn.cameraIntrinsicMatrixDeliveryEnabled = YES;
+        [sess commitConfiguration];
+        {
+            std::lock_guard<std::mutex> lock(_cbMutex);
+            _outputToCamName[(__bridge const void *)out] = nm.UTF8String;
+        }
+        _videoDevice = dev;
+        return sess;
+    }
+
+    AVCaptureMultiCamSession *mc = [[AVCaptureMultiCamSession alloc] init];
+    [mc beginConfiguration];
+    int added = 0;
+    for (NSString *nm in builtInNames) {
+        AVCaptureDevice *dev = [self findCaptureDeviceForName:nm];
+        if (!dev) continue;
+        AVCaptureDeviceInput *inp = [AVCaptureDeviceInput deviceInputWithDevice:dev error:nil];
+        if (!inp || ![mc canAddInput:inp]) continue;
+        [mc addInputWithNoConnections:inp];
+        AVCaptureDeviceFormat *fmt = [self selectMultiCamFormatForDevice:dev maxWidth:1280]
+                                  ?: [self selectMultiCamFormatForDevice:dev maxWidth:640];
+        if (fmt && [dev lockForConfiguration:nil]) {
+            dev.activeFormat = fmt;
+            dev.activeVideoMinFrameDuration = CMTimeMake(1, 24);
+            [dev unlockForConfiguration];
+        }
+        AVCaptureVideoDataOutput *out = [[AVCaptureVideoDataOutput alloc] init];
+        out.alwaysDiscardsLateVideoFrames = YES;
+        out.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA) };
+        [out setSampleBufferDelegate:self queue:_captureQueue];
+        if (![mc canAddOutput:out]) continue;
+        [mc addOutputWithNoConnections:out];
+        AVCaptureInputPort *port = nil;
+        for (AVCaptureInputPort *p in inp.ports) {
+            if ([p.mediaType isEqualToString:AVMediaTypeVideo]) { port = p; break; }
+        }
+        if (port) {
+            AVCaptureConnection *conn = [AVCaptureConnection connectionWithInputPorts:@[port] output:out];
+            if ([mc canAddConnection:conn]) {
+                [mc addConnection:conn];
+                if (conn.isCameraIntrinsicMatrixDeliverySupported) conn.cameraIntrinsicMatrixDeliveryEnabled = YES;
+                {
+                    std::lock_guard<std::mutex> lock(_cbMutex);
+                    _outputToCamName[(__bridge const void *)out] = nm.UTF8String;
+                }
+                if (added == 0) _videoDevice = dev;
+                added++;
+            }
+        }
+    }
+    [mc commitConfiguration];
+    return (added > 0) ? mc : nil;
+}
+
+- (void)startTimeSharedRelayLockedOnSessionQueue:(uint64_t)generation
+                                    builtInNames:(NSArray<NSString *> *)builtInNames
+                                         extName:(NSString *)extName {
+    if (_sessionGeneration.load() != generation) return;
+    _timeShareBuiltInNames = [builtInNames copy];
+    _timeShareExtName = [extName copy];
+    _timeShareShowingExt = NO; // Built-in is already running in _avSession
+
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _sessionQueue);
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                              (uint64_t)(2.0 * NSEC_PER_SEC),
+                              (uint64_t)(0.1 * NSEC_PER_SEC));
+    CameraCaptureManager * __weak weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        CameraCaptureManager *s = weakSelf;
+        if (!s || s->_sessionGeneration.load() != generation || !s->_runningAtomic.load()) return;
+        // Stop current single session cleanly BEFORE starting the alternate session so iPadOS never kills either!
+        if (s->_avSession) {
+            if (s->_avSession.isRunning) [s->_avSession stopRunning];
+            s->_avSession = nil;
+        }
+        {
+            std::lock_guard<std::mutex> lock(s->_cbMutex);
+            s->_outputToCamName.clear();
+        }
+        s->_timeShareShowingExt = !s->_timeShareShowingExt;
+        AVCaptureSession *nextSess = s->_timeShareShowingExt
+            ? [s buildSingleExternalSessionLockedForName:s->_timeShareExtName]
+            : [s buildBuiltInGroupSessionLockedForNames:s->_timeShareBuiltInNames];
+        if (nextSess) {
+            [nextSess startRunning];
+            if (nextSess.isRunning) {
+                s->_avSession = nextSess;
+                [s setStatusSummaryText:(s->_timeShareShowingExt
+                    ? @"MULTI-CAM RELAY (USB-C + iOS)"
+                    : @"MULTI-CAM RELAY (iOS + USB-C)")];
+            }
+        }
+    });
+    _timeShareTimer = timer;
+    dispatch_resume(timer);
+    [self setStatusSummaryText:@"MULTI-CAM RELAY (iOS + USB-C)"];
 }
 
 - (BOOL)startMultiAnyCamerasLockedOnSessionQueue:(NSArray<NSString *> *)cameraNames
@@ -1044,7 +1228,11 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
 
     // Multi-camera simultaneous mode (2+ cameras: e.g. Built-in Rear + Orbbec 336L, or Front + Rear + 336L!)
     NSMutableArray<NSString *> *externalOverflow = [NSMutableArray array];
+    NSMutableArray<NSString *> *builtInRequested = [NSMutableArray array];
     NSMutableArray<NSString *> *activeNames = [NSMutableArray array];
+    for (NSString *cn in cameraNames) {
+        if ([cn hasPrefix:@"Built-in"]) [builtInRequested addObject:cn];
+    }
 
     if ([AVCaptureMultiCamSession isMultiCamSupported]) {
         AVCaptureMultiCamSession *mcSession = [[AVCaptureMultiCamSession alloc] init];
@@ -1069,22 +1257,30 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
                                           ?: [self selectMultiCamFormatForDevice:dev maxWidth:1920];
                 if (fmt && [dev lockForConfiguration:nil]) {
                     dev.activeFormat = fmt;
-                    dev.activeVideoMinFrameDuration = CMTimeMake(1, 30);
+                    dev.activeVideoMinFrameDuration = CMTimeMake(1, 24);
                     [dev unlockForConfiguration];
                 }
+                if (@available(iOS 13.0, *)) {
+                    inp.videoMinFrameDurationOverride = CMTimeMake(1, 24);
+                }
             } else {
-                // Pick crisp 1280x800 or 1280x720 or 640x480 color format for USB-C camera (e.g. Gemini 336L)
-                AVCaptureDeviceFormat *bestUsb = nil;
-                int bestScore = -1000;
-                for (AVCaptureDeviceFormat *fmt in dev.formats) {
-                    CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription);
-                    if (d.width <= 0 || d.height <= 0 || d.width > 1280) continue;
-                    int sc = (d.width == 1280 && d.height == 800) ? 100 : ((d.width == 1280) ? 80 : ((d.width == 640) ? 50 : 20));
-                    if (sc > bestScore) { bestScore = sc; bestUsb = fmt; }
+                // Prefer MultiCam-supported USB format first, then crisp 640x480 / 1280x720 / 1280x800 color format
+                AVCaptureDeviceFormat *bestUsb = [self selectMultiCamFormatForDevice:dev maxWidth:1280];
+                if (!bestUsb) {
+                    int bestScore = -1000;
+                    for (AVCaptureDeviceFormat *fmt in dev.formats) {
+                        CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription);
+                        if (d.width <= 0 || d.height <= 0 || d.width > 1280) continue;
+                        int sc = (d.width == 640 && d.height == 480) ? 90 : ((d.width == 1280 && d.height == 720) ? 80 : ((d.width == 1280 && d.height == 800) ? 75 : 20));
+                        if (sc > bestScore) { bestScore = sc; bestUsb = fmt; }
+                    }
                 }
                 if (bestUsb && [dev lockForConfiguration:nil]) {
                     dev.activeFormat = bestUsb;
                     [dev unlockForConfiguration];
+                }
+                if (@available(iOS 13.0, *)) {
+                    inp.videoMinFrameDurationOverride = CMTimeMake(1, 20);
                 }
             }
 
@@ -1110,6 +1306,7 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
                     {
                         std::lock_guard<std::mutex> lock(_cbMutex);
                         _outputToCamName[(__bridge const void *)out] = camName.UTF8String;
+                        if (isExt) _connectedExternalCamNameValue = [camName copy];
                     }
                     if (addedCount == 0) _videoDevice = dev;
                     if (addedCount == 1) _secondaryOutput = out;
@@ -1121,16 +1318,20 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
             }
         }
 
-        // Step down built-in resolution if MultiCam hardwareCost > 1.0
+        // Step down ALL MultiCam inputs to 640p @ 15fps if hardwareCost > 1.0 so simultaneous streams stay live
         if (mcSession.hardwareCost > 1.0f || mcSession.systemPressureCost > 1.0f) {
             for (AVCaptureInput *ci in mcSession.inputs) {
                 if ([ci isKindOfClass:[AVCaptureDeviceInput class]]) {
-                    AVCaptureDevice *d = ((AVCaptureDeviceInput *)ci).device;
+                    AVCaptureDeviceInput *di = (AVCaptureDeviceInput *)ci;
+                    AVCaptureDevice *d = di.device;
                     AVCaptureDeviceFormat *low = [self selectMultiCamFormatForDevice:d maxWidth:640];
                     if (low && [d lockForConfiguration:nil]) {
                         d.activeFormat = low;
-                        d.activeVideoMinFrameDuration = CMTimeMake(1, 24);
+                        d.activeVideoMinFrameDuration = CMTimeMake(1, 15);
                         [d unlockForConfiguration];
+                    }
+                    if (@available(iOS 13.0, *)) {
+                        di.videoMinFrameDurationOverride = CMTimeMake(1, 15);
                     }
                 }
             }
@@ -1144,51 +1345,54 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
             }
         }
     } else {
-        // Non-MultiCam device: open first camera as primary, overflow external to aux session
+        // Non-MultiCam device: open built-in first, relay external cleanly
         for (NSString *cn in cameraNames) {
             if (![cn hasPrefix:@"Built-in"]) [externalOverflow addObject:cn];
         }
-        [self startAvFoundationLockedOnSessionQueue:generation];
-        [activeNames addObject:cameraNames.firstObject];
-    }
-
-    // Start auxiliary independent AVCaptureSession for any external USB-C camera (e.g. 336L) that iPadOS wouldn't add into MultiCam
-    if (externalOverflow.count > 0) {
-        NSString *extName = externalOverflow.firstObject;
-        AVCaptureDevice *extDev = [self findCaptureDeviceForName:extName];
-        if (extDev) {
-            AVCaptureSession *auxSess = [[AVCaptureSession alloc] init];
-            [auxSess beginConfiguration];
-            AVCaptureDeviceInput *extIn = [AVCaptureDeviceInput deviceInputWithDevice:extDev error:nil];
-            AVCaptureVideoDataOutput *extOut = [[AVCaptureVideoDataOutput alloc] init];
-            extOut.alwaysDiscardsLateVideoFrames = YES;
-            extOut.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA) };
-            [extOut setSampleBufferDelegate:self queue:_captureQueue];
-            if (extIn && [auxSess canAddInput:extIn] && [auxSess canAddOutput:extOut]) {
-                [auxSess addInput:extIn];
-                [auxSess addOutput:extOut];
-                [auxSess commitConfiguration];
-                {
-                    std::lock_guard<std::mutex> lock(_cbMutex);
-                    _outputToCamName[(__bridge const void *)extOut] = extName.UTF8String;
-                    _connectedExternalCamNameValue = [extName copy];
-                }
-                [auxSess startRunning];
-                if (auxSess.isRunning) {
-                    _auxExternalSession = auxSess;
-                    [activeNames addObject:extName];
-                }
-            } else {
-                [auxSess commitConfiguration];
+        AVCaptureSession *biSess = [self buildBuiltInGroupSessionLockedForNames:builtInRequested];
+        if (biSess) {
+            [biSess startRunning];
+            if (biSess.isRunning) {
+                _avSession = biSess;
+                if (builtInRequested.count > 0) [activeNames addObject:builtInRequested.firstObject];
             }
         }
     }
 
-    const bool anyRunning = (_avSession && _avSession.isRunning) || (_auxExternalSession && _auxExternalSession.isRunning);
+    // CRITICAL IPADOS COEXISTENCE FIX:
+    // On iOS/iPadOS, starting a second independent AVCaptureSession while _avSession is running
+    // ALWAYS interrupts and kills the built-in camera (VideoDeviceInUseByAnotherClient)!
+    // If Apple's ISP rejected mixing Built-in + External inside AVCaptureMultiCamSession,
+    // use clean non-overlapping Time-Shared Relay when both are active (or pure external if built-in isn't running).
+    BOOL usingTimeShareRelay = NO;
+    if (externalOverflow.count > 0) {
+        NSString *extName = externalOverflow.firstObject;
+        if (_avSession && _avSession.isRunning && builtInRequested.count > 0) {
+            usingTimeShareRelay = YES;
+            [activeNames addObject:extName];
+        } else {
+            AVCaptureSession *extSess = [self buildSingleExternalSessionLockedForName:extName];
+            if (extSess) {
+                [extSess startRunning];
+                if (extSess.isRunning) {
+                    _avSession = extSess;
+                    [activeNames addObject:extName];
+                }
+            }
+        }
+    }
+
+    const bool anyRunning = (_avSession && _avSession.isRunning);
     _activeMode = AVCameraAcquisitionModeMultiAny;
     _runningAtomic.store(anyRunning);
     if (anyRunning) {
-        [self setStatusSummaryText:[NSString stringWithFormat:@"MULTI-CAM (%lu LIVE)", (unsigned long)activeNames.count]];
+        if (usingTimeShareRelay) {
+            [self startTimeSharedRelayLockedOnSessionQueue:generation
+                                              builtInNames:builtInRequested
+                                                   extName:externalOverflow.firstObject];
+        } else {
+            [self setStatusSummaryText:[NSString stringWithFormat:@"MULTI-CAM (%lu LIVE)", (unsigned long)activeNames.count]];
+        }
     } else {
         // Fallback: if external USB camera was among requested, try it directly; else rear built-in
         for (NSString *cn in cameraNames) {
@@ -1205,6 +1409,8 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
 - (BOOL)startCaptureWithCameraNames:(NSArray<NSString *> *)cameraNames enableArkitDepth:(BOOL)enableDepth {
     const uint64_t gen = ++_sessionGeneration;
     NSArray<NSString *> *namesCopy = [cameraNames copy] ?: @[];
+    _lastRequestedCamNames = namesCopy;
+    _lastRequestedEnableDepth = enableDepth;
     AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
     if (auth == AVAuthorizationStatusDenied || auth == AVAuthorizationStatusRestricted) {
         _authorizedAtomic.store(false);
@@ -1296,6 +1502,14 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
             strongSelf->_runningAtomic.store(strongSelf->_avSession.isRunning ? true : false);
         }
     });
+}
+
+- (void)onAvSessionWasInterrupted:(NSNotification *)note {
+    AVCaptureSession *sess = note.object;
+    if (!sess || sess != _avSession) return;
+    NSNumber *reasonNum = note.userInfo[AVCaptureSessionInterruptionReasonKey];
+    NSInteger reason = reasonNum ? reasonNum.integerValue : -1;
+    [self setStatusSummaryText:[NSString stringWithFormat:@"CAM INTERRUPTED (%ld)", (long)reason]];
 }
 
 - (void)onAvSessionInterruptionEnded:(NSNotification *)note {
@@ -1484,13 +1698,19 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
             }
         }
         if (_activeMode == AVCameraAcquisitionModeMultiAny) {
-            int liveCams = 0;
-            for (const auto &ht : _perCamLastHostTime) {
-                if ((nowHost - ht.second) <= 1.5) liveCams++;
+            if (_timeShareTimer != nil) {
+                _statusSummaryValue = _timeShareShowingExt
+                    ? @"MULTI-CAM RELAY (USB-C + iOS)"
+                    : @"MULTI-CAM RELAY (iOS + USB-C)";
+            } else {
+                int liveCams = 0;
+                for (const auto &ht : _perCamLastHostTime) {
+                    if ((nowHost - ht.second) <= 2.0) liveCams++;
+                }
+                _statusSummaryValue = [NSString stringWithFormat:@"MULTI-CAM (%d LIVE)", std::max(1, liveCams)];
             }
-            _statusSummaryValue = [NSString stringWithFormat:@"MULTI-CAM (%d LIVE)", std::max(1, liveCams)];
         } else if (_activeMode == AVCameraAcquisitionModeExternalUsbUvc) {
-            _statusSummaryValue = @"USB 336L LIVE";
+            _statusSummaryValue = @"USB-C CAM LIVE";
         } else if (_activeMode == AVCameraAcquisitionModeDualFrontRear) {
             _statusSummaryValue = @"DUAL FRONT+REAR LIVE";
         } else if (_activeMode == AVCameraAcquisitionModeBuiltInFront) {
@@ -1506,7 +1726,8 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
     if (namedCb) {
         namedCb(camKey, frame);
     }
-    if (cb) {
+    // Avoid double-dispatching every MultiAny frame through both _onNamedFrame AND _onFrame!
+    if (cb && !(_activeMode == AVCameraAcquisitionModeMultiAny && namedCb)) {
         cb(frame);
     }
 }
@@ -1531,18 +1752,42 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     intr.width = static_cast<int>(w);
     intr.height = static_cast<int>(h);
 
-    bool usedCalibratedExternal = false;
-    if (_activeMode == AVCameraAcquisitionModeExternalUsbUvc) {
+    std::string mappedCamName;
+    {
         std::lock_guard<std::mutex> lock(_cbMutex);
-        if (_hasExternalFallbackIntrinsics) {
-            const double sx = static_cast<double>(w) / static_cast<double>(_externalFallbackIntrinsics.width);
-            const double sy = static_cast<double>(h) / static_cast<double>(_externalFallbackIntrinsics.height);
-            intr.fx = _externalFallbackIntrinsics.fx * sx;
-            intr.fy = _externalFallbackIntrinsics.fy * sy;
-            intr.cx = _externalFallbackIntrinsics.cx * sx;
-            intr.cy = _externalFallbackIntrinsics.cy * sy;
-            intr.dist_coeffs = _externalFallbackIntrinsics.dist_coeffs;
+        auto it = _outputToCamName.find((__bridge const void *)output);
+        if (it != _outputToCamName.end()) {
+            mappedCamName = it->second;
+        }
+    }
+    const bool isExternalBuffer =
+        (_activeMode == AVCameraAcquisitionModeExternalUsbUvc) ||
+        (!mappedCamName.empty() && mappedCamName.rfind("Built-in", 0) != 0);
+
+    bool usedCalibratedExternal = false;
+    if (isExternalBuffer) {
+        std::string lo = mappedCamName;
+        std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lo.find("viture") != std::string::npos || lo.find("luma") != std::string::npos ||
+            lo.find("usb2.0 pc camera") != std::string::npos) {
+            // Measured VITURE Luma Ultra Central RGB focal ratio (62.7 deg HFOV)
+            intr.fx = static_cast<double>(w) * 0.8203125;
+            intr.fy = intr.fx;
+            intr.cx = static_cast<double>(w) * 0.5;
+            intr.cy = static_cast<double>(h) * 0.5;
             usedCalibratedExternal = true;
+        } else {
+            std::lock_guard<std::mutex> lock(_cbMutex);
+            if (_hasExternalFallbackIntrinsics) {
+                const double sx = static_cast<double>(w) / static_cast<double>(_externalFallbackIntrinsics.width);
+                const double sy = static_cast<double>(h) / static_cast<double>(_externalFallbackIntrinsics.height);
+                intr.fx = _externalFallbackIntrinsics.fx * sx;
+                intr.fy = _externalFallbackIntrinsics.fy * sy;
+                intr.cx = _externalFallbackIntrinsics.cx * sx;
+                intr.cy = _externalFallbackIntrinsics.cy * sy;
+                intr.dist_coeffs = _externalFallbackIntrinsics.dist_coeffs;
+                usedCalibratedExternal = true;
+            }
         }
     }
     if (!usedCalibratedExternal) {
@@ -1569,19 +1814,11 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
     double expSec = 0.008;
     float isoVal = 100.0f;
-    if (_videoDevice && _activeMode != AVCameraAcquisitionModeExternalUsbUvc) {
+    if (_videoDevice && !isExternalBuffer) {
         expSec = CMTimeGetSeconds(_videoDevice.exposureDuration);
         isoVal = _videoDevice.ISO;
     }
 
-    std::string mappedCamName;
-    {
-        std::lock_guard<std::mutex> lock(_cbMutex);
-        auto it = _outputToCamName.find((__bridge const void *)output);
-        if (it != _outputToCamName.end()) {
-            mappedCamName = it->second;
-        }
-    }
     _currentCameraName = mappedCamName;
     _currentBufferIsSecondary = isSecondaryFront;
     [self processPixelBuffer:pixelBuffer

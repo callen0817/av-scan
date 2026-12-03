@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import "../Sensors/CameraCaptureManager.h"
 #import "../Sensors/MultipeerCollabTransport.h"
+#include "avscan/backend/ControlPointManager.hpp"
 #include "avscan/backend/GicpVerifier.hpp"
 #include "avscan/backend/PoseGraphOptimizer.hpp"
 #include "avscan/backend/ScanContext.hpp"
@@ -21,6 +22,7 @@
 #include "avscan/sensors/AiryUdpReceiver.hpp"
 #include "avscan/sensors/IDepthProvider.hpp"
 #include "avscan/sensors/SensorRigProfile.hpp"
+#include "avscan/sensors/UniversalRigPresets.hpp"
 #include "avscan/slam/AvSlamEngine.hpp"
 #include "avscan/storage/ProjectStore.hpp"
 #include "avscan/sync/TimeSynchronizer.hpp"
@@ -162,12 +164,20 @@ typedef NS_ENUM(NSInteger, AVMotorVerificationStatus) {
 - (NSString *)imuStatusSummary;
 - (NSString *)depthStatusSummary;
 - (NSString *)multiLidarSyncStatusSummary;
+- (NSString *)activePrimaryLidarLabel;
+- (NSString *)agnosticModeSummary;
 
-// Arbitrary N-Camera & N-LiDAR Array Controls (Windows/Linux Parity: select ANY connected sensor & ANY number simultaneously!)
+// Arbitrary N-Camera, N-LiDAR & N-IMU Array Controls (Windows/Linux Parity: select 0, 1, or ANY number simultaneously!)
 - (NSArray<NSDictionary<NSString *, id> *> *)allCameraDevicesWithState;
 - (void)setCameraNamed:(NSString *)name enabled:(BOOL)enabled;
 - (NSArray<NSString *> *)enabledCameraNames;
+- (NSArray<NSDictionary<NSString *, id> *> *)allImuSourcesWithState;
+- (void)setImuSourceId:(NSString *)imuId enabled:(BOOL)enabled;
 - (NSArray<NSString *> *)discoveredLidarIps;
+- (void)updatePrimaryLidarIp:(NSString *)ip
+                    msopPort:(uint16_t)msopPort
+                   difopPort:(uint16_t)difopPort
+                     imuPort:(uint16_t)imuPort;
 - (NSArray<NSDictionary<NSString *, id> *> *)extraLidarConfigsWithStatus;
 - (void)addExtraLidarConfig;
 - (void)updateExtraLidarAtIndex:(NSUInteger)index
@@ -176,9 +186,39 @@ typedef NS_ENUM(NSInteger, AVMotorVerificationStatus) {
                        msopPort:(uint16_t)msopPort
                       difopPort:(uint16_t)difopPort
                       autoCalib:(BOOL)autoCalib;
+- (void)updateExtraLidarAtIndex:(NSUInteger)index
+                        enabled:(BOOL)enabled
+                             ip:(NSString *)ip
+                       msopPort:(uint16_t)msopPort
+                      difopPort:(uint16_t)difopPort
+                        imuPort:(uint16_t)imuPort
+                      autoCalib:(BOOL)autoCalib;
 - (void)removeExtraLidarAtIndex:(NSUInteger)index;
 - (void)resetLidarAutoCalibrationForId:(NSString *)lidarId;
 - (void)refreshDetectedHardware;
+
+// Universal Sensor Profiles (1:1 Parity with Windows & Linux AV Scan)
+- (NSArray<NSDictionary<NSString *, id> *> *)availableUniversalProfiles;
+- (NSString *)activeUniversalProfileId;
+- (NSString *)activeUniversalProfileName;
+- (void)setUniversalSensorProfileWithId:(NSString *)profileId;
+
+// Survey Control Points (GCPs) & Multi-Scan Auto-Merge (1:1 Parity with Windows & Linux AV Scan)
+- (NSArray<NSDictionary<NSString *, id> *> *)controlPoints;
+- (NSUInteger)autoDetectControlPoints;
+- (void)addManualControlPointWithId:(NSString *)uid
+                                  x:(double)x y:(double)y z:(double)z
+                           hasCivil:(BOOL)hasCivil
+                               east:(double)e north:(double)n elev:(double)el;
+- (void)updateControlPointAtIndex:(NSUInteger)index
+                         uniqueId:(NSString *)uid
+                         verified:(BOOL)verified
+                         hasCivil:(BOOL)hasCivil
+                             east:(double)e north:(double)n elev:(double)el;
+- (void)removeControlPointAtIndex:(NSUInteger)index;
+- (BOOL)saveControlPoints;
+- (NSString *)alignActiveScanToCivilCoordinates;
+- (NSString *)mergeOverlappingScansInActiveProject;
 
 // Airy Live Environment Mode (0=Indoor 10Hz Strongest, 1=Outdoor 10Hz Dual Return, 2=Drone 20Hz Strongest)
 - (NSInteger)airyEnvironmentMode;

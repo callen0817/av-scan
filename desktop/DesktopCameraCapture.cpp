@@ -11,6 +11,7 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
+#include <setupapi.h>
 #elif defined(__linux__)
 #include <fcntl.h>
 #include <filesystem>
@@ -156,6 +157,33 @@ std::string wideToUtf8(const wchar_t* wstr) {
     WideCharToMultiByte(CP_UTF8, 0, wstr, -1, &out[0], len, nullptr, nullptr);
     return out;
 }
+
+bool isWindowsVitureHeadsetPresent() {
+    HDEVINFO devInfo = SetupDiGetClassDevsW(nullptr, L"USB", nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+    if (devInfo == INVALID_HANDLE_VALUE) return false;
+    SP_DEVINFO_DATA devData{};
+    devData.cbSize = sizeof(devData);
+    bool found = false;
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(devInfo, i, &devData); ++i) {
+        wchar_t instId[512]{};
+        if (!SetupDiGetDeviceInstanceIdW(devInfo, &devData, instId, 512, nullptr)) continue;
+        std::wstring up(instId);
+        for (auto& ch : up) ch = static_cast<wchar_t>(towupper(ch));
+        if (up.find(L"VID_35CA") != std::wstring::npos) {
+            found = true;
+            break;
+        }
+    }
+    SetupDiDestroyDeviceInfoList(devInfo);
+    return found;
+}
+
+bool isWindowsVitureCentralRgbSymLink(const std::string& sym, bool viture_present) {
+    if (!viture_present) return false;
+    std::string lo = toLowerCopy(sym);
+    return (lo.find("vid_0c45&pid_636b") != std::string::npos ||
+            lo.find("vid_35ca") != std::string::npos);
+}
 #endif
 
 }  // namespace
@@ -207,6 +235,7 @@ std::vector<std::string> DesktopCameraCapture::enumerateCameraNames() const {
     std::unordered_map<std::string, int> seen_counts;
     std::unordered_map<std::string, std::string> new_map;
 #ifdef _WIN32
+    const bool viture_present = isWindowsVitureHeadsetPresent();
     HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION);
     IMFAttributes* attrs = nullptr;
@@ -227,6 +256,9 @@ std::vector<std::string> DesktopCameraCapture::enumerateCameraNames() const {
                 if (SUCCEEDED(devices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &slink, &slen))) {
                     sym = wideToUtf8(slink);
                     CoTaskMemFree(slink);
+                }
+                if (isWindowsVitureCentralRgbSymLink(sym, viture_present)) {
+                    friendly = "VITURE Luma Ultra Central RGB (Color)";
                 }
                 if (!friendly.empty()) {
                     int port_idx = ++seen_counts[friendly];
@@ -321,18 +353,22 @@ void DesktopCameraCapture::captureLoop() {
     if (SUCCEEDED(MFCreateAttributes(&attrs, 1))) {
         attrs->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
         if (SUCCEEDED(MFEnumDeviceSources(attrs, &devices, &count)) && count > 0) {
+            const bool viture_present = isWindowsVitureHeadsetPresent();
             const std::string target_sym = resolveSymbolicLinkForLabel(exact_override);
             // Score every enumerated UVC camera so unique USB path matches 100% identically,
-            // and auto-select prefers Orbbec Gemini 336L RGB / Color over Depth/IR/Front
+            // and auto-select prefers Orbbec Gemini 336L RGB / VITURE Central RGB over Depth/IR/Front
             auto scoreCameraName = [&](const std::string& rawName, const std::string& symLink) -> int {
+                const bool is_viture_cam = isWindowsVitureCentralRgbSymLink(symLink, viture_present);
+                const std::string effName = is_viture_cam ? std::string("VITURE Luma Ultra Central RGB (Color)") : rawName;
                 if (!target_sym.empty() && symLink == target_sym) {
                     return 200000;
                 }
                 if (!exact_override.empty() &&
-                    (rawName == exact_override || exact_override.rfind(rawName + " [USB #", 0) == 0)) {
+                    (effName == exact_override || exact_override.rfind(effName + " [USB #", 0) == 0 ||
+                     rawName == exact_override || exact_override.rfind(rawName + " [USB #", 0) == 0)) {
                     return 100000;
                 }
-                std::string nl = toLowerCopy(rawName);
+                std::string nl = toLowerCopy(effName);
                 int score = 0;
                 // Strictly penalize Depth / IR / Infrared endpoints (Orbbec exposes separate Depth/IR/RGB UVC devices)
                 if (nl.find("depth") != std::string::npos ||
@@ -372,7 +408,9 @@ void DesktopCameraCapture::captureLoop() {
                 if (sc > best_score) {
                     best_score = sc;
                     chosen = i;
-                    chosen_name = exact_override.empty() ? n : exact_override;
+                    const std::string eff = isWindowsVitureCentralRgbSymLink(sym, viture_present)
+                        ? std::string("VITURE Luma Ultra Central RGB (Color)") : n;
+                    chosen_name = exact_override.empty() ? eff : exact_override;
                 }
             }
             if (SUCCEEDED(devices[chosen]->ActivateObject(IID_PPV_ARGS(&source)))) {

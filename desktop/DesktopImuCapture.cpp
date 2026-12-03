@@ -107,6 +107,30 @@ int parseViturePidFromWinPath(const std::wstring& path) {
     }
     return 0x1104;
 }
+
+int findVitureWinUsbPid() {
+    HDEVINFO devInfo = SetupDiGetClassDevsW(nullptr, L"USB", nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+    if (devInfo == INVALID_HANDLE_VALUE) return 0;
+    SP_DEVINFO_DATA devData{};
+    devData.cbSize = sizeof(devData);
+    int best_pid = 0;
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(devInfo, i, &devData); ++i) {
+        wchar_t instId[512]{};
+        if (!SetupDiGetDeviceInstanceIdW(devInfo, &devData, instId, 512, nullptr)) continue;
+        std::wstring up(instId);
+        for (auto& ch : up) ch = static_cast<wchar_t>(towupper(ch));
+        if (up.find(L"VID_35CA") == std::wstring::npos) continue;
+        int pid = parseViturePidFromWinPath(up);
+        if (pid == 0x1102) continue; // Skip USB microphone audio companion
+        if (pid == 0x1104 || pid == 0x1101) {
+            best_pid = pid;
+            break;
+        }
+        if (best_pid == 0) best_pid = pid;
+    }
+    SetupDiDestroyDeviceInfoList(devInfo);
+    return best_pid;
+}
 #elif defined(__linux__)
 std::string findVitureHidrawPath() {
     std::error_code ec;
@@ -880,15 +904,15 @@ std::string DesktopImuCapture::depthStatusSummary() const {
 
 bool DesktopImuCapture::hasVitureStereoDepth() const {
 #ifdef _WIN32
-    auto path = findVitureHidDevicePath();
-    if (!path.empty()) {
-        int pid = parseViturePidFromWinPath(path);
-        return (pid == 0x1104 || pid == 0x1101);
+    int pid = findVitureWinUsbPid();
+    if (pid == 0) {
+        auto path = findVitureHidDevicePath();
+        if (!path.empty()) pid = parseViturePidFromWinPath(path);
     }
-    return false;
+    return (pid == 0x1104 || pid == 0x1101 || pid == 0x1103 || pid == 0x1105 || pid == 0x1121);
 #elif defined(__linux__)
     int pid = findVitureLinuxUsbPid();
-    return (pid == 0x1104 || pid == 0x1101);
+    return (pid == 0x1104 || pid == 0x1101 || pid == 0x1103 || pid == 0x1105 || pid == 0x1121);
 #else
     return false;
 #endif
@@ -897,12 +921,12 @@ bool DesktopImuCapture::hasVitureStereoDepth() const {
 std::vector<DetectedImuInfo> DesktopImuCapture::enumerateAvailableImus() const {
     std::vector<DetectedImuInfo> list;
 
-    // VITURE Luma Ultra / Pro XR Glasses 775Hz USB-C HID IMU (VID 35CA)
+    // VITURE Luma Ultra / Pro XR Glasses 775Hz USB-C IMU (VID 35CA — HID or Carina WinUSB)
 #ifdef _WIN32
-    if (!findVitureHidDevicePath().empty()) {
+    if (findVitureWinUsbPid() != 0 || !findVitureHidDevicePath().empty()) {
         DetectedImuInfo info;
         info.id = "viture_xr_imu";
-        info.display_name = "VITURE Luma Ultra XR 775Hz IMU (USB-C HID)";
+        info.display_name = "VITURE Luma Ultra XR 775Hz IMU (Carina SDK / USB-C)";
         info.priority = 90;
         info.streaming_supported = true;
         list.push_back(info);
@@ -1022,7 +1046,8 @@ void DesktopImuCapture::captureLoop(std::string preferred_imu_id) {
         int viture_pid = 0;
 #ifdef _WIN32
         std::wstring win_hid_path = findVitureHidDevicePath();
-        if (!win_hid_path.empty()) {
+        viture_pid = findVitureWinUsbPid();
+        if (viture_pid == 0 && !win_hid_path.empty()) {
             viture_pid = parseViturePidFromWinPath(win_hid_path);
         }
 #elif defined(__linux__)
