@@ -168,6 +168,7 @@ if(AVSCAN_BUILD_IOS_APP)
         "-framework AVFoundation"
         "-framework ARKit"
         "-framework CoreMotion"
+        "-framework CoreLocation"
         "-framework CoreMedia"
         "-framework CoreVideo"
         "-framework CoreGraphics"

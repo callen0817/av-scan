@@ -42,14 +42,17 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
     std::mutex _cbMutex;
     std::function<void(const avscan::core::RgbFrame &)> _onFrame;
     std::function<void(const avscan::core::RgbFrame &)> _onSecondaryFrame;
+    std::function<void(const avscan::sensors::DepthFrame &)> _onDepth;
     std::function<void(double, const avscan::math::SE3d &)> _onDiagPose;
 
     std::atomic<uint64_t> _frameCounter;
+    std::atomic<uint64_t> _depthFrameCounter;
     std::atomic<uint64_t> _sessionGeneration;
     std::atomic<bool> _runningAtomic;
     std::atomic<bool> _authorizedAtomic;
 
     double _lastProcessedTimestamp;
+    double _lastSecondaryProcessedTimestamp;
     double _lastFrameHostTime;
     double _fpsWindowStart;
     uint32_t _fpsWindowFrames;
@@ -70,10 +73,12 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
         _activeMode = mode;
         _targetFrameRate = 30;
         _frameCounter = 0;
+        _depthFrameCounter = 0;
         _sessionGeneration = 0;
         _runningAtomic = false;
         _authorizedAtomic = ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo] == AVAuthorizationStatusAuthorized);
         _lastProcessedTimestamp = 0.0;
+        _lastSecondaryProcessedTimestamp = 0.0;
         _lastFrameHostTime = 0.0;
         _fpsWindowStart = 0.0;
         _fpsWindowFrames = 0;
@@ -122,6 +127,30 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
 
 - (uint64_t)framesDelivered {
     return _frameCounter.load();
+}
+
+- (uint64_t)depthFramesDelivered {
+    return _depthFrameCounter.load();
+}
+
+- (NSArray<NSString *> *)availableBuiltInCameraNames {
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    if ([AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                           mediaType:AVMediaTypeVideo
+                                            position:AVCaptureDevicePositionBack]) {
+        [names addObject:@"Built-in Rear"];
+    }
+    if ([AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                           mediaType:AVMediaTypeVideo
+                                            position:AVCaptureDevicePositionFront]) {
+        [names addObject:@"Built-in Front"];
+    }
+    if ([AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInUltraWideCamera
+                                           mediaType:AVMediaTypeVideo
+                                            position:AVCaptureDevicePositionBack]) {
+        [names addObject:@"Built-in Ultra-Wide"];
+    }
+    return names;
 }
 
 - (double)measuredFps {
@@ -221,6 +250,7 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
     {
         std::lock_guard<std::mutex> lock(_cbMutex);
         _lastProcessedTimestamp = 0.0;
+        _lastSecondaryProcessedTimestamp = 0.0;
         _lastFrameHostTime = 0.0;
         _fpsWindowStart = 0.0;
         _fpsWindowFrames = 0;
@@ -530,9 +560,88 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
     return [AVCaptureMultiCamSession isMultiCamSupported];
 }
 
++ (BOOL)isNativeLidarDepthSupported {
+    if (![ARWorldTrackingConfiguration isSupported]) return NO;
+    return ([ARWorldTrackingConfiguration supportsFrameSemantics:ARFrameSemanticSceneDepth] ||
+            [ARWorldTrackingConfiguration supportsFrameSemantics:ARFrameSemanticSmoothedSceneDepth]) ? YES : NO;
+}
+
 - (void)setSecondaryFrameCallback:(std::function<void(const avscan::core::RgbFrame &)>)secondaryCallback {
     std::lock_guard<std::mutex> lock(_cbMutex);
     _onSecondaryFrame = std::move(secondaryCallback);
+}
+
+- (void)setDepthCallback:(std::function<void(const avscan::sensors::DepthFrame &)>)depthCallback {
+    std::lock_guard<std::mutex> lock(_cbMutex);
+    _onDepth = std::move(depthCallback);
+}
+
+- (AVCaptureDeviceFormat *)selectMultiCamFormatForDevice:(AVCaptureDevice *)dev maxWidth:(int)maxW {
+    AVCaptureDeviceFormat *bestFmt = nil;
+    int bestWidth = 0;
+    for (AVCaptureDeviceFormat *fmt in dev.formats) {
+        if (!fmt.isMultiCamSupported) continue;
+        CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription);
+        if (d.width <= 0 || d.height <= 0 || d.width > maxW) continue;
+        BOOL has30 = NO;
+        for (AVFrameRateRange *r in fmt.videoSupportedFrameRateRanges) {
+            if (r.maxFrameRate >= 29.0) { has30 = YES; break; }
+        }
+        if (!has30) continue;
+        if (!bestFmt || d.width > bestWidth) {
+            bestFmt = fmt;
+            bestWidth = d.width;
+        }
+    }
+    return bestFmt;
+}
+
+- (BOOL)startBuiltInFrontLockedOnSessionQueue:(uint64_t)generation {
+    if (_sessionGeneration.load() != generation) return NO;
+    AVCaptureDevice *frontDev = [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                                                   mediaType:AVMediaTypeVideo
+                                                                    position:AVCaptureDevicePositionFront];
+    if (!frontDev) {
+        return [self startAvFoundationLockedOnSessionQueue:generation];
+    }
+    AVCaptureSession *session = [[AVCaptureSession alloc] init];
+    [session beginConfiguration];
+    if ([session canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
+        session.sessionPreset = AVCaptureSessionPreset1280x720;
+    } else if ([session canSetSessionPreset:AVCaptureSessionPresetHigh]) {
+        session.sessionPreset = AVCaptureSessionPresetHigh;
+    }
+    NSError *err = nil;
+    AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:frontDev error:&err];
+    if (!input || ![session canAddInput:input]) {
+        [session commitConfiguration];
+        return [self startAvFoundationLockedOnSessionQueue:generation];
+    }
+    [session addInput:input];
+
+    AVCaptureVideoDataOutput *output = [[AVCaptureVideoDataOutput alloc] init];
+    output.alwaysDiscardsLateVideoFrames = YES;
+    output.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA) };
+    [output setSampleBufferDelegate:self queue:_captureQueue];
+    if (![session canAddOutput:output]) {
+        [session commitConfiguration];
+        return [self startAvFoundationLockedOnSessionQueue:generation];
+    }
+    [session addOutput:output];
+    AVCaptureConnection *conn = [output connectionWithMediaType:AVMediaTypeVideo];
+    if (conn && conn.isCameraIntrinsicMatrixDeliverySupported) {
+        conn.cameraIntrinsicMatrixDeliveryEnabled = YES;
+    }
+    [session commitConfiguration];
+    [session startRunning];
+
+    _avSession = session;
+    _videoDevice = frontDev;
+    _secondaryOutput = nil;
+    _activeMode = AVCameraAcquisitionModeBuiltInFront;
+    _runningAtomic.store(session.isRunning ? true : false);
+    [self setStatusSummaryText:(session.isRunning ? @"FRONT CAM LIVE" : @"FRONT CAM STARTING")];
+    return session.isRunning ? YES : NO;
 }
 
 - (BOOL)startDualFrontRearLockedOnSessionQueue:(uint64_t)generation {
@@ -561,6 +670,22 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
     }
     [mcSession addInputWithNoConnections:backIn];
     [mcSession addInputWithNoConnections:frontIn];
+
+    // Pick explicit MultiCam-supported formats (<=1280px wide, 30fps) so hardwareCost stays <= 1.0 on all iPads/iPhones
+    AVCaptureDeviceFormat *backFmt = [self selectMultiCamFormatForDevice:backDev maxWidth:1280]
+                                  ?: [self selectMultiCamFormatForDevice:backDev maxWidth:1920];
+    AVCaptureDeviceFormat *frontFmt = [self selectMultiCamFormatForDevice:frontDev maxWidth:1280]
+                                   ?: [self selectMultiCamFormatForDevice:frontDev maxWidth:1920];
+    if (backFmt && [backDev lockForConfiguration:nil]) {
+        backDev.activeFormat = backFmt;
+        backDev.activeVideoMinFrameDuration = CMTimeMake(1, 30);
+        [backDev unlockForConfiguration];
+    }
+    if (frontFmt && [frontDev lockForConfiguration:nil]) {
+        frontDev.activeFormat = frontFmt;
+        frontDev.activeVideoMinFrameDuration = CMTimeMake(1, 30);
+        [frontDev unlockForConfiguration];
+    }
 
     AVCaptureVideoDataOutput *backOut = [[AVCaptureVideoDataOutput alloc] init];
     backOut.alwaysDiscardsLateVideoFrames = YES;
@@ -596,16 +721,36 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
         }
     }
 
+    // If hardware cost still exceeds 1.0, step down to 640p MultiCam format so session never silently fails
+    if (mcSession.hardwareCost > 1.0f || mcSession.systemPressureCost > 1.0f) {
+        AVCaptureDeviceFormat *bLow = [self selectMultiCamFormatForDevice:backDev maxWidth:640];
+        AVCaptureDeviceFormat *fLow = [self selectMultiCamFormatForDevice:frontDev maxWidth:640];
+        if (bLow && [backDev lockForConfiguration:nil]) {
+            backDev.activeFormat = bLow;
+            backDev.activeVideoMinFrameDuration = CMTimeMake(1, 24);
+            [backDev unlockForConfiguration];
+        }
+        if (fLow && [frontDev lockForConfiguration:nil]) {
+            frontDev.activeFormat = fLow;
+            frontDev.activeVideoMinFrameDuration = CMTimeMake(1, 24);
+            [frontDev unlockForConfiguration];
+        }
+    }
+
     [mcSession commitConfiguration];
     [mcSession startRunning];
+
+    if (!mcSession.isRunning) {
+        return [self startAvFoundationLockedOnSessionQueue:generation];
+    }
 
     _avSession = mcSession;
     _videoDevice = backDev;
     _secondaryOutput = frontOut;
     _activeMode = AVCameraAcquisitionModeDualFrontRear;
-    _runningAtomic.store(mcSession.isRunning ? true : false);
-    [self setStatusSummaryText:(mcSession.isRunning ? @"DUAL FRONT+REAR LIVE" : @"DUAL CAM STARTING")];
-    return mcSession.isRunning ? YES : NO;
+    _runningAtomic.store(true);
+    [self setStatusSummaryText:@"DUAL FRONT+REAR LIVE"];
+    return YES;
 }
 
 - (void)startCaptureInternalMode:(AVCameraAcquisitionMode)mode generation:(uint64_t)generation {
@@ -627,6 +772,11 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
             return;
         }
 
+        if (mode == AVCameraAcquisitionModeBuiltInFront) {
+            [strongSelf startBuiltInFrontLockedOnSessionQueue:generation];
+            return;
+        }
+
         if (mode == AVCameraAcquisitionModeARKitSession) {
             if (![ARWorldTrackingConfiguration isSupported]) {
                 [strongSelf startAvFoundationLockedOnSessionQueue:generation];
@@ -637,12 +787,20 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
             ar.delegateQueue = strongSelf->_captureQueue;
             ARWorldTrackingConfiguration *config = [[ARWorldTrackingConfiguration alloc] init];
             config.worldAlignment = ARWorldAlignmentGravity;
+            BOOL hasNativeDepth = NO;
+            if ([ARWorldTrackingConfiguration supportsFrameSemantics:ARFrameSemanticSmoothedSceneDepth]) {
+                config.frameSemantics = ARFrameSemanticSmoothedSceneDepth;
+                hasNativeDepth = YES;
+            } else if ([ARWorldTrackingConfiguration supportsFrameSemantics:ARFrameSemanticSceneDepth]) {
+                config.frameSemantics = ARFrameSemanticSceneDepth;
+                hasNativeDepth = YES;
+            }
             [ar runWithConfiguration:config options:ARSessionRunOptionResetTracking];
 
             strongSelf->_arSession = ar;
             strongSelf->_activeMode = AVCameraAcquisitionModeARKitSession;
             strongSelf->_runningAtomic.store(true);
-            [strongSelf setStatusSummaryText:@"ARKIT LIVE"];
+            [strongSelf setStatusSummaryText:(hasNativeDepth ? @"ARKIT + LIDAR DEPTH" : @"ARKIT VIO LIVE")];
             return;
         }
 
@@ -774,10 +932,11 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
     }
 
     double minInterval = (_targetFrameRate > 0) ? (1.0 / static_cast<double>(_targetFrameRate)) : 0.033;
-    if (_lastProcessedTimestamp > 0.0 && (timestampSec - _lastProcessedTimestamp) < minInterval * 0.85) {
+    double &lastTsRef = _currentBufferIsSecondary ? _lastSecondaryProcessedTimestamp : _lastProcessedTimestamp;
+    if (lastTsRef > 0.0 && (timestampSec - lastTsRef) < minInterval * 0.85) {
         return;
     }
-    _lastProcessedTimestamp = timestampSec;
+    lastTsRef = timestampSec;
 
     CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
     size_t width = CVPixelBufferGetWidth(pixelBuffer);
@@ -875,8 +1034,10 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
             _statusSummaryValue = @"USB 336L LIVE";
         } else if (_activeMode == AVCameraAcquisitionModeDualFrontRear) {
             _statusSummaryValue = @"DUAL FRONT+REAR LIVE";
+        } else if (_activeMode == AVCameraAcquisitionModeBuiltInFront) {
+            _statusSummaryValue = @"FRONT CAM LIVE";
         } else if (_activeMode == AVCameraAcquisitionModeARKitSession) {
-            _statusSummaryValue = @"ARKIT LIVE";
+            _statusSummaryValue = (_depthFrameCounter.load() > 0) ? @"ARKIT + LIDAR DEPTH" : @"ARKIT VIO LIVE";
         } else {
             _statusSummaryValue = @"AVFOUNDATION LIVE";
         }
@@ -1001,6 +1162,82 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     }
     if (diagCb) {
         diagCb(ts, pose);
+    }
+
+    // Extract native Apple LiDAR metric depth map (ARKit smoothedSceneDepth / sceneDepth) on supported iPad Pro / iPhone Pro
+    ARDepthData *arDepth = frame.smoothedSceneDepth ?: frame.sceneDepth;
+    if (arDepth && arDepth.depthMap) {
+        CVPixelBufferRef depthBuf = arDepth.depthMap;
+        CVPixelBufferLockBaseAddress(depthBuf, kCVPixelBufferLock_ReadOnly);
+        size_t dw = CVPixelBufferGetWidth(depthBuf);
+        size_t dh = CVPixelBufferGetHeight(depthBuf);
+        OSType dFmt = CVPixelBufferGetPixelFormatType(depthBuf);
+        if (dw > 0 && dh > 0 && dFmt == kCVPixelFormatType_DepthFloat32) {
+            avscan::sensors::DepthFrame df;
+            df.frame_id = ++_depthFrameCounter;
+            df.timestamp_sec = ts;
+            df.width = static_cast<int>(dw);
+            df.height = static_cast<int>(dh);
+            df.provider_type = avscan::sensors::DepthProviderType::APPLE_NATIVE_LIDAR;
+            df.measurement_class = avscan::sensors::DepthMeasurementClass::MEASURED;
+            df.units = avscan::sensors::DepthUnits::METERS;
+            df.is_metric_anchored = true;
+            df.metric_scale = 1.0;
+            df.metric_shift = 0.0;
+            // Scale RGB camera intrinsics to depth map resolution
+            const double sx = static_cast<double>(dw) / static_cast<double>(std::max<size_t>(1, w));
+            const double sy = static_cast<double>(dh) / static_cast<double>(std::max<size_t>(1, h));
+            df.intrinsics.width = df.width;
+            df.intrinsics.height = df.height;
+            df.intrinsics.fx = intr.fx * sx;
+            df.intrinsics.fy = intr.fy * sy;
+            df.intrinsics.cx = intr.cx * sx;
+            df.intrinsics.cy = intr.cy * sy;
+
+            df.depth_data.resize(dw * dh, 0.0f);
+            const uint8_t *base = reinterpret_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(depthBuf));
+            size_t bpr = CVPixelBufferGetBytesPerRow(depthBuf);
+            for (size_t y = 0; y < dh; ++y) {
+                const float *row = reinterpret_cast<const float *>(base + y * bpr);
+                std::copy(row, row + dw, df.depth_data.data() + y * dw);
+            }
+
+            if (arDepth.confidenceMap) {
+                CVPixelBufferRef confBuf = arDepth.confidenceMap;
+                CVPixelBufferLockBaseAddress(confBuf, kCVPixelBufferLock_ReadOnly);
+                size_t cw = CVPixelBufferGetWidth(confBuf);
+                size_t ch = CVPixelBufferGetHeight(confBuf);
+                if (cw == dw && ch == dh) {
+                    df.confidence_data.resize(dw * dh, 0.0f);
+                    const uint8_t *cBase = reinterpret_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(confBuf));
+                    size_t cBpr = CVPixelBufferGetBytesPerRow(confBuf);
+                    double sumConf = 0.0;
+                    for (size_t y = 0; y < dh; ++y) {
+                        const uint8_t *cRow = cBase + y * cBpr;
+                        for (size_t x = 0; x < dw; ++x) {
+                            // ARConfidenceLevel: 0=low, 1=medium, 2=high
+                            float cNorm = (cRow[x] >= 2) ? 1.0f : ((cRow[x] == 1) ? 0.6f : 0.2f);
+                            df.confidence_data[y * dw + x] = cNorm;
+                            sumConf += cNorm;
+                        }
+                    }
+                    df.mean_confidence = static_cast<float>(sumConf / static_cast<double>(dw * dh));
+                }
+                CVPixelBufferUnlockBaseAddress(confBuf, kCVPixelBufferLock_ReadOnly);
+            } else {
+                df.mean_confidence = 0.9f;
+            }
+
+            std::function<void(const avscan::sensors::DepthFrame &)> depthCb;
+            {
+                std::lock_guard<std::mutex> lock(_cbMutex);
+                depthCb = _onDepth;
+            }
+            if (depthCb) {
+                depthCb(df);
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(depthBuf, kCVPixelBufferLock_ReadOnly);
     }
 
     [self processPixelBuffer:pix

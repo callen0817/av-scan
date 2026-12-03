@@ -87,6 +87,8 @@
     <string>AV Scan uses the built-in or external USB-C camera (such as the ScanAR Orbbec Gemini 336L) for real-time LiDAR-visual-inertial SLAM fusion, point-cloud RGB colorization, and targetless sensor calibration.</string>
     <key>NSCameraUseExternalDeviceType</key>
     <true/>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>AV Scan uses built-in iOS GPS and compass positioning (and optional external RTK) to georeference 3D point clouds and stabilize long-range SLAM trajectories.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>AV Scan communicates over wired USB-C Ethernet with external LiDAR sensors (RoboSense Airy, Livox Mid-360, Ouster OS0/OS1) and discovers nearby C-SLAM devices (iOS, Jetson, Windows) over Wi-Fi for real-time collaborative mapping.</string>
     <key>NSBluetoothAlwaysUsageDescription</key>

@@ -149,12 +149,19 @@ typedef NS_ENUM(NSInteger, AVMotorVerificationStatus) {
 @property (nonatomic, assign) BOOL depthEnabled;
 @property (nonatomic, assign) BOOL imuEnabled;
 @property (nonatomic, assign) BOOL gnssRtkEnabled;
-@property (nonatomic, copy) NSString *selectedCameraSource; // @"Auto", @"Built-in Rear", or exact USB-C camera name
+@property (nonatomic, copy) NSString *selectedCameraSource; // @"Auto", @"Built-in Rear", @"Built-in Front", @"Dual Front + Rear", or exact USB-C camera name
 @property (nonatomic, assign) NSInteger primaryGeometryMode; // 0=Auto, 1=LiDAR, 2=Depth, 3=Mono
 
 - (NSString *)optimizeSensorsPreserveDisabled:(BOOL)preserveDisabled;
 - (NSString *)sensorConfigSummary;
 - (BOOL)isDualFrontRearSupported;
+- (BOOL)isNativeLidarDepthSupported;
+- (NSArray<NSString *> *)availableBuiltInCameras;
+- (NSString *)detectedSensorsInventorySummary;
+- (NSString *)gpsStatusSummary;
+- (NSString *)imuStatusSummary;
+- (NSString *)depthStatusSummary;
+- (NSString *)multiLidarSyncStatusSummary;
 
 // Airy Live Environment Mode (0=Indoor 10Hz Strongest, 1=Outdoor 10Hz Dual Return, 2=Drone 20Hz Strongest)
 - (NSInteger)airyEnvironmentMode;
