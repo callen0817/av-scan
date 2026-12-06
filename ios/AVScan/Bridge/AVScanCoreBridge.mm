@@ -452,12 +452,21 @@ struct IosExtraLidarRuntime {
         const double lastPrim = _lastPrimaryLidarArrivalSec.load();
         const bool primaryAbsent =
             (!_lidarEnabled) ||
-            (lastPrim <= 0.0 && (!_isScanning || (_scanStartHostTime > 0.0 && (nowSec - _scanStartHostTime) > 1.2))) ||
+            (lastPrim <= 0.0 && (!_isScanning || (_scanStartHostTime > 0.0 && (nowSec - _scanStartHostTime) > 0.35))) ||
             (lastPrim > 0.0 && (nowSec - lastPrim) > 1.5);
 
         bool slotEnabled = (lidId.rfind("auto_", 0) == 0);
-        for (const auto &c : _extraLidarConfigs) {
-            if (c.id == lidId) { slotEnabled = c.enabled; break; }
+        for (auto &c : _extraLidarConfigs) {
+            if (c.id == lidId) {
+                // Zero-config plug-and-play: if a connected Airy is actively streaming MSOP on this configured
+                // port (e.g. 6700/7889) while Primary 6699 has zero frames, auto-enable it immediately!
+                if (!c.enabled && primaryAbsent) {
+                    c.enabled = true;
+                    _secondaryLidarEnabled = YES;
+                }
+                slotEnabled = c.enabled;
+                break;
+            }
         }
         if (slotEnabled && primaryAbsent && _promotedPrimaryLidarId.empty()) {
             _promotedPrimaryLidarId = lidId;
@@ -586,9 +595,9 @@ struct IosExtraLidarRuntime {
             }
         }
 
-        // Start dedicated UDP receivers for ALL enabled extra LiDARs on distinct ports — EVEN WHEN Primary LiDAR is OFF!
+        // Always bind UDP receivers for configured extra Airy ports (e.g. 6700/7889/6689) when licensed,
+        // even before manual toggle — so an Airy configured on 6700/7889 is auto-detected on launch & Optimize!
         for (const auto &cfg : _extraLidarConfigs) {
-            if (!cfg.enabled) continue;
             if (cfg.msop_port == _netConfig.msop_port) continue; // Zero-collision IP demux via _udpReceiver
             avscan::sensors::AiryNetworkConfig secCfg = _netConfig;
             secCfg.sensor_ip = cfg.sensor_ip;
@@ -612,7 +621,7 @@ struct IosExtraLidarRuntime {
                     AVScanCoreBridge *strongSelf = weakSelf;
                     if (strongSelf) [strongSelf handleExtraLidarDifop:secCal lidarId:lidId];
                 });
-            if (forScanning && !_lidarEnabled && _extraLidarReceivers.empty() && _activeProjectDir.length > 0) {
+            if (forScanning && cfg.enabled && !_lidarEnabled && _extraLidarReceivers.empty() && _activeProjectDir.length > 0) {
                 NSString *rawName = [NSString stringWithFormat:@"raw_%s.avraw", lidId.c_str()];
                 NSString *rawPath = [_activeProjectDir stringByAppendingPathComponent:rawName];
                 rx->startRawRecording(rawPath.UTF8String);
@@ -650,7 +659,11 @@ struct IosExtraLidarRuntime {
         },
         [weakSelf](const avscan::core::ImuMeasurement &imu) {
             AVScanCoreBridge *strongSelf = weakSelf;
-            if (!strongSelf || !strongSelf->_lidarEnabled || ![strongSelf isImuIdAllowed:@"airy_1_imu"]) return;
+            if (!strongSelf) return;
+            // Allow port-6688 Airy IMU whenever Primary Airy is enabled OR a port-6700 Airy whose IMU stayed on
+            // default port 6688 is active/promoted — NEVER drop the connected Airy's built-in 200Hz IMU!
+            const bool allowAiryImu = strongSelf->_lidarEnabled || [strongSelf hasAnyEnabledExtraLidar];
+            if (!allowAiryImu) return;
             double nowSec = CACurrentMediaTime();
             strongSelf->_lastAiryImuArrivalSec.store(nowSec);
             if (!strongSelf->_isTerrestrialStationActive) {
@@ -1974,9 +1987,31 @@ struct IosExtraLidarRuntime {
     NSArray<NSDictionary<NSString *, id> *> *allCams = [_cameraManager discoverAllCameras];
     const bool allowExt = avscan::licensing::LicenseManager::instance().currentEntitlements().external_sensors;
     if (!preserveDisabled) {
-        const auto pkt = [self currentPacketStats];
-        const bool externalLidarLive = allowExt && (pkt.msop_packets_valid > 0 || _secLidarFrameCount.load() > 0);
-        _lidarEnabled = externalLidarLive ? YES : NO;
+        const auto primPkt = _udpReceiver ? _udpReceiver->getPacketStats() : avscan::sensors::AiryPacketStats{};
+        const auto allPkt = [self currentPacketStats];
+        const bool primLive = allowExt && (primPkt.msop_packets_valid > 0 || primPkt.difop_packets_valid > 0);
+        const bool imuOrIpSeen = allowExt && (allPkt.imu_packets_valid > 0 ||
+                                              (_udpReceiver && !_udpReceiver->discoveredSourceIps().empty()));
+        bool extraLive = false;
+        if (allowExt) {
+            std::lock_guard<std::mutex> slk(_secLidarMutex);
+            for (auto &c : _extraLidarConfigs) {
+                auto fIt = _extraLidarFrameCounts.find(c.id);
+                const bool hasFrames = (fIt != _extraLidarFrameCounts.end() && fIt->second > 0);
+                if (hasFrames) {
+                    c.enabled = true;
+                    extraLive = true;
+                }
+            }
+            if (!primLive && !extraLive && imuOrIpSeen && !_extraLidarConfigs.empty()) {
+                // Airy IMU/IP is live on Ethernet while MSOP hasn't appeared on 6699: enable 6700 slot too!
+                _extraLidarConfigs[0].enabled = true;
+                extraLive = true;
+            }
+            _secondaryLidarEnabled = extraLive ? YES : NO;
+        }
+        // Always prioritize Airy LiDAR whenever ANY Airy signal (MSOP, DIFOP, IMU, or Extra LiDAR) is present!
+        _lidarEnabled = (primLive || (!extraLive && imuOrIpSeen)) ? YES : NO;
         _primaryCameraEnabled = YES;
         _depthEnabled = YES;
         _imuEnabled = YES;
@@ -2009,16 +2044,18 @@ struct IosExtraLidarRuntime {
     }
     _dualFrontRearCameraEnabled = ([_enabledCameraSet containsObject:@"Built-in Rear"] &&
                                    [_enabledCameraSet containsObject:@"Built-in Front"]);
-    _primaryGeometryMode = _lidarEnabled ? 0 : (_depthEnabled ? 2 : 3);
+    // CRITICAL: Check BOTH Primary LiDAR #1 AND Extra LiDAR #2+ so Optimize NEVER defaults to Depth when LiDAR is connected!
+    const BOOL anyLidNow = (_lidarEnabled || [self hasAnyEnabledExtraLidar]) ? YES : NO;
+    _primaryGeometryMode = anyLidNow ? 0 : (_depthEnabled ? 2 : 3);
+    [self syncExtraLidarReceiversForScanning:_isScanning];
     if (_isScanning) {
         if (!_primaryCameraEnabled || _enabledCameraSet.count == 0) {
             [_cameraManager stopCapture];
         } else {
-            const BOOL anyLid = (_lidarEnabled || [self hasAnyEnabledExtraLidar]) ? YES : NO;
-            const BOOL useArkit = anyLid ? (_autoCalibActive.load() ? YES : NO) : (_depthEnabled || _imuEnabled);
+            const BOOL useArkit = anyLidNow ? (_autoCalibActive.load() ? YES : NO) : (_depthEnabled || _imuEnabled);
             [_cameraManager startCaptureWithCameraNames:[self enabledCameraNames]
                                        enableArkitDepth:useArkit
-                                      enableArkitPlanes:(!anyLid && useArkit)];
+                                      enableArkitPlanes:(!anyLidNow && useArkit)];
         }
     }
     return [NSString stringWithFormat:@"Optimized: %@", [self sensorConfigSummary]];
@@ -2189,7 +2226,14 @@ struct IosExtraLidarRuntime {
         {
             std::lock_guard<std::mutex> slk(_secLidarMutex);
             _promotedPrimaryLidarId.clear();
-            _extraLidarRuntime.clear();
+            // Preserve cached DIFOP factory_calib across scan starts so Sweep 0 NEVER lacks Airy T_imu_lidar!
+            for (auto &kv : _extraLidarRuntime) {
+                kv.second.latest_frame.points.clear();
+                kv.second.latest_host_time_sec = 0.0;
+                kv.second.frame_count = 0;
+                kv.second.imu_count = 0;
+                kv.second.has_gravity = false;
+            }
             _extraLidarLatest.clear();
             _extraLidarFrameCounts.clear();
         }
@@ -2374,9 +2418,13 @@ struct IosExtraLidarRuntime {
         avscan::sync::SyncBundle bundle;
         bool hasLidarBundle = anyLidarEnabled && _synchronizer.popSyncBundle(bundle);
         if (!hasLidarBundle) {
-            // Standalone iOS Visual-Inertial / Native Apple LiDAR Depth / Dual-Cam / GPS SLAM when LiDAR is OFF or absent > 1.5 s
+            // Standalone iOS Visual-Inertial / Native Apple LiDAR Depth / Dual-Cam / GPS SLAM when LiDAR is OFF
+            // or completely silent (> 4.0 s with zero LiDAR frames AND zero Airy IMU packets).
+            // NEVER enter visual fallback while Airy LiDAR/IMU is warming up or promoting!
             const double nowSec = CACurrentMediaTime();
-            const bool lidarAbsent = (!anyLidarEnabled) || ((nowSec - _lastLidarArrivalSec.load()) > 1.5);
+            const bool airyImuLive = ((nowSec - _lastAiryImuArrivalSec.load()) < 4.0);
+            const bool lidarAbsent = (!anyLidarEnabled) ||
+                                     (!airyImuLive && ((nowSec - _lastLidarArrivalSec.load()) > 4.0));
             const bool allowVisualFallback = (!anyLidarEnabled) || (_primaryGeometryMode != 1);
             if (lidarAbsent && allowVisualFallback && (_primaryCameraEnabled || _depthEnabled)) {
                 avscan::slam::UniversalSensorBundle agBundle;
@@ -2680,6 +2728,13 @@ struct IosExtraLidarRuntime {
         bool writeLidarWal = false;
         {
         std::lock_guard<std::mutex> lock(_stateMutex);
+        // If visual-only fallback ever applied presetAppleArkitDepth(), immediately restore Airy's factory
+        // calibration & full-range LiDAR rig config before processing the Airy sweep!
+        if (_appliedIosDepthRigFallback) {
+            _agnosticEngine.coreEngine().setFactoryCalibration(_factoryCalib);
+            _agnosticEngine.setExtrinsicCalibration(_calibProfile);
+            _appliedIosDepthRigFallback = false;
+        }
         // UNIFIED ENGINE (Identical to Windows & Linux DesktopSessionController):
         // Always route Single-LiDAR, Standalone LiDAR #2, Dual-LiDAR, Multi-Camera & GPS through _agnosticEngine
         // with _factoryCalib applied so there is NEVER a split engine or missing T_imu_lidar!
@@ -3189,7 +3244,21 @@ struct IosExtraLidarRuntime {
 }
 
 - (avscan::sensors::AiryPacketStats)currentPacketStats {
-    return _udpReceiver->getPacketStats();
+    avscan::sensors::AiryPacketStats total = _udpReceiver ? _udpReceiver->getPacketStats() : avscan::sensors::AiryPacketStats{};
+    std::lock_guard<std::mutex> slk(_secLidarMutex);
+    for (const auto &rx : _extraLidarReceivers) {
+        if (!rx) continue;
+        const auto s = rx->getPacketStats();
+        total.msop_packets_valid += s.msop_packets_valid;
+        total.msop_packets_malformed += s.msop_packets_malformed;
+        total.msop_sequence_gaps += s.msop_sequence_gaps;
+        total.difop_packets_valid += s.difop_packets_valid;
+        total.imu_packets_valid += s.imu_packets_valid;
+        total.total_bytes_received += s.total_bytes_received;
+        total.has_first_msop = total.has_first_msop || s.has_first_msop;
+        total.has_first_imu = total.has_first_imu || s.has_first_imu;
+    }
+    return total;
 }
 
 - (avscan::sync::SyncDiagnostics)currentSyncDiagnostics {

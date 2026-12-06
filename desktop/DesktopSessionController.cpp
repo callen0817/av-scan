@@ -170,8 +170,11 @@ bool DesktopSessionController::scanDirHasExistingData(const std::string& dir) {
 
 std::string DesktopSessionController::autoScanLabelForActiveProfile() const {
     bool airy_detected = (sensor_toggles_.primary_geometry == PrimaryGeometrySensorMode::FORCE_LIDAR);
-    if (!airy_detected && udp_receiver_ && udp_receiver_->getPacketStats().msop_packets_valid > 0) {
-        airy_detected = true;
+    if (!airy_detected && udp_receiver_) {
+        const auto ps = udp_receiver_->getPacketStats();
+        if (ps.msop_packets_valid > 0 || ps.difop_packets_valid > 0 || ps.imu_packets_valid > 0) {
+            airy_detected = true;
+        }
     }
     if (!airy_detected) {
         for (const auto& d : hw_manager_.detectedDevices()) {
