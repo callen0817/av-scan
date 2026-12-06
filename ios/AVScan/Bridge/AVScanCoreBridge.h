@@ -173,6 +173,17 @@ typedef NS_ENUM(NSInteger, AVMotorVerificationStatus) {
 - (NSArray<NSString *> *)enabledCameraNames;
 - (NSArray<NSDictionary<NSString *, id> *> *)allImuSourcesWithState;
 - (void)setImuSourceId:(NSString *)imuId enabled:(BOOL)enabled;
+- (NSArray<NSDictionary<NSString *, id> *> *)allGnssRtkSourcesWithState;
+- (void)setGnssRtkSourceId:(NSString *)sourceId enabled:(BOOL)enabled;
+- (void)updateGnssRtkSourceAtIndex:(NSUInteger)index
+                           enabled:(BOOL)enabled
+                           tcpHost:(NSString *)tcpHost
+                           udpPort:(uint16_t)udpPort
+                         parentRig:(NSString *)parentRig
+                         useForImu:(BOOL)useForImu
+                         useForRtk:(BOOL)useForRtk;
+- (void)addExtraGnssRtkSource;
+- (void)removeGnssRtkSourceAtIndex:(NSUInteger)index;
 - (NSArray<NSString *> *)discoveredLidarIps;
 - (void)updatePrimaryLidarIp:(NSString *)ip
                     msopPort:(uint16_t)msopPort

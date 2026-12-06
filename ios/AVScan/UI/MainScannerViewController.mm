@@ -23,6 +23,8 @@
     NSMutableArray<NSString *> *_cameraRowNames;
     UIStackView *_imusStack;
     NSMutableArray<NSString *> *_imuRowIds;
+    UIStackView *_gnssStack;
+    NSMutableArray<NSString *> *_gnssRowIds;
     UISwitch *_depthSwitch;
     UISwitch *_imuSwitch;
     UISwitch *_rtkSwitch;
@@ -30,6 +32,7 @@
     NSUInteger _lastCameraCount;
     NSUInteger _lastExtraLidarCount;
     NSUInteger _lastImuCount;
+    NSUInteger _lastGnssCount;
 }
 
 - (instancetype)initWithBridge:(AVScanCoreBridge *)bridge {
@@ -38,6 +41,7 @@
         _bridge = bridge;
         _cameraRowNames = [NSMutableArray array];
         _imuRowIds = [NSMutableArray array];
+        _gnssRowIds = [NSMutableArray array];
     }
     return self;
 }
@@ -310,13 +314,26 @@
     _imusStack.spacing = 6.0;
     [stack addArrangedSubview:_imusStack];
 
-    [stack addArrangedSubview:[self buildSwitchCardWithTitle:@"GPS & Compass / RTK Positioning"
-                                                    subtitle:@"CoreLocation GPS + Heading / RTK (Toggle ON or OFF)"
+    [stack addArrangedSubview:[self buildSwitchCardWithTitle:@"GPS & Multi-RTK Master"
+                                                    subtitle:@"Select Built-in GPS, uINS-3, IMX-5, or Fuse Both Simultaneously!"
                                                      initial:_bridge.gnssRtkEnabled
                                                       action:@selector(onToggleChanged)
                                                          tag:0
                                                    outSwitch:&gsw]];
     _rtkSwitch = gsw;
+
+    _gnssStack = [[UIStackView alloc] init];
+    _gnssStack.axis = UILayoutConstraintAxisVertical;
+    _gnssStack.spacing = 6.0;
+    [stack addArrangedSubview:_gnssStack];
+
+    UIButton *addGnssBtn = [AppleGlassTheme createGlassButtonWithTitle:@"+ Add Ethernet RTK / Inertial Sense (UDP/TCP)"
+                                                             baseColor:[UIColor colorWithRed:0.18 green:0.46 blue:0.78 alpha:0.90]
+                                                          cornerRadius:10.0];
+    addGnssBtn.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    [addGnssBtn addTarget:self action:@selector(onAddExtraGnss) forControlEvents:UIControlEventTouchUpInside];
+    [addGnssBtn.heightAnchor constraintEqualToConstant:38.0].active = YES;
+    [stack addArrangedSubview:addGnssBtn];
 
     [self rebuildDynamicSensorRows];
     [self refreshUi];
@@ -445,6 +462,68 @@
                                            outSwitch:nil];
         [_imusStack addArrangedSubview:row];
     }
+
+    // 4. Rebuild Multi-RTK / GPS Source rows (Built-in iOS GPS + uINS-3 + IMX-5 + Custom Ethernet UDP/TCP!)
+    for (UIView *v in [_gnssStack.arrangedSubviews copy]) {
+        [_gnssStack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    [_gnssRowIds removeAllObjects];
+    NSArray<NSDictionary<NSString *, id> *> *gnssList = [_bridge allGnssRtkSourcesWithState];
+    _lastGnssCount = gnssList.count;
+    for (NSUInteger i = 0; i < gnssList.count; ++i) {
+        NSDictionary *g = gnssList[i];
+        NSString *gid = g[@"id"] ?: @"rtk";
+        NSString *nm = g[@"name"] ?: gid;
+        NSString *sub = g[@"subtitle"] ?: @"";
+        BOOL en = [g[@"enabled"] boolValue];
+        BOOL isBuiltIn = [g[@"isBuiltIn"] boolValue];
+        [_gnssRowIds addObject:gid];
+
+        if (isBuiltIn) {
+            UIView *row = [self buildSwitchCardWithTitle:nm
+                                                subtitle:sub
+                                                 initial:en
+                                                  action:@selector(onGnssSourceSwitchChanged:)
+                                                     tag:static_cast<NSInteger>(i)
+                                               outSwitch:nil];
+            [_gnssStack addArrangedSubview:row];
+        } else {
+            UIView *card = [[UIView alloc] init];
+            card.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
+            card.layer.cornerRadius = 10.0;
+
+            UIButton *editBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+            editBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+            editBtn.titleLabel.numberOfLines = 2;
+            editBtn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+            BOOL isLive = [sub hasPrefix:@"LIVE"] || [sub hasPrefix:@"IMU LIVE"];
+            [editBtn setTitleColor:(isLive ? [AppleGlassTheme statusOk] : [UIColor whiteColor]) forState:UIControlStateNormal];
+            [editBtn setTitle:[NSString stringWithFormat:@"%@\n%@", nm, sub] forState:UIControlStateNormal];
+            editBtn.tag = static_cast<NSInteger>(i);
+            editBtn.translatesAutoresizingMaskIntoConstraints = NO;
+            [editBtn addTarget:self action:@selector(onEditGnssSource:) forControlEvents:UIControlEventTouchUpInside];
+
+            UISwitch *sw = [[UISwitch alloc] init];
+            sw.on = en;
+            sw.onTintColor = [AppleGlassTheme goldPrimary];
+            sw.tag = static_cast<NSInteger>(i);
+            sw.translatesAutoresizingMaskIntoConstraints = NO;
+            [sw addTarget:self action:@selector(onGnssSourceSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+
+            [card addSubview:editBtn];
+            [card addSubview:sw];
+            [NSLayoutConstraint activateConstraints:@[
+                [card.heightAnchor constraintEqualToConstant:58.0],
+                [editBtn.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14.0],
+                [editBtn.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
+                [editBtn.trailingAnchor constraintLessThanOrEqualToAnchor:sw.leadingAnchor constant:-10.0],
+                [sw.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14.0],
+                [sw.centerYAnchor constraintEqualToAnchor:card.centerYAnchor]
+            ]];
+            [_gnssStack addArrangedSubview:card];
+        }
+    }
 }
 
 - (void)refreshUi {
@@ -476,7 +555,9 @@
     NSArray *cams = [_bridge allCameraDevicesWithState];
     NSArray *lids = [_bridge extraLidarConfigsWithStatus];
     NSArray *imus = [_bridge allImuSourcesWithState];
-    if (cams.count != _lastCameraCount || lids.count != _lastExtraLidarCount || imus.count != _lastImuCount) {
+    NSArray *gnssList = [_bridge allGnssRtkSourcesWithState];
+    if (cams.count != _lastCameraCount || lids.count != _lastExtraLidarCount ||
+        imus.count != _lastImuCount || gnssList.count != _lastGnssCount) {
         [self rebuildDynamicSensorRows];
     } else {
         // Update live FPS / Sync / IMU labels in place without disturbing active switches
@@ -522,6 +603,27 @@
             NSDictionary *im = imus[i];
             UILabel *subLbl = (UILabel *)[_imusStack.arrangedSubviews[i] viewWithTag:9001];
             if (subLbl) subLbl.text = im[@"subtitle"] ?: @"";
+        }
+        for (NSUInteger i = 0; i < gnssList.count && i < _gnssStack.arrangedSubviews.count; ++i) {
+            NSDictionary *g = gnssList[i];
+            NSString *nm = g[@"name"] ?: @"RTK";
+            NSString *sub = g[@"subtitle"] ?: @"";
+            BOOL isBuiltIn = [g[@"isBuiltIn"] boolValue];
+            UIView *card = _gnssStack.arrangedSubviews[i];
+            if (isBuiltIn) {
+                UILabel *subLbl = (UILabel *)[card viewWithTag:9001];
+                if (subLbl) subLbl.text = sub;
+            } else {
+                for (UIView *subView in card.subviews) {
+                    if ([subView isKindOfClass:[UIButton class]]) {
+                        UIButton *b = (UIButton *)subView;
+                        BOOL isLive = [sub hasPrefix:@"LIVE"] || [sub hasPrefix:@"IMU LIVE"];
+                        [b setTitleColor:(isLive ? [AppleGlassTheme statusOk] : [UIColor whiteColor]) forState:UIControlStateNormal];
+                        [b setTitle:[NSString stringWithFormat:@"%@\n%@", nm, sub] forState:UIControlStateNormal];
+                        break;
+                    }
+                }
+            }
         }
     }
 }
@@ -600,6 +702,95 @@
         [_bridge setImuSourceId:_imuRowIds[idx] enabled:sw.on];
         [self refreshUi];
     }
+}
+
+- (void)onGnssSourceSwitchChanged:(UISwitch *)sw {
+    NSUInteger idx = static_cast<NSUInteger>(sw.tag);
+    if (idx < _gnssRowIds.count) {
+        [_bridge setGnssRtkSourceId:_gnssRowIds[idx] enabled:sw.on];
+        [self refreshUi];
+    }
+}
+
+- (void)onAddExtraGnss {
+    [_bridge addExtraGnssRtkSource];
+    [self rebuildDynamicSensorRows];
+    [self refreshUi];
+}
+
+- (void)onEditGnssSource:(UIButton *)btn {
+    NSUInteger idx = static_cast<NSUInteger>(btn.tag);
+    NSArray *list = [_bridge allGnssRtkSourcesWithState];
+    if (idx >= list.count) return;
+    NSDictionary *cfg = list[idx];
+    NSString *nm = cfg[@"name"] ?: @"Ethernet RTK";
+    BOOL curEn = [cfg[@"enabled"] boolValue];
+    BOOL curImu = [cfg[@"useForImu"] boolValue];
+    BOOL curRtk = [cfg[@"useForRtk"] boolValue];
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Configure %@", nm]
+                                                                   message:@"iPadOS blocks raw USB-Serial; stream Inertial Sense $PIMU + $GNGGA + $GPHDT over Ethernet UDP (leave IP blank) or TCP on your 192.168.1.x switch."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"TCP Host IP (leave blank for UDP listener)";
+        tf.text = cfg[@"tcpHost"] ?: @"";
+        tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"UDP / TCP Port (7790 uINS-3, 7791 IMX-5)";
+        tf.text = [NSString stringWithFormat:@"%u", [cfg[@"udpPort"] unsignedShortValue]];
+        tf.keyboardType = UIKeyboardTypeNumberPad;
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"Parent Rig (primary, lidar_1, lidar_2)";
+        tf.text = cfg[@"parentRig"] ?: @"primary";
+    }];
+
+    __weak AVSensorControlSheetViewController *weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Save Network & Rig" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        AVSensorControlSheetViewController *s = weakSelf;
+        if (!s) return;
+        NSString *host = [alert.textFields[0].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        uint16_t port = static_cast<uint16_t>(std::clamp<NSInteger>([alert.textFields[1].text integerValue], 1024, 65535));
+        NSString *rig = [alert.textFields[2].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (rig.length == 0) rig = @"primary";
+        [s->_bridge updateGnssRtkSourceAtIndex:idx enabled:curEn tcpHost:host udpPort:port parentRig:rig useForImu:curImu useForRtk:curRtk];
+        [s rebuildDynamicSensorRows];
+        [s refreshUi];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:(curImu ? @"Disable IMU Fine-Tune" : @"Enable IMU Fine-Tune")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        (void)a;
+        AVSensorControlSheetViewController *s = weakSelf;
+        if (!s) return;
+        [s->_bridge updateGnssRtkSourceAtIndex:idx enabled:curEn tcpHost:cfg[@"tcpHost"] udpPort:[cfg[@"udpPort"] unsignedShortValue] parentRig:cfg[@"parentRig"] useForImu:!curImu useForRtk:curRtk];
+        [s rebuildDynamicSensorRows];
+        [s refreshUi];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:(curRtk ? @"Disable RTK Positioning" : @"Enable RTK Positioning")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        (void)a;
+        AVSensorControlSheetViewController *s = weakSelf;
+        if (!s) return;
+        [s->_bridge updateGnssRtkSourceAtIndex:idx enabled:curEn tcpHost:cfg[@"tcpHost"] udpPort:[cfg[@"udpPort"] unsignedShortValue] parentRig:cfg[@"parentRig"] useForImu:curImu useForRtk:!curRtk];
+        [s rebuildDynamicSensorRows];
+        [s refreshUi];
+    }]];
+    if (idx >= 3) {
+        [alert addAction:[UIAlertAction actionWithTitle:@"Remove Receiver" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+            (void)a;
+            AVSensorControlSheetViewController *s = weakSelf;
+            if (!s) return;
+            [s->_bridge removeGnssRtkSourceAtIndex:idx];
+            [s rebuildDynamicSensorRows];
+            [s refreshUi];
+        }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)onRefreshHardware {

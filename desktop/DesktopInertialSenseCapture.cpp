@@ -166,8 +166,9 @@ void DesktopInertialSenseCapture::processAsciiLine(const std::string& raw_line) 
     auto star = line.find('*');
     if (star != std::string::npos) line = line.substr(0, star);
 
-    // 1. Standard NMEA RTK-GPS ($GNGGA / $GPGGA) -> forward directly to GnssRtkProcessor
-    if (line.rfind("$GNGGA,", 0) == 0 || line.rfind("$GPGGA,", 0) == 0) {
+    // 1. Standard NMEA RTK-GPS ($GNGGA / $GPGGA) and Dual-Antenna True Heading ($GPHDT / $GNHDT)
+    if (line.rfind("$GNGGA,", 0) == 0 || line.rfind("$GPGGA,", 0) == 0 ||
+        line.rfind("$GPHDT,", 0) == 0 || line.rfind("$GNHDT,", 0) == 0 || line.rfind("$INHDT,", 0) == 0) {
         nmea_sentences_delivered_.fetch_add(1);
         NmeaCallback cb;
         {

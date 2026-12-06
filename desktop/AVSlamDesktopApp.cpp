@@ -1358,8 +1358,8 @@ int main(int argc, char** argv) {
             }
 
             ImGui::Separator();
-            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "ADDITIONAL SERIAL IMU / DUAL-RTK GPS RECEIVERS (e.g. IMX-6 IMU + uINS-3 RTK)");
-            if (ImGui::Button("+ Add Serial IMU / RTK Port")) {
+            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "MULTI-RTK & EXTERNAL IMU RECEIVERS (uINS-3 / IMX-5 · USB-Serial OR Ethernet UDP/TCP)");
+            if (ImGui::Button("+ Add Inertial Sense / RTK Receiver")) {
                 controller.addExtraGnssConfig();
             }
             auto gnss_list = controller.extraGnssConfigs();
@@ -1371,12 +1371,21 @@ int main(int argc, char** argv) {
                 ImGui::SameLine();
                 char pb[32]{};
                 std::strncpy(pb, cfg.serial_port.c_str(), sizeof(pb) - 1);
-                ImGui::SetNextItemWidth(90);
-                if (ImGui::InputText("Port", pb, sizeof(pb))) { cfg.serial_port = pb; ch = true; }
+                ImGui::SetNextItemWidth(75);
+                if (ImGui::InputText("COM/tty", pb, sizeof(pb))) { cfg.serial_port = pb; ch = true; }
+                ImGui::SameLine();
+                int uport = static_cast<int>(cfg.udp_port);
+                ImGui::SetNextItemWidth(65);
+                if (ImGui::InputInt("UDP", &uport, 0)) { cfg.udp_port = static_cast<uint16_t>(std::clamp(uport, 0, 65535)); ch = true; }
+                ImGui::SameLine();
+                const char* rigs[3] = { "primary", "lidar_1", "lidar_2" };
+                int rigIdx = (cfg.parent_rig_id == "lidar_1") ? 1 : ((cfg.parent_rig_id == "lidar_2") ? 2 : 0);
+                ImGui::SetNextItemWidth(80);
+                if (ImGui::Combo("Rig", &rigIdx, rigs, 3)) { cfg.parent_rig_id = rigs[rigIdx]; ch = true; }
                 ImGui::SameLine();
                 if (ImGui::Checkbox("IMU", &cfg.use_for_imu)) ch = true;
                 ImGui::SameLine();
-                if (ImGui::Checkbox("RTK-GPS", &cfg.use_for_rtk)) ch = true;
+                if (ImGui::Checkbox("RTK", &cfg.use_for_rtk)) ch = true;
                 ImGui::SameLine();
                 if (ImGui::Button("Remove")) { controller.removeExtraGnssConfig(i); ImGui::PopID(); break; }
                 if (ch) controller.updateExtraGnssConfig(i, cfg);

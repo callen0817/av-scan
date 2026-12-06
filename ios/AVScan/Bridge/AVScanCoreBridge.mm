@@ -136,6 +136,28 @@ struct IosExtraLidarRuntime {
     uint64_t imu_count{0};
 };
 
+struct IosGnssRtkSourceConfig {
+    std::string id;
+    std::string display_name;
+    bool enabled{false};
+    bool is_built_in{false};
+    std::string tcp_host;                 // Blank = UDP listener on udp_port; non-blank = TCP client
+    uint16_t udp_port{7790};
+    std::string parent_rig_id{"primary"}; // "primary", "lidar_1", "lidar_2"
+    bool use_for_imu{false};
+    bool use_for_rtk{true};
+};
+
+inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
+    switch (q) {
+        case avscan::sensors::GnssFixQuality::RTK_FIXED: return "RTK FIXED";
+        case avscan::sensors::GnssFixQuality::RTK_FLOAT: return "RTK FLOAT";
+        case avscan::sensors::GnssFixQuality::DGPS: return "DGPS";
+        case avscan::sensors::GnssFixQuality::GPS_SINGLE: return "GPS";
+        default: return "NO FIX";
+    }
+}
+
 }  // namespace
 
 @interface AVScanCoreBridge () <CLLocationManagerDelegate>
@@ -173,6 +195,16 @@ struct IosExtraLidarRuntime {
     bool _hasNewGnssFix;
     std::atomic<uint64_t> _gpsFixCount;
     double _latestCompassHeadingDeg;
+    std::mutex _gnssConfigMutex;
+    std::vector<IosGnssRtkSourceConfig> _gnssSourceConfigs;
+    std::vector<std::unique_ptr<avscan::sensors::NetworkInertialSenseReceiver>> _netGnssReceivers;
+    std::unordered_map<std::string, avscan::sensors::GnssRtkMeasurement> _pendingGnssBySource;
+    std::unordered_map<std::string, avscan::sensors::GnssRtkMeasurement> _lastKnownGnssBySource;
+    std::unordered_map<std::string, std::pair<double, double>> _latestHdtBySource;
+    std::unordered_map<std::string, uint64_t> _gnssFixCountBySource;
+    std::unordered_map<std::string, uint64_t> _extImuCountBySource;
+    std::unordered_map<std::string, std::vector<avscan::core::ImuMeasurement>> _extraImuBuffers;
+    std::unordered_map<std::string, std::string> _extImuParentRig;
     std::atomic<uint64_t> _hostImuSampleCount;
     std::atomic<double> _lastAiryImuArrivalSec;
     std::mutex _visualQueueMutex;
@@ -281,6 +313,40 @@ struct IosExtraLidarRuntime {
         }
         _enabledCameraSet = [NSMutableOrderedSet orderedSetWithObject:@"Built-in Rear"];
         _enabledImuIds = [NSMutableSet setWithObjects:@"airy_1_imu", @"lidar_2_imu", @"ios_coremotion_imu", nil];
+        {
+            IosGnssRtkSourceConfig iosGps;
+            iosGps.id = "ios_gps";
+            iosGps.display_name = "Built-in iOS GPS / Compass";
+            iosGps.enabled = true;
+            iosGps.is_built_in = true;
+            iosGps.udp_port = 0;
+            iosGps.parent_rig_id = "primary";
+            iosGps.use_for_imu = false;
+            iosGps.use_for_rtk = true;
+            _gnssSourceConfigs.push_back(iosGps);
+
+            IosGnssRtkSourceConfig uins3;
+            uins3.id = "uins3_rtk";
+            uins3.display_name = "Inertial Sense uINS-3 Dual RTK";
+            uins3.enabled = false;
+            uins3.is_built_in = false;
+            uins3.udp_port = 7790;
+            uins3.parent_rig_id = "primary";
+            uins3.use_for_imu = true;
+            uins3.use_for_rtk = true;
+            _gnssSourceConfigs.push_back(uins3);
+
+            IosGnssRtkSourceConfig imx5;
+            imx5.id = "imx5_rtk";
+            imx5.display_name = "Inertial Sense IMX-5 Dual RTK";
+            imx5.enabled = false;
+            imx5.is_built_in = false;
+            imx5.udp_port = 7791;
+            imx5.parent_rig_id = "lidar_2";
+            imx5.use_for_imu = true;
+            imx5.use_for_rtk = true;
+            _gnssSourceConfigs.push_back(imx5);
+        }
         _activeUniversalProfileId = @"ios_mounted_airy";
         _activeUniversalProfileName = @"AV ScanAR M (iOS / Android Mobile USB-C Mount + Airy)";
         _primaryCameraEnabled = YES;
@@ -359,6 +425,113 @@ struct IosExtraLidarRuntime {
 
 - (void)dealloc {
     [self stopScanningSession];
+    std::vector<std::unique_ptr<avscan::sensors::NetworkInertialSenseReceiver>> oldRx;
+    {
+        std::lock_guard<std::mutex> glk(_gnssConfigMutex);
+        oldRx.swap(_netGnssReceivers);
+    }
+    for (auto &rx : oldRx) {
+        if (rx) rx->stop();
+    }
+}
+
+- (BOOL)isBuiltInIosGpsEnabled {
+    std::lock_guard<std::mutex> glk(_gnssConfigMutex);
+    for (const auto &c : _gnssSourceConfigs) {
+        if (c.is_built_in) {
+            return (c.enabled && c.use_for_rtk) ? YES : NO;
+        }
+    }
+    return YES;
+}
+
+- (void)syncNetworkGnssReceivers {
+    std::vector<std::unique_ptr<avscan::sensors::NetworkInertialSenseReceiver>> oldRx;
+    std::vector<IosGnssRtkSourceConfig> snapshot;
+    const bool allowExt = avscan::licensing::LicenseManager::instance().currentEntitlements().external_sensors;
+    {
+        std::lock_guard<std::mutex> glk(_gnssConfigMutex);
+        oldRx.swap(_netGnssReceivers);
+        snapshot = _gnssSourceConfigs;
+    }
+    for (auto &rx : oldRx) {
+        if (rx) rx->stop();
+    }
+    oldRx.clear();
+
+    if (!_gnssRtkEnabled || !allowExt) {
+        return;
+    }
+
+    std::vector<std::unique_ptr<avscan::sensors::NetworkInertialSenseReceiver>> newRx;
+    AVScanCoreBridge * __weak weakSelf = self;
+    for (const auto &cfg : snapshot) {
+        if (cfg.is_built_in || !cfg.enabled) continue;
+        if (!cfg.use_for_rtk && !cfg.use_for_imu) continue;
+        if (cfg.udp_port == 0) continue;
+
+        const std::string srcId = cfg.id;
+        const std::string rigId = cfg.parent_rig_id;
+        const bool useImu = cfg.use_for_imu;
+        const bool useRtk = cfg.use_for_rtk;
+
+        auto rx = std::make_unique<avscan::sensors::NetworkInertialSenseReceiver>();
+        rx->setCallbacks(
+            [weakSelf, srcId, rigId, useImu](const avscan::core::ImuMeasurement &sample) {
+                AVScanCoreBridge *strongSelf = weakSelf;
+                if (!strongSelf || !useImu) return;
+                avscan::core::ImuMeasurement stamped = sample;
+                stamped.timestamp_sec = CACurrentMediaTime();
+                std::lock_guard<std::mutex> vlock(strongSelf->_visualQueueMutex);
+                auto &buf = strongSelf->_extraImuBuffers[srcId];
+                if (buf.size() > 400) {
+                    buf.erase(buf.begin(), buf.begin() + 200);
+                }
+                buf.push_back(stamped);
+                strongSelf->_extImuParentRig[srcId] = rigId;
+                strongSelf->_extImuCountBySource[srcId] += 1;
+            },
+            [weakSelf, srcId, rigId, useRtk](const std::string &nmea) {
+                AVScanCoreBridge *strongSelf = weakSelf;
+                if (!strongSelf || !useRtk) return;
+                const double nowSec = CACurrentMediaTime();
+                avscan::sensors::GnssRtkMeasurement fix;
+                std::lock_guard<std::mutex> vlock(strongSelf->_visualQueueMutex);
+                if (!strongSelf->_gnssProcessor.parseNmeaGga(nmea, nowSec, fix)) return;
+                fix.source_id = srcId;
+                fix.parent_rig_id = rigId;
+                auto hIt = strongSelf->_latestHdtBySource.find(srcId);
+                if (hIt != strongSelf->_latestHdtBySource.end() && (nowSec - hIt->second.second) <= 2.0) {
+                    fix.heading_deg = hIt->second.first;
+                    fix.heading_sigma_deg = (fix.fix_quality == avscan::sensors::GnssFixQuality::RTK_FIXED) ? 0.5 : 2.0;
+                    fix.has_dual_antenna_heading = true;
+                }
+                strongSelf->_pendingGnssBySource[srcId] = fix;
+                strongSelf->_lastKnownGnssBySource[srcId] = fix;
+                strongSelf->_gnssFixCountBySource[srcId] += 1;
+                if (!strongSelf->_latestGnssFix.valid ||
+                    fix.horizontal_sigma_m <= strongSelf->_latestGnssFix.horizontal_sigma_m + 0.05 ||
+                    (nowSec - strongSelf->_latestGnssFix.timestamp_sec) > 2.5) {
+                    strongSelf->_latestGnssFix = fix;
+                }
+                strongSelf->_hasNewGnssFix = true;
+                strongSelf->_gpsFixCount.fetch_add(1);
+            },
+            [weakSelf, srcId, useRtk](double hdtDeg) {
+                AVScanCoreBridge *strongSelf = weakSelf;
+                if (!strongSelf || !useRtk) return;
+                const double nowSec = CACurrentMediaTime();
+                std::lock_guard<std::mutex> vlock(strongSelf->_visualQueueMutex);
+                strongSelf->_latestHdtBySource[srcId] = {hdtDeg, nowSec};
+            });
+        if (rx->start(cfg.udp_port, cfg.tcp_host)) {
+            newRx.push_back(std::move(rx));
+        }
+    }
+    {
+        std::lock_guard<std::mutex> glk(_gnssConfigMutex);
+        _netGnssReceivers = std::move(newRx);
+    }
 }
 
 - (BOOL)isImuIdAllowed:(NSString *)imuId {
@@ -853,7 +1026,7 @@ struct IosExtraLidarRuntime {
 
 - (void)locationManager:(CLLocationManager *)manager didUpdateLocations:(NSArray<CLLocation *> *)locations {
     (void)manager;
-    if (!_gnssRtkEnabled || locations.count == 0) return;
+    if (!_gnssRtkEnabled || ![self isBuiltInIosGpsEnabled] || locations.count == 0) return;
     CLLocation *loc = locations.lastObject;
     if (!loc || loc.horizontalAccuracy < 0.0) return;
 
@@ -869,11 +1042,20 @@ struct IosExtraLidarRuntime {
         : avscan::sensors::GnssFixQuality::GPS_SINGLE;
     fix.satellites_used = 8;
     fix.hdop = std::max(0.8, loc.horizontalAccuracy / 3.0);
+    fix.source_id = "ios_gps";
+    fix.parent_rig_id = "primary";
     fix.valid = true;
 
     std::lock_guard<std::mutex> vlock(_visualQueueMutex);
     _gnssProcessor.projectToLocalEnu(fix);
-    _latestGnssFix = fix;
+    _pendingGnssBySource["ios_gps"] = fix;
+    _lastKnownGnssBySource["ios_gps"] = fix;
+    _gnssFixCountBySource["ios_gps"] += 1;
+    if (!_latestGnssFix.valid ||
+        fix.horizontal_sigma_m <= _latestGnssFix.horizontal_sigma_m + 0.05 ||
+        (fix.timestamp_sec - _latestGnssFix.timestamp_sec) > 2.5) {
+        _latestGnssFix = fix;
+    }
     _hasNewGnssFix = true;
     _gpsFixCount.fetch_add(1);
 }
@@ -1178,17 +1360,45 @@ struct IosExtraLidarRuntime {
 
 - (NSString *)gpsStatusSummary {
     if (!_gnssRtkEnabled) return @"OFF";
-    uint64_t cnt = _gpsFixCount.load();
-    std::lock_guard<std::mutex> vlock(_visualQueueMutex);
-    if (cnt == 0 || !_latestGnssFix.valid) {
-        return @"iOS CoreLocation GPS: Searching...";
+    std::vector<IosGnssRtkSourceConfig> cfgs;
+    {
+        std::lock_guard<std::mutex> glk(_gnssConfigMutex);
+        cfgs = _gnssSourceConfigs;
     }
-    NSString *hdg = (_latestCompassHeadingDeg >= 0.0)
-        ? [NSString stringWithFormat:@" · Hdg %.0f°", _latestCompassHeadingDeg]
-        : @"";
-    return [NSString stringWithFormat:@"iOS GPS: %.5f, %.5f (±%.1fm%@)",
-            _latestGnssFix.latitude_deg, _latestGnssFix.longitude_deg,
-            _latestGnssFix.horizontal_sigma_m, hdg];
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    {
+        std::lock_guard<std::mutex> vlock(_visualQueueMutex);
+        for (const auto &c : cfgs) {
+            if (!c.enabled) continue;
+            auto it = _lastKnownGnssBySource.find(c.id);
+            if (it != _lastKnownGnssBySource.end() && it->second.valid) {
+                const auto &f = it->second;
+                NSString *hdt = f.has_dual_antenna_heading
+                    ? [NSString stringWithFormat:@" · HDT %.0f°", f.heading_deg]
+                    : ((c.is_built_in && _latestCompassHeadingDeg >= 0.0)
+                        ? [NSString stringWithFormat:@" · Hdg %.0f°", _latestCompassHeadingDeg]
+                        : @"");
+                [parts addObject:[NSString stringWithFormat:@"%s: %s ±%.2fm%@",
+                                  c.id.c_str(), gnssFixQualityLabel(f.fix_quality),
+                                  f.horizontal_sigma_m, hdt]];
+            } else if (c.is_built_in) {
+                [parts addObject:@"iOS GPS: Searching..."];
+            } else {
+                const uint64_t imuCnt = _extImuCountBySource.count(c.id) ? _extImuCountBySource[c.id] : 0;
+                if (imuCnt > 0) {
+                    [parts addObject:[NSString stringWithFormat:@"%s: IMU LIVE (%llu) / Waiting RTK",
+                                      c.id.c_str(), (unsigned long long)imuCnt]];
+                } else {
+                    [parts addObject:[NSString stringWithFormat:@"%s: Listening %s:%u",
+                                      c.id.c_str(),
+                                      c.tcp_host.empty() ? "UDP" : c.tcp_host.c_str(),
+                                      c.udp_port]];
+                }
+            }
+        }
+    }
+    if (parts.count == 0) return @"GNSS/RTK ON (Select a receiver below)";
+    return [parts componentsJoinedByString:@" + "];
 }
 
 - (void)setLidarEnabled:(BOOL)lidarEnabled {
@@ -1209,6 +1419,7 @@ struct IosExtraLidarRuntime {
         {
             std::lock_guard<std::mutex> vlock(_visualQueueMutex);
             _hasNewGnssFix = false;
+            _pendingGnssBySource.clear();
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self->_locationManager) {
@@ -1216,7 +1427,7 @@ struct IosExtraLidarRuntime {
                 [self->_locationManager stopUpdatingHeading];
             }
         });
-    } else if (_isScanning) {
+    } else if (_isScanning && [self isBuiltInIosGpsEnabled]) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self->_locationManager) {
                 [self->_locationManager requestWhenInUseAuthorization];
@@ -1227,6 +1438,7 @@ struct IosExtraLidarRuntime {
             }
         });
     }
+    [self syncNetworkGnssReceivers];
 }
 
 - (NSString *)imuStatusSummary {
@@ -1238,12 +1450,34 @@ struct IosExtraLidarRuntime {
         std::lock_guard<std::mutex> slk(_secLidarMutex);
         for (const auto &kv : _extraLidarRuntime) secImuCnt += kv.second.imu_count;
     }
+    decltype(_agnosticEngine.getExternalImuStatuses()) extImuAlign;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        extImuAlign = _agnosticEngine.getExternalImuStatuses();
+    }
+    std::unordered_map<std::string, uint64_t> extCounts;
+    {
+        std::lock_guard<std::mutex> vlock(_visualQueueMutex);
+        extCounts = _extImuCountBySource;
+    }
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     if ([self isImuIdAllowed:@"airy_1_imu"] && pkt.imu_packets_valid > 0) {
         [parts addObject:[NSString stringWithFormat:@"Airy #1 200Hz (%llu)", (unsigned long long)pkt.imu_packets_valid]];
     }
     if (secImuCnt > 0) {
         [parts addObject:[NSString stringWithFormat:@"Airy #2+ 200Hz (%llu)", (unsigned long long)secImuCnt]];
+    }
+    for (const auto &kv : extCounts) {
+        if (kv.second == 0) continue;
+        const std::string alignKey = kv.first + "_imu";
+        auto aIt = extImuAlign.find(alignKey);
+        if (aIt != extImuAlign.end() && aIt->second.locked) {
+            [parts addObject:[NSString stringWithFormat:@"%s Gyro-Synced %.1f° (%llu)",
+                              kv.first.c_str(), aIt->second.residual_deg, (unsigned long long)kv.second]];
+        } else {
+            [parts addObject:[NSString stringWithFormat:@"%s IMU (%llu)",
+                              kv.first.c_str(), (unsigned long long)kv.second]];
+        }
     }
     if ([self isImuIdAllowed:@"ios_coremotion_imu"] && _motionManager.isDeviceMotionAvailable) {
         [parts addObject:[NSString stringWithFormat:@"iOS 100Hz (%llu)", (unsigned long long)hostCnt]];
@@ -1364,11 +1598,70 @@ struct IosExtraLidarRuntime {
             @"enabled": @(iosEn)
         }];
     }
+    // Also surface standalone Ethernet Inertial Sense IMUs (uINS-3 / IMX-5) with online gyro-alignment lock status
+    decltype(_agnosticEngine.getExternalImuStatuses()) extAlign;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        extAlign = _agnosticEngine.getExternalImuStatuses();
+    }
+    std::vector<IosGnssRtkSourceConfig> gnssCfgs;
+    {
+        std::lock_guard<std::mutex> glk(_gnssConfigMutex);
+        gnssCfgs = _gnssSourceConfigs;
+    }
+    std::unordered_map<std::string, uint64_t> extImuCounts;
+    {
+        std::lock_guard<std::mutex> vlock(_visualQueueMutex);
+        extImuCounts = _extImuCountBySource;
+    }
+    for (const auto &c : gnssCfgs) {
+        if (c.is_built_in) continue;
+        const std::string imuKey = c.id + "_imu";
+        const uint64_t cnt = extImuCounts.count(c.id) ? extImuCounts[c.id] : 0;
+        auto aIt = extAlign.find(imuKey);
+        NSString *sub = nil;
+        if (aIt != extAlign.end() && aIt->second.locked) {
+            sub = [NSString stringWithFormat:@"GYRO-SYNCED (%.1f° err · rig=%s · %llu samples)",
+                   aIt->second.residual_deg, c.parent_rig_id.c_str(), (unsigned long long)cnt];
+        } else if (cnt > 0) {
+            sub = [NSString stringWithFormat:@"ALIGNING Gyro (%llu samples · rig=%s)",
+                   (unsigned long long)cnt, c.parent_rig_id.c_str()];
+        } else {
+            sub = [NSString stringWithFormat:@"Standalone Ethernet IMU (%s:%u · rig=%s)",
+                   c.tcp_host.empty() ? "UDP" : c.tcp_host.c_str(), c.udp_port, c.parent_rig_id.c_str()];
+        }
+        [arr addObject:@{
+            @"id": [NSString stringWithUTF8String:imuKey.c_str()],
+            @"name": [NSString stringWithFormat:@"%s IMU (Fine-Tune)", c.display_name.c_str()],
+            @"subtitle": sub,
+            @"enabled": @((c.enabled && c.use_for_imu) ? YES : NO)
+        }];
+    }
     return arr;
 }
 
 - (void)setImuSourceId:(NSString *)imuId enabled:(BOOL)enabled {
     if (imuId.length == 0) return;
+    // Check if this is a standalone Ethernet Inertial Sense IMU toggle
+    bool matchedExt = false;
+    {
+        std::lock_guard<std::mutex> glk(_gnssConfigMutex);
+        for (auto &c : _gnssSourceConfigs) {
+            if (c.is_built_in) continue;
+            NSString *k = [NSString stringWithUTF8String:(c.id + "_imu").c_str()];
+            if ([imuId isEqualToString:k]) {
+                c.use_for_imu = enabled ? true : false;
+                if (enabled) c.enabled = true;
+                matchedExt = true;
+                break;
+            }
+        }
+    }
+    if (matchedExt) {
+        if (enabled) _gnssRtkEnabled = YES;
+        [self syncNetworkGnssReceivers];
+        return;
+    }
     std::lock_guard<std::mutex> slk(_secLidarMutex);
     if (enabled) {
         [_enabledImuIds addObject:imuId];
@@ -1377,6 +1670,175 @@ struct IosExtraLidarRuntime {
         [_enabledImuIds removeObject:imuId];
         if (_enabledImuIds.count == 0) _imuEnabled = NO;
     }
+}
+
+- (NSArray<NSDictionary<NSString *, id> *> *)allGnssRtkSourcesWithState {
+    std::vector<IosGnssRtkSourceConfig> cfgs;
+    {
+        std::lock_guard<std::mutex> glk(_gnssConfigMutex);
+        cfgs = _gnssSourceConfigs;
+    }
+    decltype(_agnosticEngine.getExternalImuStatuses()) extAlign;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        extAlign = _agnosticEngine.getExternalImuStatuses();
+    }
+    std::unordered_map<std::string, avscan::sensors::GnssRtkMeasurement> knownFixes;
+    std::unordered_map<std::string, uint64_t> fixCounts;
+    std::unordered_map<std::string, uint64_t> imuCounts;
+    double compassHdg = -1.0;
+    {
+        std::lock_guard<std::mutex> vlock(_visualQueueMutex);
+        knownFixes = _lastKnownGnssBySource;
+        fixCounts = _gnssFixCountBySource;
+        imuCounts = _extImuCountBySource;
+        compassHdg = _latestCompassHeadingDeg;
+    }
+
+    NSMutableArray<NSDictionary<NSString *, id> *> *out = [NSMutableArray arrayWithCapacity:cfgs.size()];
+    for (const auto &c : cfgs) {
+        NSString *sub = nil;
+        auto fIt = knownFixes.find(c.id);
+        const uint64_t fCnt = fixCounts.count(c.id) ? fixCounts[c.id] : 0;
+        const uint64_t iCnt = imuCounts.count(c.id) ? imuCounts[c.id] : 0;
+        if (c.is_built_in) {
+            if (fIt != knownFixes.end() && fIt->second.valid) {
+                NSString *hdg = (compassHdg >= 0.0) ? [NSString stringWithFormat:@" · Hdg %.0f°", compassHdg] : @"";
+                sub = [NSString stringWithFormat:@"LIVE %s (±%.1fm%@ · %llu fixes)",
+                       gnssFixQualityLabel(fIt->second.fix_quality),
+                       fIt->second.horizontal_sigma_m, hdg, (unsigned long long)fCnt];
+            } else {
+                sub = c.enabled ? @"CoreLocation GPS + Compass (Fuses or Fallback)" : @"OFF (Use external RTK only)";
+            }
+        } else {
+            NSString *endpoint = c.tcp_host.empty()
+                ? [NSString stringWithFormat:@"UDP :%u", c.udp_port]
+                : [NSString stringWithFormat:@"TCP %s:%u", c.tcp_host.c_str(), c.udp_port];
+            NSString *roles = [NSString stringWithFormat:@"Rig:%s%@%@",
+                               c.parent_rig_id.c_str(),
+                               c.use_for_rtk ? @" · RTK" : @"",
+                               c.use_for_imu ? @" · IMU" : @""];
+            if (fIt != knownFixes.end() && fIt->second.valid) {
+                NSString *hdt = fIt->second.has_dual_antenna_heading
+                    ? [NSString stringWithFormat:@" · HDT %.0f°", fIt->second.heading_deg]
+                    : @"";
+                sub = [NSString stringWithFormat:@"LIVE %s ±%.2fm%@ · %@ (%@)",
+                       gnssFixQualityLabel(fIt->second.fix_quality),
+                       fIt->second.horizontal_sigma_m, hdt, endpoint, roles];
+            } else if (iCnt > 0) {
+                auto aIt = extAlign.find(c.id + "_imu");
+                NSString *syncStr = (aIt != extAlign.end() && aIt->second.locked) ? @"Gyro LOCKED" : @"Gyro Aligning";
+                sub = [NSString stringWithFormat:@"IMU LIVE (%llu · %@) · Waiting NMEA · %@",
+                       (unsigned long long)iCnt, syncStr, endpoint];
+            } else {
+                sub = [NSString stringWithFormat:@"%@ · %@ · Tap to edit IP/Port/Rig", endpoint, roles];
+            }
+        }
+        [out addObject:@{
+            @"id": [NSString stringWithUTF8String:c.id.c_str()],
+            @"name": [NSString stringWithUTF8String:c.display_name.c_str()],
+            @"subtitle": sub ?: @"",
+            @"enabled": @((_gnssRtkEnabled && c.enabled) ? YES : NO),
+            @"isBuiltIn": @(c.is_built_in ? YES : NO),
+            @"tcpHost": [NSString stringWithUTF8String:c.tcp_host.c_str()],
+            @"udpPort": @(c.udp_port),
+            @"parentRig": [NSString stringWithUTF8String:c.parent_rig_id.c_str()],
+            @"useForImu": @(c.use_for_imu ? YES : NO),
+            @"useForRtk": @(c.use_for_rtk ? YES : NO)
+        }];
+    }
+    return out;
+}
+
+- (void)setGnssRtkSourceId:(NSString *)sourceId enabled:(BOOL)enabled {
+    if (sourceId.length == 0) return;
+    bool isBuiltIn = false;
+    bool anyEnabled = false;
+    {
+        std::lock_guard<std::mutex> glk(_gnssConfigMutex);
+        for (auto &c : _gnssSourceConfigs) {
+            if (c.id == sourceId.UTF8String) {
+                c.enabled = enabled ? true : false;
+                isBuiltIn = c.is_built_in;
+            }
+            if (c.enabled) anyEnabled = true;
+        }
+    }
+    if (enabled) {
+        _gnssRtkEnabled = YES;
+    } else if (!anyEnabled) {
+        _gnssRtkEnabled = NO;
+    }
+    if (isBuiltIn) {
+        const BOOL runLoc = (_gnssRtkEnabled && enabled && _isScanning);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!self->_locationManager) return;
+            if (runLoc) {
+                [self->_locationManager requestWhenInUseAuthorization];
+                [self->_locationManager startUpdatingLocation];
+                if ([CLLocationManager headingAvailable]) {
+                    [self->_locationManager startUpdatingHeading];
+                }
+            } else {
+                [self->_locationManager stopUpdatingLocation];
+                [self->_locationManager stopUpdatingHeading];
+            }
+        });
+    }
+    [self syncNetworkGnssReceivers];
+}
+
+- (void)updateGnssRtkSourceAtIndex:(NSUInteger)index
+                           enabled:(BOOL)enabled
+                           tcpHost:(NSString *)tcpHost
+                           udpPort:(uint16_t)udpPort
+                         parentRig:(NSString *)parentRig
+                         useForImu:(BOOL)useForImu
+                         useForRtk:(BOOL)useForRtk {
+    {
+        std::lock_guard<std::mutex> glk(_gnssConfigMutex);
+        if (index >= _gnssSourceConfigs.size()) return;
+        auto &c = _gnssSourceConfigs[index];
+        c.enabled = enabled ? true : false;
+        if (!c.is_built_in) {
+            c.tcp_host = tcpHost ? tcpHost.UTF8String : "";
+            if (udpPort > 0) c.udp_port = udpPort;
+            c.parent_rig_id = (parentRig.length > 0) ? parentRig.UTF8String : "primary";
+            c.use_for_imu = useForImu ? true : false;
+            c.use_for_rtk = useForRtk ? true : false;
+        }
+    }
+    if (enabled) _gnssRtkEnabled = YES;
+    [self syncNetworkGnssReceivers];
+}
+
+- (void)addExtraGnssRtkSource {
+    {
+        std::lock_guard<std::mutex> glk(_gnssConfigMutex);
+        size_t n = _gnssSourceConfigs.size() + 1;
+        IosGnssRtkSourceConfig cfg;
+        cfg.id = "rtk_" + std::to_string(n);
+        cfg.display_name = "Ethernet Inertial Sense RTK #" + std::to_string(n);
+        cfg.enabled = true;
+        cfg.is_built_in = false;
+        cfg.udp_port = static_cast<uint16_t>(7789 + n);
+        cfg.parent_rig_id = "primary";
+        cfg.use_for_imu = true;
+        cfg.use_for_rtk = true;
+        _gnssSourceConfigs.push_back(std::move(cfg));
+    }
+    _gnssRtkEnabled = YES;
+    [self syncNetworkGnssReceivers];
+}
+
+- (void)removeGnssRtkSourceAtIndex:(NSUInteger)index {
+    {
+        std::lock_guard<std::mutex> glk(_gnssConfigMutex);
+        if (index >= _gnssSourceConfigs.size()) return;
+        if (_gnssSourceConfigs[index].is_built_in) return;
+        _gnssSourceConfigs.erase(_gnssSourceConfigs.begin() + static_cast<ptrdiff_t>(index));
+    }
+    [self syncNetworkGnssReceivers];
 }
 
 - (void)updatePrimaryLidarIp:(NSString *)ip
@@ -2215,6 +2677,9 @@ struct IosExtraLidarRuntime {
             std::lock_guard<std::mutex> vlock(_visualQueueMutex);
             _hostImuBuffer.clear();
             _extraCameraLatest.clear();
+            _pendingGnssBySource.clear();
+            _latestHdtBySource.clear();
+            _extraImuBuffers.clear();
             _latestArkitVioPrior = avscan::slam::ExternalPosePrior{};
             _latestArkitSparseBodyPts.clear();
             _hasNewVisualRgb = false;
@@ -2286,8 +2751,8 @@ struct IosExtraLidarRuntime {
         [self syncExtraLidarReceiversForScanning:YES];
     }
 
-    // Start built-in iOS CoreLocation GPS + Compass Positioning (Free Tier native sensor + external RTK fallback)
-    if (_gnssRtkEnabled) {
+    // Start built-in iOS CoreLocation GPS (if selected) AND all enabled Ethernet Inertial Sense RTK/IMU receivers!
+    if (_gnssRtkEnabled && [self isBuiltInIosGpsEnabled]) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self->_locationManager) {
                 [self->_locationManager requestWhenInUseAuthorization];
@@ -2298,6 +2763,7 @@ struct IosExtraLidarRuntime {
             }
         });
     }
+    [self syncNetworkGnssReceivers];
 
     _scanStartHostTime = CACurrentMediaTime();
     _scanStartCamFrames = _cameraManager.framesDelivered;
@@ -2501,8 +2967,27 @@ struct IosExtraLidarRuntime {
                             agBundle.imu_measurements = std::move(_hostImuBuffer);
                             _hostImuBuffer.clear();
                         }
-                        if (_gnssRtkEnabled && _hasNewGnssFix && _latestGnssFix.valid) {
-                            agBundle.gnss_fix = _latestGnssFix;
+                        for (auto &kv : _extraImuBuffers) {
+                            if (kv.second.empty()) continue;
+                            avscan::slam::ExtrinsicImuInput extImu;
+                            extImu.sensor_id = kv.first + "_imu";
+                            extImu.parent_rig_id = _extImuParentRig.count(kv.first) ? _extImuParentRig[kv.first] : "primary";
+                            extImu.samples = std::move(kv.second);
+                            kv.second.clear();
+                            agBundle.extra_imu_frames.push_back(std::move(extImu));
+                        }
+                        if (_gnssRtkEnabled && !_pendingGnssBySource.empty()) {
+                            bool firstGnss = true;
+                            for (const auto &kv : _pendingGnssBySource) {
+                                if (!kv.second.valid) continue;
+                                if (firstGnss) {
+                                    agBundle.gnss_fix = kv.second;
+                                    firstGnss = false;
+                                } else {
+                                    agBundle.extra_gnss_fixes.push_back(kv.second);
+                                }
+                            }
+                            _pendingGnssBySource.clear();
                             _hasNewGnssFix = false;
                         }
                         gotInput = true;
@@ -2702,10 +3187,10 @@ struct IosExtraLidarRuntime {
                 }
             }
         }
-        // Collect ALL additional live RGB cameras (e.g. Orbbec 336L + Built-in Rear/Front simultaneously!)
+        // Collect ALL additional live RGB cameras, Multi-RTK receivers & standalone Ethernet Inertial Sense IMUs!
         std::vector<avscan::slam::ExtrinsicRgbInput> extraCamsNow;
-        avscan::sensors::GnssRtkMeasurement gnssCopy;
-        bool hasGnss = false;
+        std::vector<avscan::slam::ExtrinsicImuInput> extraImusNow;
+        std::vector<avscan::sensors::GnssRtkMeasurement> allGnssFixesNow;
         {
             std::lock_guard<std::mutex> vlock(_visualQueueMutex);
             for (auto &kv : _extraCameraLatest) {
@@ -2717,10 +3202,21 @@ struct IosExtraLidarRuntime {
                 extraCamsNow.push_back(std::move(ec));
             }
             _extraCameraLatest.clear();
-            if (_gnssRtkEnabled && _hasNewGnssFix && _latestGnssFix.valid) {
-                gnssCopy = _latestGnssFix;
+            for (auto &kv : _extraImuBuffers) {
+                if (kv.second.empty()) continue;
+                avscan::slam::ExtrinsicImuInput extImu;
+                extImu.sensor_id = kv.first + "_imu";
+                extImu.parent_rig_id = _extImuParentRig.count(kv.first) ? _extImuParentRig[kv.first] : "primary";
+                extImu.samples = std::move(kv.second);
+                kv.second.clear();
+                extraImusNow.push_back(std::move(extImu));
+            }
+            if (_gnssRtkEnabled && !_pendingGnssBySource.empty()) {
+                for (const auto &kv : _pendingGnssBySource) {
+                    if (kv.second.valid) allGnssFixesNow.push_back(kv.second);
+                }
+                _pendingGnssBySource.clear();
                 _hasNewGnssFix = false;
-                hasGnss = true;
             }
         }
 
@@ -2736,7 +3232,7 @@ struct IosExtraLidarRuntime {
             _appliedIosDepthRigFallback = false;
         }
         // UNIFIED ENGINE (Identical to Windows & Linux DesktopSessionController):
-        // Always route Single-LiDAR, Standalone LiDAR #2, Dual-LiDAR, Multi-Camera & GPS through _agnosticEngine
+        // Always route Single-LiDAR, Standalone LiDAR #2, Dual-LiDAR, Multi-Camera, Multi-RTK & Ext IMUs through _agnosticEngine
         // with _factoryCalib applied so there is NEVER a split engine or missing T_imu_lidar!
         _usingMultiLidarAgnostic.store(true);
         avscan::slam::UniversalSensorBundle uBundle;
@@ -2745,9 +3241,15 @@ struct IosExtraLidarRuntime {
         uBundle.lidar_frame = bundle.lidar_frame;
         uBundle.imu_measurements = bundle.imu_measurements;
         if (bundle.rgb_frame.has_value()) uBundle.rgb_frame = bundle.rgb_frame;
-        if (hasGnss) uBundle.gnss_fix = gnssCopy;
+        if (!allGnssFixesNow.empty()) {
+            uBundle.gnss_fix = allGnssFixesNow[0];
+            for (size_t gi = 1; gi < allGnssFixesNow.size(); ++gi) {
+                uBundle.extra_gnss_fixes.push_back(allGnssFixesNow[gi]);
+            }
+        }
         uBundle.extra_lidar_frames = std::move(extraLidarsNow);
         uBundle.extra_rgb_frames = std::move(extraCamsNow);
+        uBundle.extra_imu_frames = std::move(extraImusNow);
         bool ok = _agnosticEngine.processUniversalBundle(uBundle, deskewedBody, worldFrame, metrics);
         if (!ok) continue;
         avscan::core::SlamState state = _agnosticEngine.getCurrentState();

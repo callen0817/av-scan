@@ -632,7 +632,7 @@ void DesktopSessionController::setupCallbacks() {
 
     // Standalone External IMU / Dual-RTK (Inertial Sense uINS-3 / IMX-5):
     // When Airy LiDAR or Orbbec 336L is active, keep their rigidly fixed built-in IMU as Primary LIO
-    // and use Inertial Sense for RTK GNSS + global fine-tuning (NEVER overwrite rigid LiDAR-IMU LIO!).
+    // and route Inertial Sense into extra_imu_buffers_ (online gyro-matched fine-tuning) + multi-RTK fusion!
     inertial_sense_.setCallbacks(
         [this](const core::ImuMeasurement& imu) {
             if (!isImuIdAllowed("inertial_sense_imu")) return;
@@ -642,20 +642,25 @@ void DesktopSessionController::setupCallbacks() {
                  last_lidar_arrival_sec_ > 0.0 && (now - last_lidar_arrival_sec_) < 2.0) ||
                 (depth_capture_.isRunning() && depth_capture_.framesDelivered() > 0);
             if (!is_terrestrial_active_.load()) {
-                // Only drive primary LIO IMU from standalone Inertial Sense if NO rigidly-fixed LiDAR/336L IMU is active!
                 if (!rigid_lidar_or_336l_active) {
                     synchronizer_.pushImu(imu, now);
                     std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
                     standalone_imu_queue_.push_back(imu);
                     while (standalone_imu_queue_.size() > 160) standalone_imu_queue_.pop_front();
+                } else {
+                    std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
+                    auto& slot = extra_imu_buffers_["inertial_sense_1"];
+                    slot.first = "primary";
+                    if (slot.second.size() > 120) slot.second.erase(slot.second.begin(), slot.second.begin() + 60);
+                    slot.second.push_back(imu);
                 }
             } else if (station_manager_) {
                 station_manager_->pushImuMeasurement(imu);
             }
         },
-        [this](const std::string& nmea_gga) {
+        [this](const std::string& nmea_line) {
             if (sensor_toggles_.gnss_mode != SensorSelectionMode::DISABLED_NONE) {
-                injectNmeaGnssSentence(nmea_gga);
+                injectNmeaGnssSentenceForSource("inertial_sense_1", "primary", nmea_line);
             }
         });
 }
@@ -1093,11 +1098,37 @@ slam::AgnosticSlamStatus DesktopSessionController::currentAgnosticStatus() const
 }
 
 bool DesktopSessionController::injectNmeaGnssSentence(const std::string& nmea_gga) {
+    return injectNmeaGnssSentenceForSource("primary_gnss", "primary", nmea_gga);
+}
+
+bool DesktopSessionController::injectNmeaGnssSentenceForSource(const std::string& source_id,
+                                                               const std::string& parent_rig_id,
+                                                               const std::string& sentence) {
     if (sensor_toggles_.gnss_mode == SensorSelectionMode::DISABLED_NONE) return false;
+    const std::string src = source_id.empty() ? std::string("primary_gnss") : source_id;
+    double hdg_deg = 0.0;
+    if (sensors::GnssRtkProcessor::parseNmeaHdt(sentence, hdg_deg)) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        latest_hdt_heading_by_source_[src] = hdg_deg;
+        auto it = pending_gnss_by_source_.find(src);
+        if (it != pending_gnss_by_source_.end()) {
+            it->second.heading_deg = hdg_deg;
+            it->second.has_dual_antenna_heading = true;
+        }
+        return true;
+    }
     sensors::GnssRtkMeasurement fix;
-    if (!gnss_processor_.parseNmeaGga(nmea_gga, steadyNowSec(), fix)) return false;
+    if (!gnss_processor_.parseNmeaGga(sentence, steadyNowSec(), fix)) return false;
+    fix.source_id = src;
+    fix.parent_rig_id = parent_rig_id.empty() ? std::string("primary") : parent_rig_id;
     std::lock_guard<std::mutex> lock(state_mutex_);
+    auto hit = latest_hdt_heading_by_source_.find(src);
+    if (hit != latest_hdt_heading_by_source_.end()) {
+        fix.heading_deg = hit->second;
+        fix.has_dual_antenna_heading = true;
+    }
     pending_gnss_fix_ = fix;
+    pending_gnss_by_source_[src] = fix;
     return true;
 }
 
@@ -1390,6 +1421,9 @@ bool DesktopSessionController::startScanning() {
         std::lock_guard<std::mutex> lock(state_mutex_);
         agnostic_engine_.reset();
         gnss_processor_.reset();
+        pending_gnss_fix_.reset();
+        pending_gnss_by_source_.clear();
+        latest_hdt_heading_by_source_.clear();
         synchronizer_.reset();
         pose_graph_.clear();
         sc_db_.clear();
@@ -1596,31 +1630,67 @@ bool DesktopSessionController::startScanning() {
             extra_camera_captures_.push_back(std::move(cam));
         }
 
-        // Start any independent auxiliary Serial IMU / Dual-RTK receivers (e.g. IMX-6 IMU + separate uINS-3 Dual RTK)
+        // Start any independent auxiliary Serial OR Ethernet UDP/TCP Inertial Sense IMU / Dual-RTK receivers
+        // (supports uINS-3 + IMX-5 simultaneously, bound to Primary / Airy #1 / Airy #2!)
         extra_gnss_captures_.clear();
+        extra_net_gnss_receivers_.clear();
+        extra_imu_buffers_.clear();
         for (const auto& cfg : extra_gnss_configs_) {
-            if (!cfg.enabled || cfg.serial_port.empty()) continue;
-            auto rx = std::make_unique<DesktopInertialSenseCapture>();
-            bool use_i = cfg.use_for_imu;
-            bool use_r = cfg.use_for_rtk;
-            rx->setCallbacks(
-                [this, use_i](const core::ImuMeasurement& imu) {
-                    if (!use_i || sensor_toggles_.imu_mode == SensorSelectionMode::DISABLED_NONE) return;
-                    double now = steadyNowSec();
-                    if (!is_terrestrial_active_.load()) {
+            if (!cfg.enabled) continue;
+            const std::string src_id = cfg.id.empty() ? std::string("rtk_extra") : cfg.id;
+            const std::string parent_rig = cfg.parent_rig_id.empty() ? std::string("primary") : cfg.parent_rig_id;
+            const bool use_i = cfg.use_for_imu;
+            const bool use_r = cfg.use_for_rtk;
+            auto onImu = [this, src_id, parent_rig, use_i](const core::ImuMeasurement& imu) {
+                if (!use_i || sensor_toggles_.imu_mode == SensorSelectionMode::DISABLED_NONE) return;
+                const double now = steadyNowSec();
+                const bool rigid_active =
+                    (sensor_toggles_.lidar_mode != SensorSelectionMode::DISABLED_NONE &&
+                     last_lidar_arrival_sec_ > 0.0 && (now - last_lidar_arrival_sec_) < 2.0) ||
+                    (depth_capture_.isRunning() && depth_capture_.framesDelivered() > 0);
+                if (!is_terrestrial_active_.load()) {
+                    if (!rigid_active) {
                         synchronizer_.pushImu(imu, now);
                         std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
                         standalone_imu_queue_.push_back(imu);
                         while (standalone_imu_queue_.size() > 160) standalone_imu_queue_.pop_front();
+                    } else {
+                        std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
+                        auto& slot = extra_imu_buffers_[src_id];
+                        slot.first = parent_rig;
+                        if (slot.second.size() > 120) slot.second.erase(slot.second.begin(), slot.second.begin() + 60);
+                        slot.second.push_back(imu);
                     }
-                },
-                [this, use_r](const std::string& nmea_gga) {
-                    if (use_r && sensor_toggles_.gnss_mode != SensorSelectionMode::DISABLED_NONE) {
-                        injectNmeaGnssSentence(nmea_gga);
-                    }
-                });
-            rx->start(cfg.serial_port);
-            extra_gnss_captures_.push_back(std::move(rx));
+                }
+            };
+            auto onNmea = [this, src_id, parent_rig, use_r](const std::string& sentence) {
+                if (use_r && sensor_toggles_.gnss_mode != SensorSelectionMode::DISABLED_NONE) {
+                    injectNmeaGnssSentenceForSource(src_id, parent_rig, sentence);
+                }
+            };
+            if (cfg.udp_port > 0) {
+                auto net_rx = std::make_unique<sensors::NetworkInertialSenseReceiver>();
+                net_rx->setCallbacks(
+                    onImu,
+                    onNmea,
+                    [this, src_id, parent_rig, use_r](double hdg_deg) {
+                        if (!use_r || sensor_toggles_.gnss_mode == SensorSelectionMode::DISABLED_NONE) return;
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        latest_hdt_heading_by_source_[src_id] = hdg_deg;
+                        auto it = pending_gnss_by_source_.find(src_id);
+                        if (it != pending_gnss_by_source_.end()) {
+                            it->second.heading_deg = hdg_deg;
+                            it->second.has_dual_antenna_heading = true;
+                        }
+                    });
+                net_rx->start(cfg.udp_port, cfg.tcp_host);
+                extra_net_gnss_receivers_.push_back(std::move(net_rx));
+            } else if (!cfg.serial_port.empty()) {
+                auto rx = std::make_unique<DesktopInertialSenseCapture>();
+                rx->setCallbacks(onImu, onNmea);
+                rx->start(cfg.serial_port);
+                extra_gnss_captures_.push_back(std::move(rx));
+            }
         }
     }
 
@@ -1649,6 +1719,9 @@ void DesktopSessionController::stopScanning() {
         extra_camera_captures_.clear();
         for (auto& grx : extra_gnss_captures_) { if (grx) grx->stop(); }
         extra_gnss_captures_.clear();
+        for (auto& nrx : extra_net_gnss_receivers_) { if (nrx) nrx->stop(); }
+        extra_net_gnss_receivers_.clear();
+        extra_imu_buffers_.clear();
     }
 }
 
@@ -1906,6 +1979,15 @@ void DesktopSessionController::slamWorkerLoop() {
                     u_bundle.extra_rgb_frames.push_back(std::move(inp));
                 }
             }
+            for (auto& kv : extra_imu_buffers_) {
+                if (kv.second.second.empty()) continue;
+                slam::ExtrinsicImuInput ex_imu;
+                ex_imu.sensor_id = kv.first;
+                ex_imu.parent_rig_id = kv.second.first;
+                ex_imu.samples = std::move(kv.second.second);
+                kv.second.second.clear();
+                u_bundle.extra_imu_frames.push_back(std::move(ex_imu));
+            }
         }
 
         core::LidarFrame deskewed_body;
@@ -1913,7 +1995,21 @@ void DesktopSessionController::slamWorkerLoop() {
         slam::EstimatorMetrics metrics;
 
         std::lock_guard<std::mutex> lock(state_mutex_);
-        if (pending_gnss_fix_.has_value()) {
+        // Attach ALL pending GNSS/RTK receivers simultaneously (uINS-3 + IMX-5 inverse-variance fusion!)
+        if (!pending_gnss_by_source_.empty()) {
+            bool first = true;
+            for (const auto& kv : pending_gnss_by_source_) {
+                if (!kv.second.valid) continue;
+                if (first) {
+                    u_bundle.gnss_fix = kv.second;
+                    first = false;
+                } else {
+                    u_bundle.extra_gnss_fixes.push_back(kv.second);
+                }
+            }
+            pending_gnss_by_source_.clear();
+            pending_gnss_fix_.reset();
+        } else if (pending_gnss_fix_.has_value()) {
             u_bundle.gnss_fix = pending_gnss_fix_;
             pending_gnss_fix_.reset();
         }

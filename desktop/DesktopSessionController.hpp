@@ -103,7 +103,10 @@ struct ExtraCameraSourceConfig {
 struct ExtraGnssRtkConfig {
     std::string id{"rtk_2"};
     bool enabled{true};
-    std::string serial_port;  // e.g. "COM6" or "/dev/ttyACM1" (independent of Primary IMU port!)
+    std::string serial_port;          // e.g. "COM6" or "/dev/ttyACM1" (leave empty if using Ethernet UDP/TCP)
+    std::string tcp_host;             // optional TCP bridge IP (leave empty for UDP broadcast/unicast listener)
+    uint16_t udp_port{0};             // e.g. 7790 (uINS-3) or 7791 (IMX-5) over Ethernet/Wi-Fi
+    std::string parent_rig_id{"primary"}; // "primary", "lidar_1", or "lidar_2"
     bool use_for_imu{false};
     bool use_for_rtk{true};
 };
@@ -164,6 +167,9 @@ public:
     std::string activeUniversalProfileName() const { return active_universal_profile_name_; }
     slam::AgnosticSlamStatus currentAgnosticStatus() const;
     bool injectNmeaGnssSentence(const std::string& nmea_gga);
+    bool injectNmeaGnssSentenceForSource(const std::string& source_id,
+                                         const std::string& parent_rig_id,
+                                         const std::string& sentence);
 
     // Airy Ethernet Diagnostics & Live Hardware Environment Mode (UCWP 10Hz/20Hz & Single/Dual Return)
     sensors::AiryNetworkConfig currentNetworkConfig() const;
@@ -384,6 +390,9 @@ private:
     std::deque<StampedVioDepth> vio_depth_queue_;
     std::deque<core::ImuMeasurement> standalone_imu_queue_;
     std::optional<sensors::GnssRtkMeasurement> pending_gnss_fix_;
+    std::unordered_map<std::string, sensors::GnssRtkMeasurement> pending_gnss_by_source_;
+    std::unordered_map<std::string, double> latest_hdt_heading_by_source_;
+    std::unordered_map<std::string, std::pair<std::string, std::vector<core::ImuMeasurement>>> extra_imu_buffers_;
 
     std::vector<core::SlamState> vio_trajectory_;
     bool using_carina_vio_{false};
@@ -424,6 +433,7 @@ private:
 
     std::vector<ExtraGnssRtkConfig> extra_gnss_configs_;
     std::vector<std::unique_ptr<DesktopInertialSenseCapture>> extra_gnss_captures_;
+    std::vector<std::unique_ptr<sensors::NetworkInertialSenseReceiver>> extra_net_gnss_receivers_;
     double last_lidar_arrival_sec_{0.0};
     double last_depth_arrival_sec_{0.0};
     bool applied_depth_rig_fallback_{false};
