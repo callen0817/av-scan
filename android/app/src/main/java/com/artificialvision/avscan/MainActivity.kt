@@ -2,6 +2,7 @@ package com.artificialvision.avscan
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -9,6 +10,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 
@@ -19,6 +21,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var camController: DualCameraController
     private lateinit var imuController: AndroidImuController
     private lateinit var statusView: TextView
+    private lateinit var devicePickerBtn: Button
     private var scanning = false
     private var cslamOn = false
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -26,6 +29,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AvScanNativeBridge.nativeInit()
+        val initialDeviceLabel = AvScanNativeBridge.nativeAutoDetectAndroidModel(Build.MODEL ?: "")
         camController = DualCameraController(this)
         imuController = AndroidImuController(this)
 
@@ -40,6 +44,10 @@ class MainActivity : AppCompatActivity() {
         statusView = TextView(this).apply {
             text = "AV Scan (Powered by AV SLAM) — Ready | Dual Front+Rear Supported: ${camController.supportsConcurrentFrontRear()}"
             textSize = 18f
+        }
+        devicePickerBtn = Button(this).apply {
+            text = "Device / Rig: $initialDeviceLabel ▾"
+            setOnClickListener { openHierarchicalAndroidDevicePicker() }
         }
         val dualCamCheck = CheckBox(this).apply {
             text = "Dual Front + Rear Cameras (360° Fast Colorization)"
@@ -77,6 +85,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(statusView)
+        root.addView(devicePickerBtn)
         root.addView(dualCamCheck)
         root.addView(airyCheck)
         root.addView(scanBtn)
@@ -90,6 +99,69 @@ class MainActivity : AppCompatActivity() {
             }
         }
         uiHandler.post(ticker)
+    }
+
+    /**
+     * Hierarchical Android-only device picker + all 5 universal AV ScanAR rigs:
+     *   Level 1: AV ScanAR Rigs (5), Samsung Galaxy, Google Pixel, OnePlus / Other Android
+     *   Level 2: Series (e.g., S Ultra, S Regular / Plus, Z Fold / Flip, Tab S)
+     *   Level 3: Submodel
+     */
+    private fun openHierarchicalAndroidDevicePicker() {
+        val families = AvScanNativeBridge.nativeGetAndroidFamilies()
+        val labels = families.map { fam ->
+            if (fam == "AV ScanAR Rigs") "$fam (5) ▸" else "$fam ▸"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("Select Android Device or AV ScanAR Rig")
+            .setItems(labels) { _, which ->
+                val fam = families[which]
+                val seriesList = AvScanNativeBridge.nativeGetAndroidSeries(fam)
+                if (seriesList.size == 1) {
+                    openAndroidModelsForSeries(fam, seriesList[0])
+                } else {
+                    openAndroidSeriesPicker(fam, seriesList)
+                }
+            }
+            .setNeutralButton("Auto-Detect (${Build.MODEL})") { _, _ ->
+                val lbl = AvScanNativeBridge.nativeAutoDetectAndroidModel(Build.MODEL ?: "")
+                devicePickerBtn.text = "Device / Rig: $lbl ▾"
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun openAndroidSeriesPicker(family: String, seriesList: Array<String>) {
+        val labels = seriesList.map { "$it ▸" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("$family — Select Series")
+            .setItems(labels) { _, which ->
+                openAndroidModelsForSeries(family, seriesList[which])
+            }
+            .setNeutralButton("◂ Back") { _, _ -> openHierarchicalAndroidDevicePicker() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun openAndroidModelsForSeries(family: String, series: String) {
+        val rawProfiles = AvScanNativeBridge.nativeGetAndroidProfiles(family, series)
+        val parsed = rawProfiles.map { entry ->
+            val parts = entry.split("|", limit = 3)
+            Triple(parts.getOrElse(0) { "" }, parts.getOrElse(1) { entry }, parts.getOrElse(2) { entry })
+        }
+        val labels = parsed.map { it.third }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(if (family == "AV ScanAR Rigs") "AV ScanAR Rigs" else "$family · $series")
+            .setItems(labels) { _, which ->
+                val (pid, shortLabel, _) = parsed[which]
+                if (AvScanNativeBridge.nativeSetActiveDeviceProfile(pid)) {
+                    devicePickerBtn.text = "Device / Rig: $shortLabel ▾"
+                }
+            }
+            .setNeutralButton("◂ Back") { _, _ -> openHierarchicalAndroidDevicePicker() }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     override fun onDestroy() {

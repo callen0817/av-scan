@@ -2420,78 +2420,124 @@
 
 - (void)updateDeviceProfileButtonTitle {
     NSString *hid = [_bridge activeHostPlatformId];
-    if ([hid isEqualToString:@"scanar_v4"]) {
+    if ([hid isEqualToString:@"scanar_mono_airy"]) {
         _deviceProfileItem.title = @"ScanAR ▾";
-    } else if ([hid isEqualToString:@"scanar_m"]) {
+    } else if ([hid isEqualToString:@"scanar_m_mobile_airy"] || [hid isEqualToString:@"scanar_m"]) {
         _deviceProfileItem.title = @"ScanAR M ▾";
-    } else if ([hid isEqualToString:@"windows_host"]) {
-        _deviceProfileItem.title = @"Windows ▾";
-    } else if ([hid isEqualToString:@"linux_host"]) {
-        _deviceProfileItem.title = @"Linux ▾";
-    } else if ([hid isEqualToString:@"android_host"]) {
-        _deviceProfileItem.title = @"Android ▾";
+    } else if ([hid isEqualToString:@"scanar_v4_airy_336l_usb"] || [hid isEqualToString:@"scanar_v4"]) {
+        _deviceProfileItem.title = @"ScanAR Stereo ▾";
+    } else if ([hid isEqualToString:@"scanar_dual_rtk_uins3"]) {
+        _deviceProfileItem.title = @"ScanAR RTK ▾";
+    } else if ([hid isEqualToString:@"scanar_stereo_dual_rtk_imx5"]) {
+        _deviceProfileItem.title = @"Stereo RTK ▾";
     } else {
-        NSString *name = [_bridge activeDeviceProfileDisplayName];
-        if ([name containsString:@"iPad 10th Gen"]) _deviceProfileItem.title = @"iPad 10 ▾";
-        else if ([name containsString:@"iPad Air 4"]) _deviceProfileItem.title = @"iPad Air 4 ▾";
-        else if ([name containsString:@"iPad Air 5"]) _deviceProfileItem.title = @"iPad Air 5 ▾";
-        else if ([name containsString:@"Air 11"]) _deviceProfileItem.title = @"iPad Air 11 ▾";
-        else if ([name containsString:@"Pro 11"]) _deviceProfileItem.title = @"iPad Pro ▾";
-        else if ([name containsString:@"iPhone 15"]) _deviceProfileItem.title = @"iPhone 15 ▾";
-        else if ([name containsString:@"iPhone 16"]) _deviceProfileItem.title = @"iPhone 16 ▾";
-        else _deviceProfileItem.title = @"iOS Host ▾";
+        NSString *curId = [_bridge activeDeviceProfileId];
+        auto profOpt = avscan::core::DeviceProfileRegistry::instance().getProfile(curId ? curId.UTF8String : "");
+        if (profOpt.has_value() && !profOpt->short_label.empty()) {
+            _deviceProfileItem.title = [NSString stringWithFormat:@"%s ▾", profOpt->short_label.c_str()];
+        } else {
+            _deviceProfileItem.title = @"iOS Device ▾";
+        }
     }
 }
 
 - (void)openDeviceProfilePicker {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Host Device Running SLAM"
-                                                                   message:@"Choose the host platform running AV Scan. Selecting a device auto-enables its default internal sensors in Sensors:"
+    // Hierarchical, platform-scoped iOS Device & AV ScanAR Rig selector:
+    //   Level 1: AV ScanAR Rigs (5) | iPhone ▸ | iPad ▸ | Auto-Detect This Device
+    //   Level 2 (iPhone): Regular / Plus ▸ | Pro ▸ | Pro Max ▸ | Air / Mini / SE ▸
+    //   Level 2 (iPad):   iPad (Regular) ▸ | iPad Air ▸ | iPad Pro ▸ | iPad mini ▸
+    //   Level 3: Short, focused submodel list!
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Select Device or AV ScanAR Rig"
+                                                                   message:@"Choose an AV ScanAR hardware rig or your iPhone / iPad model (sensors remain freely customizable in Sensors):"
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
     alert.popoverPresentationController.barButtonItem = _deviceProfileItem;
 
-    NSArray<NSDictionary<NSString *, id> *> *hosts = [_bridge availableHostPlatforms];
-    NSString *curHostId = [_bridge activeHostPlatformId];
     MainScannerViewController * __weak weakSelf = self;
-    for (NSDictionary *h in hosts) {
-        NSString *hid = h[@"id"];
-        NSString *hName = h[@"name"];
-        BOOL isCur = [hid isEqualToString:curHostId];
-        [alert addAction:[UIAlertAction actionWithTitle:(isCur ? [NSString stringWithFormat:@"✓ %@", hName] : hName)
-                                                 style:UIAlertActionStyleDefault
-                                               handler:^(UIAlertAction *action) {
-            (void)action;
-            MainScannerViewController *strongSelf = weakSelf;
-            if (!strongSelf) return;
-            [strongSelf->_bridge setHostPlatformWithId:hid];
-            [strongSelf updateDeviceProfileButtonTitle];
-        }]];
-    }
+    NSString *curHostId = [_bridge activeHostPlatformId];
+    NSString *curProfileId = [_bridge activeDeviceProfileId];
 
-    [alert addAction:[UIAlertAction actionWithTitle:@"Mount Calibration Preset (iPad / iPhone / ScanAR)..."
-                                             style:UIAlertActionStyleDefault
-                                           handler:^(UIAlertAction *action) {
-        (void)action;
+    // 1. Universal AV ScanAR Hardware Rigs (always available on every platform!)
+    [alert addAction:[UIAlertAction actionWithTitle:@"AV ScanAR Rigs (5) ▸"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        (void)a;
         MainScannerViewController *strongSelf = weakSelf;
         if (!strongSelf) return;
-        UIAlertController *sub = [UIAlertController alertControllerWithTitle:@"Camera-LiDAR Mount Preset"
-                                                                     message:@"Optional factory clamp extrinsics for colorizing LiDAR with host camera:"
-                                                              preferredStyle:UIAlertControllerStyleActionSheet];
-        sub.popoverPresentationController.barButtonItem = strongSelf->_deviceProfileItem;
-        NSString *curMount = [strongSelf->_bridge activeDeviceProfileId];
-        for (NSDictionary *p in [strongSelf->_bridge availableDeviceProfiles]) {
-            NSString *pId = p[@"id"];
-            NSString *pName = p[@"name"];
-            BOOL sel = [pId isEqualToString:curMount];
-            [sub addAction:[UIAlertAction actionWithTitle:(sel ? [NSString stringWithFormat:@"✓ %@", pName] : pName)
-                                                    style:UIAlertActionStyleDefault
-                                                  handler:^(UIAlertAction *a2) {
+        UIAlertController *rigSheet = [UIAlertController alertControllerWithTitle:@"AV ScanAR Hardware Rigs"
+                                                                        message:@"Pre-loads audited factory/CAD extrinsics & sensor defaults:"
+                                                                 preferredStyle:UIAlertControllerStyleActionSheet];
+        rigSheet.popoverPresentationController.barButtonItem = strongSelf->_deviceProfileItem;
+        for (NSDictionary *rig in [strongSelf->_bridge availableScanarRigProfiles]) {
+            NSString *rid = rig[@"id"];
+            NSString *rname = rig[@"name"];
+            BOOL isSel = [curHostId isEqualToString:rid] || [curProfileId isEqualToString:rid];
+            [rigSheet addAction:[UIAlertAction actionWithTitle:(isSel ? [NSString stringWithFormat:@"✓ %@", rname] : rname)
+                                                         style:UIAlertActionStyleDefault
+                                                       handler:^(UIAlertAction *a2) {
                 (void)a2;
-                [strongSelf->_bridge setActiveDeviceProfileWithId:pId];
+                [strongSelf->_bridge setHostPlatformWithId:rid];
                 [strongSelf updateDeviceProfileButtonTitle];
             }]];
         }
-        [sub addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-        [strongSelf presentViewController:sub animated:YES completion:nil];
+        [rigSheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        [strongSelf presentViewController:rigSheet animated:YES completion:nil];
+    }]];
+
+    // 2. Hierarchical iOS Device Families (ONLY iPhone & iPad — zero Android/Windows/Linux clutter!)
+    for (NSString *family in [_bridge iosDeviceFamilies]) {
+        [alert addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%@ ▸", family]
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            (void)a;
+            MainScannerViewController *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            UIAlertController *seriesSheet = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"%@ Series", family]
+                                                                                 message:@"Choose your device series:"
+                                                                          preferredStyle:UIAlertControllerStyleActionSheet];
+            seriesSheet.popoverPresentationController.barButtonItem = strongSelf->_deviceProfileItem;
+            for (NSString *series in [strongSelf->_bridge iosSeriesForFamily:family]) {
+                [seriesSheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%@ ▸", series]
+                                                                style:UIAlertActionStyleDefault
+                                                              handler:^(UIAlertAction *a2) {
+                    (void)a2;
+                    UIAlertController *modelSheet = [UIAlertController alertControllerWithTitle:series
+                                                                                        message:@"Choose your model (auto-configures iOS sensors & mount extrinsics):"
+                                                                                 preferredStyle:UIAlertControllerStyleActionSheet];
+                    modelSheet.popoverPresentationController.barButtonItem = strongSelf->_deviceProfileItem;
+                    for (NSDictionary *m in [strongSelf->_bridge iosProfilesForFamily:family series:series]) {
+                        NSString *pid = m[@"id"];
+                        NSString *lbl = m[@"shortLabel"] ?: m[@"name"];
+                        BOOL hasLidar = [m[@"hasNativeLidar"] boolValue];
+                        NSString *title = hasLidar ? [NSString stringWithFormat:@"%@ (LiDAR)", lbl] : lbl;
+                        BOOL isSel = [curProfileId isEqualToString:pid] && [curHostId isEqualToString:@"ios_host"];
+                        [modelSheet addAction:[UIAlertAction actionWithTitle:(isSel ? [NSString stringWithFormat:@"✓ %@", title] : title)
+                                                                       style:UIAlertActionStyleDefault
+                                                                     handler:^(UIAlertAction *a3) {
+                            (void)a3;
+                            [strongSelf->_bridge setActiveDeviceProfileWithId:pid];
+                            [strongSelf->_bridge setHostPlatformWithId:@"ios_host"];
+                            [strongSelf updateDeviceProfileButtonTitle];
+                        }]];
+                    }
+                    [modelSheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+                    [strongSelf presentViewController:modelSheet animated:YES completion:nil];
+                }]];
+            }
+            [seriesSheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+            [strongSelf presentViewController:seriesSheet animated:YES completion:nil];
+        }]];
+    }
+
+    // 3. One-tap Auto-Detect this iPhone/iPad
+    [alert addAction:[UIAlertAction actionWithTitle:@"Auto-Detect This iPhone / iPad"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        (void)a;
+        MainScannerViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf->_bridge detectAndApplyHostDeviceProfile];
+        [strongSelf->_bridge setHostPlatformWithId:@"ios_host"];
+        [strongSelf updateDeviceProfileButtonTitle];
     }]];
 
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];

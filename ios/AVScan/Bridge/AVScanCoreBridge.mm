@@ -2277,14 +2277,69 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
 #pragma mark - Host Device Running SLAM (Auto-Populates Default Internal Sensors)
 
 - (NSArray<NSDictionary<NSString *, id> *> *)availableHostPlatforms {
+    // Platform-scoped for iOS/iPadOS: show ONLY iOS/iPadOS host + the 5 universal AV ScanAR hardware rigs!
     return @[
-        @{@"id": @"ios_host",     @"name": @"iOS / iPadOS (This Device)",      @"subtitle": @"Enables Internal Rear Camera, Internal IMU, Internal Depth & Internal GPS"},
-        @{@"id": @"scanar_m",     @"name": @"AV ScanAR M (iOS + Mounted LiDAR)", @"subtitle": @"Enables LiDAR 1 + Internal Rear Camera + IMUs + GPS/RTK"},
-        @{@"id": @"scanar_v4",    @"name": @"AV ScanAR (External Rig + 336L)",  @"subtitle": @"Enables LiDAR 1 + USB-C 336L Camera + IMUs + GPS/RTK"},
-        @{@"id": @"windows_host", @"name": @"Windows PC",                      @"subtitle": @"Default: Internal Camera 1 (add LiDAR / Depth / RTK in Sensors)"},
-        @{@"id": @"linux_host",   @"name": @"Linux / Jetson",                  @"subtitle": @"Default: Internal Camera 1 (add LiDAR / Depth / RTK in Sensors)"},
-        @{@"id": @"android_host", @"name": @"Android Mobile",                  @"subtitle": @"Default: Internal Camera (Rear), Internal IMU, Internal GPS"}
+        @{@"id": @"ios_host",                    @"name": @"iOS / iPadOS (This Device)",                  @"subtitle": @"Internal Rear Camera, IMU, Depth & GPS"},
+        @{@"id": @"scanar_mono_airy",            @"name": @"AV ScanAR (Airy 45° + Monocular USB)",        @"subtitle": @"Airy 45° + Global Shutter Mono USB + Airy IMU"},
+        @{@"id": @"scanar_m_mobile_airy",        @"name": @"AV ScanAR M (Mobile Mount + Airy)",           @"subtitle": @"iPhone / iPad Mount + Airy LiDAR + Rear Camera"},
+        @{@"id": @"scanar_v4_airy_336l_usb",     @"name": @"AV ScanAR Stereo (Airy 45° + Gemini 336L)",   @"subtitle": @"Audited scanarV4_45deg: Airy + 336L Stereo RGB-D"},
+        @{@"id": @"scanar_dual_rtk_uins3",       @"name": @"AV ScanAR Dual RTK (uINS-3)",                 @"subtitle": @"Airy 45° + Mono USB + Inertial Sense uINS-3 Dual RTK (:7790)"},
+        @{@"id": @"scanar_stereo_dual_rtk_imx5", @"name": @"AV ScanAR Stereo Dual RTK (IMX-5)",           @"subtitle": @"Audited IG-2/IMX-5 Dual RTK (:7791) + Airy 45° + Gemini 336L"}
     ];
+}
+
+- (NSArray<NSDictionary<NSString *, id> *> *)availableScanarRigProfiles {
+    auto rigs = avscan::core::DeviceProfileRegistry::instance().scanarRigProfiles();
+    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:rigs.size()];
+    for (const auto &p : rigs) {
+        [arr addObject:@{
+            @"id": [NSString stringWithUTF8String:p.profile_id.c_str()],
+            @"name": [NSString stringWithUTF8String:p.display_name.c_str()],
+            @"shortLabel": [NSString stringWithUTF8String:p.short_label.c_str()],
+            @"hasStereo": @(p.has_stereo_depth),
+            @"hasDualRtk": @(p.has_dual_rtk),
+            @"rtkModel": [NSString stringWithUTF8String:p.rtk_imu_model.c_str()]
+        }];
+    }
+    return arr;
+}
+
+- (NSArray<NSString *> *)iosDeviceFamilies {
+    auto fams = avscan::core::DeviceProfileRegistry::instance().familiesForPlatform(
+        avscan::core::DeviceTargetPlatform::IOS, false);
+    NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:fams.size()];
+    for (const auto &f : fams) {
+        [out addObject:[NSString stringWithUTF8String:f.c_str()]];
+    }
+    return out;
+}
+
+- (NSArray<NSString *> *)iosSeriesForFamily:(NSString *)family {
+    if (family.length == 0) return @[];
+    auto sers = avscan::core::DeviceProfileRegistry::instance().seriesForFamily(
+        avscan::core::DeviceTargetPlatform::IOS, family.UTF8String);
+    NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:sers.size()];
+    for (const auto &s : sers) {
+        [out addObject:[NSString stringWithUTF8String:s.c_str()]];
+    }
+    return out;
+}
+
+- (NSArray<NSDictionary<NSString *, id> *> *)iosProfilesForFamily:(NSString *)family series:(NSString *)series {
+    if (family.length == 0 || series.length == 0) return @[];
+    auto list = avscan::core::DeviceProfileRegistry::instance().profilesForSeries(
+        avscan::core::DeviceTargetPlatform::IOS, family.UTF8String, series.UTF8String);
+    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:list.size()];
+    for (const auto &p : list) {
+        [arr addObject:@{
+            @"id": [NSString stringWithUTF8String:p.profile_id.c_str()],
+            @"name": [NSString stringWithUTF8String:p.display_name.c_str()],
+            @"shortLabel": [NSString stringWithUTF8String:p.short_label.c_str()],
+            @"model": [NSString stringWithUTF8String:p.device_model.c_str()],
+            @"hasNativeLidar": @(p.has_native_lidar)
+        }];
+    }
+    return arr;
 }
 
 - (NSString *)activeHostPlatformId {
@@ -2297,6 +2352,10 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
 
 - (void)setHostPlatformWithId:(NSString *)platformId {
     if (platformId.length == 0) return;
+    // Normalize legacy aliases cleanly
+    if ([platformId isEqualToString:@"scanar_m"]) platformId = @"scanar_m_mobile_airy";
+    else if ([platformId isEqualToString:@"scanar_v4"]) platformId = @"scanar_v4_airy_336l_usb";
+
     _activeHostPlatformId = [platformId copy];
     for (NSDictionary *p in [self availableHostPlatforms]) {
         if ([p[@"id"] isEqualToString:platformId]) {
@@ -2305,9 +2364,10 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
         }
     }
 
-    // Automatically populate and enable the selected host device's default internal sensors!
     [_enabledCameraSet removeAllObjects];
     NSArray<NSDictionary<NSString *, id> *> *allCams = [_cameraManager discoverAllCameras];
+    const auto profOpt = avscan::core::DeviceProfileRegistry::instance().getProfile(platformId.UTF8String);
+
     if ([platformId isEqualToString:@"ios_host"]) {
         _lidarEnabled = NO;
         _depthEnabled = YES;
@@ -2326,23 +2386,32 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
         }
         _primaryCameraEnabled = (_enabledCameraSet.count > 0);
         [self setGnssRtkSourceId:@"ios_gps" enabled:YES];
-    } else if ([platformId isEqualToString:@"scanar_m"]) {
+    } else if ([platformId isEqualToString:@"scanar_m_mobile_airy"]) {
+        // AV ScanAR M: Mounted Airy + this iPad/iPhone's rear camera & mount extrinsics
         _lidarEnabled = YES;
         _depthEnabled = NO;
         _imuEnabled = YES;
         _gnssRtkEnabled = YES;
         _primaryGeometryMode = 0;
+        [_enabledImuIds removeObject:@"ios_coremotion_imu"];
         [_enabledImuIds addObject:@"airy_1_imu"];
         [_enabledCameraSet addObject:@"Built-in Rear"];
         _primaryCameraEnabled = YES;
-    } else if ([platformId isEqualToString:@"scanar_v4"]) {
+        // Preserve active iPad/iPhone mount profile if already on an iOS device; otherwise auto-detect this iOS hardware!
+        if (avscan::core::DeviceProfileRegistry::instance().activeProfile().target_platform != avscan::core::DeviceTargetPlatform::IOS) {
+            [self detectAndApplyHostDeviceProfile];
+        }
+    } else if (profOpt.has_value() && profOpt->is_scanar_rig) {
+        // External AV ScanAR / ScanAR Stereo / ScanAR Dual RTK (uINS-3) / ScanAR Stereo Dual RTK (IMX-5)
         _lidarEnabled = YES;
         _depthEnabled = NO;
         _imuEnabled = YES;
         _gnssRtkEnabled = YES;
         _primaryGeometryMode = 0;
+        [_enabledImuIds removeObject:@"ios_coremotion_imu"];
         [_enabledImuIds addObject:@"airy_1_imu"];
-        [self setActiveDeviceProfileWithId:@"scanar_v4_airy_336l"];
+        [self setActiveDeviceProfileWithId:platformId];
+
         for (NSDictionary *c in allCams) {
             if ([c[@"isExternal"] boolValue]) {
                 [_enabledCameraSet addObject:c[@"name"]];
@@ -2350,24 +2419,17 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
         }
         if (_enabledCameraSet.count == 0) [_enabledCameraSet addObject:@"Built-in Rear"];
         _primaryCameraEnabled = YES;
-    } else if ([platformId isEqualToString:@"windows_host"] || [platformId isEqualToString:@"linux_host"]) {
-        _lidarEnabled = NO;
-        _depthEnabled = NO;
-        _imuEnabled = NO;
-        _gnssRtkEnabled = NO;
-        _primaryGeometryMode = 0;
-        if (allCams.count > 0) [_enabledCameraSet addObject:allCams.firstObject[@"name"]];
-        _primaryCameraEnabled = (_enabledCameraSet.count > 0);
-    } else if ([platformId isEqualToString:@"android_host"]) {
-        _lidarEnabled = NO;
-        _depthEnabled = NO;
-        _imuEnabled = YES;
-        _gnssRtkEnabled = YES;
-        _primaryGeometryMode = 0;
-        [_enabledImuIds addObject:@"ios_coremotion_imu"];
-        if (allCams.count > 0) [_enabledCameraSet addObject:allCams.firstObject[@"name"]];
-        _primaryCameraEnabled = (_enabledCameraSet.count > 0);
-        [self setGnssRtkSourceId:@"ios_gps" enabled:YES];
+
+        // Auto-enable the matching Dual-RTK receiver (uINS-3 :7790 or IMX-5 :7791) when a Dual RTK rig is selected!
+        if (profOpt->has_dual_rtk) {
+            if (profOpt->rtk_imu_model == "uINS-3") {
+                [self setGnssRtkSourceId:@"uins3_rtk" enabled:YES];
+                [_enabledImuIds addObject:@"uins3_rtk_imu"];
+            } else if (profOpt->rtk_imu_model == "IMX-5") {
+                [self setGnssRtkSourceId:@"imx5_rtk" enabled:YES];
+                [_enabledImuIds addObject:@"imx5_rtk_imu"];
+            }
+        }
     }
     _dualFrontRearCameraEnabled = ([_enabledCameraSet containsObject:@"Built-in Rear"] &&
                                    [_enabledCameraSet containsObject:@"Built-in Front"]);
@@ -4080,15 +4142,21 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
 }
 
 - (NSArray<NSDictionary<NSString *, id> *> *)availableDeviceProfiles {
-    const auto &all = avscan::core::DeviceProfileRegistry::instance().allProfiles();
+    // Strictly iOS/iPadOS + the 5 Universal AV ScanAR Rigs (excludes Android, visionOS, Windows, Linux!)
+    const auto all = avscan::core::DeviceProfileRegistry::instance().profilesForPlatform(
+        avscan::core::DeviceTargetPlatform::IOS);
     NSMutableArray *arr = [NSMutableArray arrayWithCapacity:all.size()];
     for (const auto &p : all) {
         [arr addObject:@{
             @"id": [NSString stringWithUTF8String:p.profile_id.c_str()],
             @"name": [NSString stringWithUTF8String:p.display_name.c_str()],
+            @"shortLabel": [NSString stringWithUTF8String:p.short_label.c_str()],
+            @"family": [NSString stringWithUTF8String:p.family_group.c_str()],
+            @"series": [NSString stringWithUTF8String:p.series_group.c_str()],
             @"model": [NSString stringWithUTF8String:p.device_model.c_str()],
             @"screen": @(p.screen_diagonal_inches),
             @"isPhone": @(p.is_phone),
+            @"isScanarRig": @(p.is_scanar_rig),
             @"hasNativeLidar": @(p.has_native_lidar),
             @"cameraOffset": [NSString stringWithFormat:@"%.1f, %.1f, %.1f mm",
                 p.camera_offset_from_usbc_m.x * 1000.0,

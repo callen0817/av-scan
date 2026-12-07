@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include "avscan/slam/SensorAgnosticSlamEngine.hpp"
+#include "avscan/core/DeviceMountProfile.hpp"
 #include "avscan/cslam/CollaborativeSlamEngine.hpp"
 #include "avscan/cslam/CollaborativeTransport.hpp"
 #include "avscan/sensors/AiryUdpReceiver.hpp"
@@ -38,6 +39,8 @@ struct AndroidAvScanContext {
             "android_avscan", "AV Scan Android",
             cslam::PeerPlatform::LINUX, cslam::PeerApp::AV_SLAM);
         cslam_lan = std::make_unique<cslam::CollaborativeLanTransport>();
+        core::DeviceProfileRegistry::instance().setActiveProfile("android_generic_airy_handheld");
+        engine.setExtrinsicCalibration(core::DeviceProfileRegistry::instance().activeExtrinsics());
     }
 };
 
@@ -170,8 +173,105 @@ Java_com_artificialvision_avscan_AvScanNativeBridge_nativeGetStatusSummary(JNIEn
     if (!g_ctx) return env->NewStringUTF("UNINITIALIZED");
     std::lock_guard<std::mutex> lk(g_ctx->mutex);
     auto st = g_ctx->engine.getAgnosticStatus();
-    std::string msg = "AV Scan (AV SLAM) | Mode: " + st.mode_summary +
+    std::string active_lbl = core::DeviceProfileRegistry::instance().activeProfile().short_label;
+    if (active_lbl.empty()) active_lbl = core::DeviceProfileRegistry::instance().activeProfile().display_name;
+    std::string msg = "AV Scan (AV SLAM) | Device: " + active_lbl +
+                      " | Mode: " + st.mode_summary +
                       " | Pts: " + std::to_string(g_ctx->cloud_preview.size()) +
                       " | DualCam: " + (g_ctx->dual_front_rear_enabled ? "ON" : "OFF");
     return env->NewStringUTF(msg.c_str());
+}
+
+namespace {
+
+jobjectArray toJStringArray(JNIEnv* env, const std::vector<std::string>& items) {
+    jclass strCls = env->FindClass("java/lang/String");
+    jobjectArray arr = env->NewObjectArray(static_cast<jsize>(items.size()), strCls, nullptr);
+    for (size_t i = 0; i < items.size(); ++i) {
+        jstring js = env->NewStringUTF(items[i].c_str());
+        env->SetObjectArrayElement(arr, static_cast<jsize>(i), js);
+        env->DeleteLocalRef(js);
+    }
+    return arr;
+}
+
+std::string fromJString(JNIEnv* env, jstring js) {
+    if (!js) return "";
+    const char* raw = env->GetStringUTFChars(js, nullptr);
+    std::string out = raw ? raw : "";
+    if (raw) env->ReleaseStringUTFChars(js, raw);
+    return out;
+}
+
+}  // namespace
+
+// Strictly Android-scoped + Universal AV ScanAR Rigs hierarchical catalog (zero iOS/visionOS/Desktop profiles!)
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_artificialvision_avscan_AvScanNativeBridge_nativeGetAndroidFamilies(JNIEnv* env, jobject) {
+    auto fams = core::DeviceProfileRegistry::instance().familiesForPlatform(
+        core::DeviceTargetPlatform::ANDROID, true);
+    return toJStringArray(env, fams);
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_artificialvision_avscan_AvScanNativeBridge_nativeGetAndroidSeries(JNIEnv* env, jobject, jstring jFamily) {
+    auto sers = core::DeviceProfileRegistry::instance().seriesForFamily(
+        core::DeviceTargetPlatform::ANDROID, fromJString(env, jFamily));
+    return toJStringArray(env, sers);
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_artificialvision_avscan_AvScanNativeBridge_nativeGetAndroidProfiles(
+    JNIEnv* env, jobject, jstring jFamily, jstring jSeries) {
+    auto profs = core::DeviceProfileRegistry::instance().profilesForSeries(
+        core::DeviceTargetPlatform::ANDROID, fromJString(env, jFamily), fromJString(env, jSeries));
+    std::vector<std::string> encoded;
+    encoded.reserve(profs.size());
+    for (const auto& p : profs) {
+        const std::string lbl = p.short_label.empty() ? p.display_name : p.short_label;
+        encoded.push_back(p.profile_id + "|" + lbl + "|" + p.display_name);
+    }
+    return toJStringArray(env, encoded);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_artificialvision_avscan_AvScanNativeBridge_nativeSetActiveDeviceProfile(JNIEnv* env, jobject, jstring jProfileId) {
+    const std::string pid = fromJString(env, jProfileId);
+    const auto p = core::DeviceProfileRegistry::instance().getProfile(pid);
+    if (!p.has_value()) return JNI_FALSE;
+    if (p->target_platform != core::DeviceTargetPlatform::ANDROID &&
+        p->target_platform != core::DeviceTargetPlatform::UNIVERSAL_SCANAR_RIG) {
+        return JNI_FALSE;
+    }
+    if (!core::DeviceProfileRegistry::instance().setActiveProfile(pid)) return JNI_FALSE;
+    if (g_ctx) {
+        std::lock_guard<std::mutex> lk(g_ctx->mutex);
+        g_ctx->engine.setExtrinsicCalibration(core::DeviceProfileRegistry::instance().activeExtrinsics());
+    }
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_artificialvision_avscan_AvScanNativeBridge_nativeAutoDetectAndroidModel(JNIEnv* env, jobject, jstring jModel) {
+    const std::string model = fromJString(env, jModel);
+    auto matched = core::DeviceProfileRegistry::instance().getProfileForModel(model);
+    if (matched.has_value() && matched->target_platform == core::DeviceTargetPlatform::ANDROID) {
+        core::DeviceProfileRegistry::instance().setActiveProfile(matched->profile_id);
+    } else {
+        core::DeviceProfileRegistry::instance().setActiveProfile("android_generic_airy_handheld");
+    }
+    if (g_ctx) {
+        std::lock_guard<std::mutex> lk(g_ctx->mutex);
+        g_ctx->engine.setExtrinsicCalibration(core::DeviceProfileRegistry::instance().activeExtrinsics());
+    }
+    const auto active = core::DeviceProfileRegistry::instance().activeProfile();
+    const std::string lbl = active.short_label.empty() ? active.display_name : active.short_label;
+    return env->NewStringUTF(lbl.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_artificialvision_avscan_AvScanNativeBridge_nativeGetActiveProfileLabel(JNIEnv* env, jobject) {
+    const auto active = core::DeviceProfileRegistry::instance().activeProfile();
+    const std::string lbl = active.short_label.empty() ? active.display_name : active.short_label;
+    return env->NewStringUTF(lbl.c_str());
 }

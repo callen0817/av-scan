@@ -483,20 +483,28 @@ int main(int argc, char** argv) {
                 if (ImGui::Button(gcp_btn)) show_gcp_window = !show_gcp_window;
             }
 
-            if (ImGui::BeginMenu(("Host: " + controller.activeHostPlatformName()).c_str())) {
-                const char* host_ids[]   = { "windows_host", "linux_host", "ios_host", "android_host", "scanar_v4", "scanar_m" };
-                const char* host_names[] = {
-                    "Windows PC (Default: Internal Camera 1)",
-                    "Linux / Jetson (Default: Internal Camera 1)",
-                    "iOS / iPadOS (Internal Cams, IMU, Depth, GPS)",
-                    "Android Mobile (Internal Cam, IMU, GPS)",
-                    "AV ScanAR (LiDAR 1 + USB 336L + IMU + RTK)",
-                    "AV ScanAR M (Mobile + Mounted LiDAR + IMU)"
-                };
+            if (ImGui::BeginMenu(("Device: " + controller.activeHostPlatformName()).c_str())) {
                 std::string cur_hid = controller.activeHostPlatformId();
-                for (int hi = 0; hi < 6; ++hi) {
-                    if (ImGui::MenuItem(host_names[hi], nullptr, cur_hid == host_ids[hi])) {
-                        controller.setHostPlatform(host_ids[hi]);
+                std::string cur_pid = controller.activeDeviceProfileId();
+#if defined(_WIN32)
+                const char* native_host_id = "windows_host";
+                const char* native_host_lbl = "This Windows PC (Standalone / Custom Sensors)";
+#else
+                const char* native_host_id = "linux_host";
+                const char* native_host_lbl = "This Linux / Jetson Host (Standalone / Custom Sensors)";
+#endif
+                if (ImGui::MenuItem(native_host_lbl, nullptr,
+                                    cur_hid == native_host_id || cur_pid == "desktop_generic_host")) {
+                    controller.setHostPlatform(native_host_id);
+                    show_multi_rig_window = true;
+                }
+                ImGui::Separator();
+                ImGui::TextDisabled("AV ScanAR Hardware Rigs (Audited Extrinsics)");
+                const auto scanar_rigs = avscan::core::DeviceProfileRegistry::instance().scanarRigProfiles();
+                for (const auto& rig : scanar_rigs) {
+                    bool sel = (cur_hid == rig.profile_id || cur_pid == rig.profile_id);
+                    if (ImGui::MenuItem(rig.display_name.c_str(), nullptr, sel)) {
+                        controller.setHostPlatform(rig.profile_id);
                         show_multi_rig_window = true;
                     }
                 }
@@ -696,12 +704,15 @@ int main(int argc, char** argv) {
             }
 
             if (ImGui::BeginMenu("Rig Profile")) {
-                const auto& profiles = avscan::core::DeviceProfileRegistry::instance().allProfiles();
+                const auto profiles = avscan::core::DeviceProfileRegistry::instance().profilesForPlatform(
+                    avscan::core::DeviceTargetPlatform::DESKTOP_GENERIC);
                 std::string cur_id = controller.activeDeviceProfileId();
+                ImGui::TextDisabled("AV ScanAR Rigs & Desktop Host");
+                ImGui::Separator();
                 for (const auto& p : profiles) {
                     bool sel = (p.profile_id == cur_id);
                     if (ImGui::MenuItem(p.display_name.c_str(), nullptr, sel)) {
-                        controller.setActiveDeviceProfile(p.profile_id);
+                        controller.setHostPlatform(p.profile_id);
                     }
                 }
                 ImGui::EndMenu();
@@ -1135,6 +1146,23 @@ int main(int argc, char** argv) {
                         rpy.x * avscan::math::kRadToDeg,
                         rpy.y * avscan::math::kRadToDeg,
                         rpy.z * avscan::math::kRadToDeg);
+            const auto dev_prof = avscan::core::DeviceProfileRegistry::instance().activeProfile();
+            if (dev_prof.has_dual_rtk) {
+                ImGui::Separator();
+                ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f),
+                                   "Dual RTK (%s | UDP :%u | %s)",
+                                   dev_prof.rtk_imu_model.c_str(),
+                                   dev_prof.default_rtk_udp_port,
+                                   dev_prof.rtk_extrinsics_verified ? "AUDITED" : "CAD");
+                ImGui::Text("T_rtk_imu_lidar t (m): [%.4f, %.4f, %.4f]",
+                            dev_prof.T_rtk_imu_lidar.t.x,
+                            dev_prof.T_rtk_imu_lidar.t.y,
+                            dev_prof.T_rtk_imu_lidar.t.z);
+                ImGui::Text("T_cam_rtk_imu   t (m): [%.4f, %.4f, %.4f]",
+                            dev_prof.T_cam_rtk_imu.t.x,
+                            dev_prof.T_cam_rtk_imu.t.y,
+                            dev_prof.T_cam_rtk_imu.t.z);
+            }
             ImGui::End();
         }
 

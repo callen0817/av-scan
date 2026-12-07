@@ -274,18 +274,14 @@ DesktopSessionController::DesktopSessionController() {
         extra_lidar_configs_.push_back(lid2);
     }
 
-    // Default to ScanAR Orbbec Gemini 336L + Airy profile on Desktop if available
-    const auto& profiles = core::DeviceProfileRegistry::instance().allProfiles();
-    bool set_scanar = false;
-    for (const auto& p : profiles) {
-        if (p.profile_id.find("scanar") != std::string::npos || p.uses_external_usb_camera) {
-            setActiveDeviceProfile(p.profile_id);
-            set_scanar = true;
-            break;
+    // Default to AV ScanAR Stereo (Airy 45° + Orbbec Gemini 336L) on Desktop if available, else generic host
+    if (!setActiveDeviceProfile("scanar_v4_airy_336l_usb")) {
+        if (!setActiveDeviceProfile("desktop_generic_host")) {
+            const auto& profiles = core::DeviceProfileRegistry::instance().allProfiles();
+            if (!profiles.empty()) {
+                setActiveDeviceProfile(profiles.front().profile_id);
+            }
         }
-    }
-    if (!set_scanar && !profiles.empty()) {
-        setActiveDeviceProfile(profiles.front().profile_id);
     }
 
     auto existing = listProjects();
@@ -2827,9 +2823,40 @@ void DesktopSessionController::setHostPlatform(const std::string& host_id) {
     active_host_platform_id_ = host_id;
     refreshCachedSensorLists();
     auto cams = availableCameraNames();
-    if (host_id == "windows_host" || host_id == "linux_host") {
-        active_host_platform_name_ = (host_id == "windows_host") ? "Windows PC" : "Linux / Jetson";
-        // Default: enable Internal Camera 1 (disable external LiDAR/RTK until user enables them in Sensors!)
+
+    auto ensureRtkReceiver = [&](const std::string& rtk_id, uint16_t udp_port, bool enable_it) {
+        std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+        for (auto& g : extra_gnss_configs_) {
+            if (g.id == rtk_id) {
+                g.enabled = enable_it;
+                g.udp_port = udp_port;
+                g.use_for_imu = enable_it;
+                g.use_for_rtk = enable_it;
+                return;
+            }
+        }
+        if (enable_it) {
+            ExtraGnssRtkConfig cfg;
+            cfg.id = rtk_id;
+            cfg.enabled = true;
+            cfg.udp_port = udp_port;
+            cfg.parent_rig_id = "lidar_1";
+            cfg.use_for_imu = true;
+            cfg.use_for_rtk = true;
+            extra_gnss_configs_.push_back(cfg);
+        }
+    };
+
+    if (host_id == "windows_host" || host_id == "linux_host" || host_id == "desktop_generic_host") {
+#if defined(_WIN32)
+        active_host_platform_id_ = "windows_host";
+        active_host_platform_name_ = "This Windows PC";
+#else
+        active_host_platform_id_ = "linux_host";
+        active_host_platform_name_ = "This Linux / Jetson Host";
+#endif
+        setActiveDeviceProfile("desktop_generic_host");
+        // Default: enable Internal Camera 1 (external LiDAR/Depth/IMU/RTK remain freely toggleable in Sensors)
         sensor_toggles_.lidar_mode = SensorSelectionMode::DISABLED_NONE;
         sensor_toggles_.depth_mode = SensorSelectionMode::DISABLED_NONE;
         sensor_toggles_.imu_mode = SensorSelectionMode::DISABLED_NONE;
@@ -2840,28 +2867,59 @@ void DesktopSessionController::setHostPlatform(const std::string& host_id) {
         } else {
             setRgbSelection(SensorSelectionMode::AUTO);
         }
-    } else if (host_id == "ios_host" || host_id == "android_host") {
-        active_host_platform_name_ = (host_id == "ios_host") ? "iOS / iPadOS" : "Android Mobile";
-        sensor_toggles_.lidar_mode = SensorSelectionMode::DISABLED_NONE;
-        sensor_toggles_.depth_mode = (host_id == "ios_host") ? SensorSelectionMode::AUTO : SensorSelectionMode::DISABLED_NONE;
-        sensor_toggles_.imu_mode = SensorSelectionMode::AUTO;
-        sensor_toggles_.gnss_mode = SensorSelectionMode::AUTO;
-        sensor_toggles_.rgb_mode = SensorSelectionMode::AUTO;
-        sensor_toggles_.primary_geometry = PrimaryGeometrySensorMode::AUTO_BEST;
-    } else if (host_id == "scanar_v4") {
-        active_host_platform_name_ = "AV ScanAR (LiDAR + USB 336L)";
-        setUniversalSensorProfile("scanar_v4_airy_336l");
+    } else if (host_id == "scanar_mono_airy") {
+        active_host_platform_name_ = "AV ScanAR";
+        setActiveDeviceProfile("scanar_mono_airy");
         sensor_toggles_.lidar_mode = SensorSelectionMode::AUTO;
         sensor_toggles_.rgb_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.depth_mode = SensorSelectionMode::DISABLED_NONE;
         sensor_toggles_.imu_mode = SensorSelectionMode::AUTO;
-        sensor_toggles_.gnss_mode = SensorSelectionMode::AUTO;
-    } else if (host_id == "scanar_m") {
-        active_host_platform_name_ = "AV ScanAR M (Mobile + LiDAR)";
+        sensor_toggles_.gnss_mode = SensorSelectionMode::DISABLED_NONE;
+        sensor_toggles_.primary_geometry = PrimaryGeometrySensorMode::AUTO_BEST;
+    } else if (host_id == "scanar_m_mobile_airy" || host_id == "scanar_m") {
+        active_host_platform_id_ = "scanar_m_mobile_airy";
+        active_host_platform_name_ = "AV ScanAR M";
+        setActiveDeviceProfile("scanar_m_mobile_airy");
         setUniversalSensorProfile("ios_mounted_airy");
         sensor_toggles_.lidar_mode = SensorSelectionMode::AUTO;
         sensor_toggles_.rgb_mode = SensorSelectionMode::AUTO;
         sensor_toggles_.imu_mode = SensorSelectionMode::AUTO;
         sensor_toggles_.gnss_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.primary_geometry = PrimaryGeometrySensorMode::AUTO_BEST;
+    } else if (host_id == "scanar_v4_airy_336l_usb" || host_id == "scanar_v4") {
+        active_host_platform_id_ = "scanar_v4_airy_336l_usb";
+        active_host_platform_name_ = "AV ScanAR Stereo";
+        setActiveDeviceProfile("scanar_v4_airy_336l_usb");
+        setUniversalSensorProfile("scanar_v4_airy_336l");
+        sensor_toggles_.lidar_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.rgb_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.depth_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.imu_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.gnss_mode = SensorSelectionMode::DISABLED_NONE;
+        sensor_toggles_.primary_geometry = PrimaryGeometrySensorMode::AUTO_BEST;
+    } else if (host_id == "scanar_dual_rtk_uins3") {
+        active_host_platform_name_ = "AV ScanAR Dual RTK (uINS-3)";
+        setActiveDeviceProfile("scanar_dual_rtk_uins3");
+        sensor_toggles_.lidar_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.rgb_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.depth_mode = SensorSelectionMode::DISABLED_NONE;
+        sensor_toggles_.imu_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.gnss_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.primary_geometry = PrimaryGeometrySensorMode::AUTO_BEST;
+        ensureRtkReceiver("uins3_rtk", 7790, true);
+        ensureRtkReceiver("imx5_rtk", 7791, false);
+    } else if (host_id == "scanar_stereo_dual_rtk_imx5") {
+        active_host_platform_name_ = "AV ScanAR Stereo Dual RTK (IMX-5)";
+        setActiveDeviceProfile("scanar_stereo_dual_rtk_imx5");
+        setUniversalSensorProfile("scanar_v4_airy_336l");
+        sensor_toggles_.lidar_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.rgb_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.depth_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.imu_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.gnss_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.primary_geometry = PrimaryGeometrySensorMode::AUTO_BEST;
+        ensureRtkReceiver("imx5_rtk", 7791, true);
+        ensureRtkReceiver("uins3_rtk", 7790, false);
     }
 }
 

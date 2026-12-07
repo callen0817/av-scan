@@ -84,11 +84,15 @@ typedef NS_ENUM(NSInteger, AVMotorVerificationStatus) {
 - (BOOL)exportCurrentMapToSpatialBundle:(NSString *)outputDir error:(NSError **)error;
 - (BOOL)exportCurrentMapToAvShowcaseProject:(NSString *)showcaseRootDir error:(NSError **)error;
 
-// Host Device Running SLAM & Mount Presets
+// Host Device Running SLAM & Hierarchical iOS / AV ScanAR Rig Catalog
 - (NSArray<NSDictionary<NSString *, id> *> *)availableHostPlatforms;
 - (NSString *)activeHostPlatformId;
 - (NSString *)activeHostPlatformName;
 - (void)setHostPlatformWithId:(NSString *)platformId;
+- (NSArray<NSDictionary<NSString *, id> *> *)availableScanarRigProfiles;
+- (NSArray<NSString *> *)iosDeviceFamilies;
+- (NSArray<NSString *> *)iosSeriesForFamily:(NSString *)family;
+- (NSArray<NSDictionary<NSString *, id> *> *)iosProfilesForFamily:(NSString *)family series:(NSString *)series;
 - (NSArray<NSDictionary<NSString *, id> *> *)availableDeviceProfiles;
 - (NSString *)activeDeviceProfileId;
 - (NSString *)activeDeviceProfileDisplayName;

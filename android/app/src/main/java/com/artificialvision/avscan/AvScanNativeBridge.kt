@@ -13,4 +13,12 @@ object AvScanNativeBridge {
     external fun nativePushRgbFrame(camIndex: Int, width: Int, height: Int, tsSec: Double, rgbBytes: ByteArray)
     external fun nativeSetCslamEnabled(enabled: Boolean)
     external fun nativeGetStatusSummary(): String
+
+    // Platform-scoped Android + Universal AV ScanAR Rigs hierarchical device catalog
+    external fun nativeGetAndroidFamilies(): Array<String>
+    external fun nativeGetAndroidSeries(family: String): Array<String>
+    external fun nativeGetAndroidProfiles(family: String, series: String): Array<String>
+    external fun nativeSetActiveDeviceProfile(profileId: String): Boolean
+    external fun nativeAutoDetectAndroidModel(model: String): String
+    external fun nativeGetActiveProfileLabel(): String
 }
