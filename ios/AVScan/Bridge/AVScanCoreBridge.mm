@@ -234,6 +234,8 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
     avscan::backend::ScanContextDatabase _scDatabase;
     avscan::backend::GicpVerifier _gicpVerifier;
     avscan::backend::PoseGraphOptimizer _poseGraph;
+    avscan::processing::ContinuousSubmapAccumulator _sweepAccumulator;
+    avscan::backend::GlobalRefinementReport _lastGlobalRefinementReport;
     avscan::quality::QualityMonitor _qualityMonitor;
     avscan::storage::ProjectStore _projectStore;
     avscan::system::ResourceController _resourceController;
@@ -369,6 +371,10 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
         _gnssRtkEnabled = YES;
         _selectedCameraSource = @"Auto";
         _primaryGeometryMode = 0; // Auto (LiDAR > Depth > Mono)
+        NSInteger savedDensityMm = [[NSUserDefaults standardUserDefaults] integerForKey:@"avscan.exportVoxelSizeMm"];
+        _exportVoxelSizeMm = (savedDensityMm == 5 || savedDensityMm == 8 || savedDensityMm == 15) ? savedDensityMm : 8;
+        _sweepAccumulator.reset(0.005, 220000);
+        _lastGlobalRefinementReport = avscan::backend::GlobalRefinementReport{};
         _hasNewVisualRgb = false;
         _hasNewSecondaryRgb = false;
         _hasNewIosDepth = false;
@@ -737,6 +743,8 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
     if (dRotDeg > 5.0 && _isScanning && _poseGraph.getSubmaps().size() <= 5) {
         _poseGraph.clear();
         _scDatabase.clear();
+        _sweepAccumulator.reset(0.005, 220000);
+        _lastGlobalRefinementReport = avscan::backend::GlobalRefinementReport{};
         _cachedGlobalCloud.clear();
         _liveDisplayVoxelIndex.clear();
         _savedTrajectorySnapshot.clear();
@@ -2994,6 +3002,8 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
         _synchronizer.reset();
         _poseGraph.clear();
         _scDatabase.clear();
+        _sweepAccumulator.reset(0.005, 220000);
+        _lastGlobalRefinementReport = avscan::backend::GlobalRefinementReport{};
         _cachedGlobalCloud.clear();
         _liveDisplayVoxelIndex.clear();
         _savedTrajectorySnapshot.clear();
@@ -3369,14 +3379,18 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
                         _hasPrevOdomPos = true;
                         _latestQuality = _qualityMonitor.evaluateFrameQuality(state, metrics, _unclosedTrajectoryDistM);
                         mergePointsIntoLiveCloud(worldFrame.points, 1, _cachedGlobalCloud, _liveDisplayVoxelIndex, _liveDisplayVoxelM);
+                        if (!deskewedBody.points.empty()) {
+                            _sweepAccumulator.addSweep(state.T_world_body, agBundle.timestamp_sec, deskewedBody.points);
+                        }
 
                         const double kfDist = _hasVisualKeyframePos ? (state.T_world_body.t - _lastVisualKeyframePos).norm() : 10.0;
-                        if (!deskewedBody.points.empty() && (kfDist >= 0.40 || metrics.keyframe_emitted || (_visualFrameCount % 30 == 0))) {
+                        if (_sweepAccumulator.hasAnchor() &&
+                            (kfDist >= 0.22 || metrics.keyframe_emitted || _sweepAccumulator.sweepCount() >= 8)) {
                             avscan::core::KeyframeSubmap submap;
                             submap.keyframe_id = _nextKeyframeId++;
-                            submap.timestamp_sec = agBundle.timestamp_sec;
-                            submap.T_world_keyframe = state.T_world_body;
-                            submap.local_points = deskewedBody.points;
+                            submap.timestamp_sec = _sweepAccumulator.anchorTimestamp();
+                            submap.T_world_keyframe = _sweepAccumulator.anchorPose();
+                            submap.local_points = _sweepAccumulator.flushLocalPoints();
                             walSubmapToWrite = submap;
                             writeWalSubmap = true;
                             _poseGraph.addKeyframeSubmap(submap);
@@ -3612,6 +3626,11 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
         // Incrementally accumulate a single unified 3 cm voxel cloud on every 10 Hz sweep
         // (upgrading previously gray voxels in place once verified RGB observes them)
         mergePointsIntoLiveCloud(worldFrame.points, 3, _cachedGlobalCloud, _liveDisplayVoxelIndex, _liveDisplayVoxelM);
+        // Accumulate 100% of all continuous 10 Hz sweeps into the active 5 mm local submap grid
+        // (recovers the 80-90% of laser sweeps previously discarded between keyframes!)
+        if (!deskewedBody.points.empty()) {
+            _sweepAccumulator.addSweep(state.T_world_body, bundle.lidar_frame.timestamp_end_sec, deskewedBody.points);
+        }
 
         if (_autoCalibActive.load()) {
             const avscan::math::SE3d T_world_lidar = state.T_world_body * _factoryCalib.T_imu_lidar;
@@ -3705,12 +3724,13 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
             }
         }
 
-        if (metrics.keyframe_emitted) {
+        const bool dwellFlushReady = (_sweepAccumulator.sweepCount() >= 15 && _sweepAccumulator.voxelCount() >= 140000);
+        if ((metrics.keyframe_emitted || dwellFlushReady) && _sweepAccumulator.hasAnchor()) {
             avscan::core::KeyframeSubmap submap;
             submap.keyframe_id = _nextKeyframeId++;
-            submap.timestamp_sec = bundle.lidar_frame.timestamp_end_sec;
-            submap.T_world_keyframe = state.T_world_body;
-            submap.local_points = deskewedBody.points;  // Consistent sweep-end IMU body frame
+            submap.timestamp_sec = _sweepAccumulator.anchorTimestamp();
+            submap.T_world_keyframe = _sweepAccumulator.anchorPose();
+            submap.local_points = _sweepAccumulator.flushLocalPoints();  // Full multi-sweep 5 mm local submap!
 
             lidarWalSubmap = submap;
             writeLidarWal = true;
@@ -3732,7 +3752,7 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
             // Gravity-leveled ScanContext descriptor so tilted Airy scans remain invariant
             auto scDesc = avscan::backend::ScanContextDatabase::computeDescriptor(
                 submap.keyframe_id, submap.timestamp_sec, submap.local_points,
-                bundle.rgb_frame, state.T_world_body.so3);
+                bundle.rgb_frame, submap.T_world_keyframe.so3);
             auto loopCand = _scDatabase.detectLoopClosure(scDesc);
             _scDatabase.addKeyframeDescriptor(scDesc);
 
@@ -3752,8 +3772,8 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
                                                         : 0.0;
                         const double spatialDistM = (submap.T_world_keyframe.t - targetSm.T_world_keyframe.t).norm();
 
-                        // Strict temporal, traveled-distance, and spatial gating before GICP
-                        if (kfGap >= 30 && traveledGapM >= 8.0 && spatialDistM < 4.5) {
+                        // Widen spatial gate to 8.0 m and test both odometry guess & ScanContext multi-yaw guess
+                        if (kfGap >= 20 && traveledGapM >= 6.0 && spatialDistM < 8.0) {
                             if (targetSm.local_points.empty()) {
                                 _projectStore.loadSubmapFromDisk(targetSm);
                             }
@@ -3761,13 +3781,28 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
                                 targetSm.T_world_keyframe.inverse() * submap.T_world_keyframe;
                             auto ver = _gicpVerifier.verifyLoopConstraint(
                                 submap.local_points, targetSm.local_points, initGuess);
+                            if (!ver.verified || ver.inlier_overlap_ratio < 0.55) {
+                                // Retry with ScanContext gravity-leveled yaw shift (handles large live yaw drift!)
+                                const avscan::math::SO3d R_yaw = avscan::math::SO3d::exp(
+                                    avscan::math::Vec3d(0.0, 0.0, loopCand.initial_yaw_shift_rad));
+                                const avscan::math::SO3d R_j_i =
+                                    targetSm.T_world_keyframe.so3.inverse() * R_yaw * submap.T_world_keyframe.so3;
+                                const avscan::math::SE3d scGuess(R_j_i, avscan::math::Vec3d(0.0, 0.0, 0.0));
+                                auto scVer = _gicpVerifier.verifyLoopConstraint(
+                                    submap.local_points, targetSm.local_points, scGuess);
+                                if (scVer.verified && scVer.inlier_overlap_ratio > ver.inlier_overlap_ratio) {
+                                    ver = scVer;
+                                }
+                            }
                             if (ver.verified) {
                                 const avscan::math::SE3d delta = initGuess.inverse() * ver.T_target_source;
                                 const double deltaRotDeg = delta.so3.log().norm() * (180.0 / 3.14159265358979323846);
                                 const double deltaTransM = delta.t.norm();
-                                const double deltaZM = std::abs(ver.T_target_source.t.z - initGuess.t.z);
-                                if (deltaRotDeg < 15.0 && deltaTransM < 1.5 && deltaZM < 0.60 &&
-                                    ver.fitness_rmse_m <= 0.06 && ver.inlier_overlap_ratio >= 0.55) {
+                                const bool largeRescue = (deltaRotDeg >= 15.0 || deltaTransM >= 1.5);
+                                const bool passGate = largeRescue
+                                    ? (ver.fitness_rmse_m <= 0.045 && ver.inlier_overlap_ratio >= 0.62)
+                                    : (ver.fitness_rmse_m <= 0.060 && ver.inlier_overlap_ratio >= 0.54);
+                                if (passGate) {
                                     _poseGraph.addVerifiedLoopFactor(
                                         targetSm.keyframe_id,
                                         submap.keyframe_id,
@@ -3816,6 +3851,17 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
     std::lock_guard<std::mutex> lock(_stateMutex);
     _resourceController.setOperatingMode(avscan::core::OperatingMode::FINAL_REFINEMENT);
 
+    // 0. Flush any tail sweeps sitting in _sweepAccumulator so the final steps of the scan are never clipped!
+    if (_sweepAccumulator.hasAnchor() && _sweepAccumulator.voxelCount() > 0) {
+        avscan::core::KeyframeSubmap tailSm;
+        tailSm.keyframe_id = _nextKeyframeId++;
+        tailSm.timestamp_sec = _sweepAccumulator.anchorTimestamp();
+        tailSm.T_world_keyframe = _sweepAccumulator.anchorPose();
+        tailSm.local_points = _sweepAccumulator.flushLocalPoints();
+        _projectStore.appendKeyframeToWal(tailSm);
+        _poseGraph.addKeyframeSubmap(tailSm);
+    }
+
     // 1. Snapshot trajectory poses (< 1 MB) and immediately release live surfel map + display hash (~250-450 MB!)
     //    so Save & Refine has maximum iOS Jetsam RAM headroom even after 5-30+ minute scans!
     _savedTrajectorySnapshot = _agnosticEngine.getTrajectory();
@@ -3827,6 +3873,13 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
     std::unordered_map<avscan::slam::VoxelKey, size_t, avscan::slam::VoxelKeyHash>().swap(_liveDisplayVoxelIndex);
     _agnosticEngine.reset();
     _slamEngine.reset();
+    _lastGlobalRefinementReport = avscan::backend::GlobalRefinementReport{};
+
+    const uint64_t physBytes = [NSProcessInfo processInfo].physicalMemory;
+    // 8 GB+ iPads (iPad Air 5 / iPad Pro): up to 5.5M points (~450-750 MB peak RAM);
+    // 4-6 GB iPhones / iPad 10: up to 2.8M points (~240-400 MB peak RAM). Zero Jetsam OOM!
+    const size_t iosPointBudget = (physBytes >= 7ULL * 1024ULL * 1024ULL * 1024ULL) ? 5500000 : 2800000;
+    const int densityMm = static_cast<int>(_exportVoxelSizeMm > 0 ? _exportVoxelSizeMm : 8);
 
     if (!_poseGraph.getSubmaps().empty()) {
         // Ensure the last few in-RAM submaps are flushed to disk chunks and evicted BEFORE Save begins
@@ -3837,30 +3890,33 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
         }
         std::vector<avscan::core::LidarPointXYZIRT>().swap(_cachedGlobalCloud);
 
-        // 2. Global 6-DOF pose graph optimization operates on poses & factors ONLY (0 MB of points!)
-        _poseGraph.optimizeGlobalPoseGraph(40);
+        auto loadSubmapFromWal = [&](size_t idx, avscan::core::KeyframeSubmap &outSm) -> bool {
+            const auto &sms = _poseGraph.getSubmaps();
+            if (idx >= sms.size()) return false;
+            outSm = sms[idx];
+            if (outSm.local_points.empty()) {
+                if (!_projectStore.loadSubmapFromDisk(outSm)) return false;
+            }
+            return !outSm.local_points.empty();
+        };
 
-        // 3. Out-of-Core Streaming Tier-2 Architectural Cleanup Pipeline:
-        //    Streams ONE submap (~4 MB) at a time from disk directly into a compact memory-bounded voxel map
-        //    (NEVER loads all 500 submaps or allocates a 2 GB raw cloud in RAM!).
-        avscan::processing::CleanupConfig cleanupCfg;
-        const uint64_t physBytes = [NSProcessInfo processInfo].physicalMemory;
-        // 8 GB+ iPads (iPad Air 5 / iPad Pro): up to 4.5M points (~350-450 MB peak RAM);
-        // 4-6 GB iPhones / iPad 10: up to 2.5M points (~220-280 MB peak RAM). Zero Jetsam OOM!
-        cleanupCfg.max_output_points = (physBytes >= 7ULL * 1024ULL * 1024ULL * 1024ULL) ? 4500000 : 2500000;
+        // 2. Proprietary Out-of-Core GlobalScanRefiner (< 6 MB LRU RAM!):
+        //    Stage A: Sequential GICP IMU-glitch audit & repair
+        //    Stage B: Global all-pairs ScanContext + multi-yaw coarse-to-fine loop closure (no 4.5 m / 15° cap!)
+        //    Stage C: 2-pass robust IRLS 6-DOF Pose Graph Optimization + outlier loop pruning
+        avscan::backend::GlobalRefinementConfig refCfg;
+        refCfg.pgo_iterations = 40;
+        _lastGlobalRefinementReport = avscan::backend::GlobalScanRefiner::refinePoseGraph(
+            _poseGraph, loadSubmapFromWal, refCfg);
 
-        const auto &submaps = _poseGraph.getSubmaps();
+        // 3. Out-of-Core Streaming Tier-2 Architectural Cleanup Pipeline (5 mm / 8 mm / 15 mm Revit Density!)
+        avscan::processing::CleanupConfig cleanupCfg =
+            avscan::processing::CleanupConfig::fromExportDensityMm(densityMm, iosPointBudget);
+
         std::vector<avscan::core::LidarPointXYZIRT> cleaned;
         _lastCleanupStats = avscan::processing::PointCloudCleanup::runStreamingPostScanPipeline(
-            submaps.size(),
-            [&](size_t idx, avscan::core::KeyframeSubmap &outSm) -> bool {
-                if (idx >= submaps.size()) return false;
-                outSm = submaps[idx];
-                if (outSm.local_points.empty()) {
-                    if (!_projectStore.loadSubmapFromDisk(outSm)) return false;
-                }
-                return !outSm.local_points.empty();
-            },
+            _poseGraph.getSubmaps().size(),
+            loadSubmapFromWal,
             cleaned,
             cleanupCfg);
 
@@ -3887,10 +3943,9 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
             _cachedGlobalCloud = std::move(sparseFallback);
         }
     } else if (!_cachedGlobalCloud.empty()) {
-        avscan::processing::CleanupConfig cleanupCfg;
+        avscan::processing::CleanupConfig cleanupCfg =
+            avscan::processing::CleanupConfig::fromExportDensityMm(densityMm, iosPointBudget);
         cleanupCfg.enable_dynamic_filter = false;
-        const uint64_t physBytes = [NSProcessInfo processInfo].physicalMemory;
-        cleanupCfg.max_output_points = (physBytes >= 7ULL * 1024ULL * 1024ULL * 1024ULL) ? 4500000 : 2500000;
         std::vector<avscan::core::LidarPointXYZIRT> cleaned;
         _lastCleanupStats = avscan::processing::PointCloudCleanup::runCloudCleanupPipeline(
             _cachedGlobalCloud, cleaned, cleanupCfg);
@@ -4410,6 +4465,17 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
 - (avscan::processing::CleanupStats)lastCleanupStats {
     std::lock_guard<std::mutex> lock(_stateMutex);
     return _lastCleanupStats;
+}
+
+- (avscan::backend::GlobalRefinementReport)lastGlobalRefinementReport {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    return _lastGlobalRefinementReport;
+}
+
+- (void)setExportVoxelSizeMm:(NSInteger)mm {
+    NSInteger clamped = (mm <= 6) ? 5 : ((mm <= 10) ? 8 : 15);
+    _exportVoxelSizeMm = clamped;
+    [[NSUserDefaults standardUserDefaults] setInteger:clamped forKey:@"avscan.exportVoxelSizeMm"];
 }
 
 #pragma mark - Terrestrial Mode Implementation (Mode B) & Hybrid Flash Station

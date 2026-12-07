@@ -1427,6 +1427,8 @@ bool DesktopSessionController::startScanning() {
         synchronizer_.reset();
         pose_graph_.clear();
         sc_db_.clear();
+        sweep_accumulator_.reset(0.005, 350000);
+        last_global_refinement_report_ = backend::GlobalRefinementReport{};
         cached_global_cloud_.clear();
         live_preview_cloud_.clear();
         live_voxel_index_.clear();
@@ -2028,41 +2030,56 @@ void DesktopSessionController::slamWorkerLoop() {
 
         latest_quality_ = quality_monitor_.evaluateFrameQuality(state, metrics, unclosed_dist_m_);
         mergeIntoLiveCloud(world_frame.points, 2, cached_global_cloud_, live_voxel_index_);
+        if (!deskewed_body.points.empty()) {
+            sweep_accumulator_.addSweep(state.T_world_body, u_bundle.timestamp_sec, deskewed_body.points);
+        }
 
-        if (metrics.keyframe_emitted) {
+        const bool dwell_flush_ready = (sweep_accumulator_.sweepCount() >= 15 && sweep_accumulator_.voxelCount() >= 200000);
+        if ((metrics.keyframe_emitted || dwell_flush_ready) && sweep_accumulator_.hasAnchor()) {
             core::KeyframeSubmap submap;
             submap.keyframe_id = next_keyframe_id_++;
-            submap.timestamp_sec = u_bundle.timestamp_sec;
-            submap.T_world_keyframe = state.T_world_body;
-            submap.local_points = deskewed_body.points;
+            submap.timestamp_sec = sweep_accumulator_.anchorTimestamp();
+            submap.T_world_keyframe = sweep_accumulator_.anchorPose();
+            submap.local_points = sweep_accumulator_.flushLocalPoints();  // Full multi-sweep 5 mm submap!
 
             project_store_.appendKeyframeToWal(submap);
             pose_graph_.addKeyframeSubmap(submap);
             keyframe_traveled_dist_[submap.keyframe_id] = total_traveled_dist_m_;
 
             auto sc_desc = backend::ScanContextDatabase::computeDescriptor(
-                submap.keyframe_id, submap.timestamp_sec, submap.local_points, u_bundle.rgb_frame);
+                submap.keyframe_id, submap.timestamp_sec, submap.local_points,
+                u_bundle.rgb_frame, submap.T_world_keyframe.so3);
             auto loop_cand = sc_db_.detectLoopClosure(sc_desc);
             sc_db_.addKeyframeDescriptor(sc_desc);
 
-            if (loop_cand.valid && (submap.keyframe_id >= last_loop_kf_id_ + 20)) {
+            if (loop_cand.valid && (submap.keyframe_id >= last_loop_kf_id_ + 15)) {
                 for (auto& target_sm : pose_graph_.getMutableSubmaps()) {
                     if (target_sm.keyframe_id == loop_cand.match_keyframe_id) {
                         uint64_t kf_gap = (submap.keyframe_id > target_sm.keyframe_id) ? (submap.keyframe_id - target_sm.keyframe_id) : 0;
                         double dist_gap = total_traveled_dist_m_ - keyframe_traveled_dist_[target_sm.keyframe_id];
                         double sp_dist = (submap.T_world_keyframe.t - target_sm.T_world_keyframe.t).norm();
-                        if (kf_gap >= 30 && dist_gap >= 8.0 && sp_dist < 4.5) {
+                        if (kf_gap >= 20 && dist_gap >= 6.0 && sp_dist < 8.0) {
                             if (target_sm.local_points.empty()) project_store_.loadSubmapFromDisk(target_sm);
                             math::SE3d init_guess = target_sm.T_world_keyframe.inverse() * submap.T_world_keyframe;
                             auto ver = gicp_verifier_.verifyLoopConstraint(submap.local_points, target_sm.local_points, init_guess);
+                            if (!ver.verified || ver.inlier_overlap_ratio < 0.55) {
+                                const math::SO3d R_yaw = math::SO3d::exp(math::Vec3d(0.0, 0.0, loop_cand.initial_yaw_shift_rad));
+                                const math::SO3d R_j_i = target_sm.T_world_keyframe.so3.inverse() * R_yaw * submap.T_world_keyframe.so3;
+                                auto sc_ver = gicp_verifier_.verifyLoopConstraint(
+                                    submap.local_points, target_sm.local_points, math::SE3d(R_j_i, math::Vec3d(0.0, 0.0, 0.0)));
+                                if (sc_ver.verified && sc_ver.inlier_overlap_ratio > ver.inlier_overlap_ratio) {
+                                    ver = sc_ver;
+                                }
+                            }
                             if (ver.verified) {
                                 const math::SE3d delta = init_guess.inverse() * ver.T_target_source;
                                 const double delta_rot_deg = delta.so3.log().norm() * math::kRadToDeg;
                                 const double delta_trans_m = delta.t.norm();
-                                const double delta_z_m = std::abs(ver.T_target_source.t.z - init_guess.t.z);
-                                // Strict loop sanity gate: reject floor-to-ceiling or false corridor jumps
-                                if (delta_rot_deg < 15.0 && delta_trans_m < 1.5 && delta_z_m < 0.60 &&
-                                    ver.fitness_rmse_m <= 0.06 && ver.inlier_overlap_ratio >= 0.55) {
+                                const bool large_rescue = (delta_rot_deg >= 15.0 || delta_trans_m >= 1.5);
+                                const bool pass_gate = large_rescue
+                                    ? (ver.fitness_rmse_m <= 0.045 && ver.inlier_overlap_ratio >= 0.62)
+                                    : (ver.fitness_rmse_m <= 0.060 && ver.inlier_overlap_ratio >= 0.54);
+                                if (pass_gate) {
                                     pose_graph_.addVerifiedLoopFactor(target_sm.keyframe_id, submap.keyframe_id,
                                                                       ver.T_target_source, ver.information_diagonal, true);
                                     pose_graph_.optimizeGlobalPoseGraph(8);
@@ -2105,16 +2122,47 @@ bool DesktopSessionController::saveAndRefineSession() {
     std::string export_base;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        // Flush any final sweeps still in sweep_accumulator_ so the end of the scan is never clipped!
+        if (sweep_accumulator_.hasAnchor() && sweep_accumulator_.voxelCount() > 0) {
+            core::KeyframeSubmap tail_sm;
+            tail_sm.keyframe_id = next_keyframe_id_++;
+            tail_sm.timestamp_sec = sweep_accumulator_.anchorTimestamp();
+            tail_sm.T_world_keyframe = sweep_accumulator_.anchorPose();
+            tail_sm.local_points = sweep_accumulator_.flushLocalPoints();
+            project_store_.appendKeyframeToWal(tail_sm);
+            pose_graph_.addKeyframeSubmap(tail_sm);
+        }
+        last_global_refinement_report_ = backend::GlobalRefinementReport{};
+
         if (!pose_graph_.getSubmaps().empty()) {
-            // Ensure any in-RAM submaps are archived to disk chunks, then run pose-graph optimization on poses only
+            // Ensure any in-RAM submaps are archived to disk chunks before out-of-core refinement
             for (auto& sm : pose_graph_.getMutableSubmaps()) {
                 if (!sm.local_points.empty()) {
                     project_store_.archiveSubmapToDisk(sm);
                 }
             }
-            pose_graph_.optimizeGlobalPoseGraph(40);
-            processing::CleanupConfig cfg;
-            cfg.max_output_points = 0; // Desktop: unlimited full 1.5 cm density!
+            auto load_submap = [&](size_t idx, core::KeyframeSubmap& out_sm) -> bool {
+                const auto& sms = pose_graph_.getSubmaps();
+                if (idx >= sms.size()) return false;
+                out_sm = sms[idx];
+                if (out_sm.local_points.empty()) {
+                    if (!project_store_.loadSubmapFromDisk(out_sm)) return false;
+                }
+                return !out_sm.local_points.empty();
+            };
+
+            if (!using_carina_vio_) {
+                backend::GlobalRefinementConfig ref_cfg;
+                ref_cfg.pgo_iterations = 40;
+                last_global_refinement_report_ = backend::GlobalScanRefiner::refinePoseGraph(
+                    pose_graph_, load_submap, ref_cfg);
+            } else {
+                pose_graph_.optimizeGlobalPoseGraph(40);
+            }
+
+            // Desktop: unlimited point budget at user-selected Revit density (5 mm High, 8 mm Balanced, 15 mm Fast)!
+            processing::CleanupConfig cfg =
+                processing::CleanupConfig::fromExportDensityMm(export_voxel_size_mm_, 0);
             std::vector<core::LidarPointXYZIRT> cleaned;
             if (using_carina_vio_ && !cached_global_cloud_.empty()) {
                 // Multi-frame stereo VIO refinement: keep voxels confirmed by >= 2 frames (kills 1-frame ghosts),
@@ -2144,17 +2192,9 @@ bool DesktopSessionController::saveAndRefineSession() {
                 last_cleanup_stats_ = processing::PointCloudCleanup::runCloudCleanupPipeline(
                     src_cloud, cleaned, cfg);
             } else {
-                const auto& submaps = pose_graph_.getSubmaps();
                 last_cleanup_stats_ = processing::PointCloudCleanup::runStreamingPostScanPipeline(
-                    submaps.size(),
-                    [&](size_t idx, core::KeyframeSubmap& out_sm) -> bool {
-                        if (idx >= submaps.size()) return false;
-                        out_sm = submaps[idx];
-                        if (out_sm.local_points.empty()) {
-                            if (!project_store_.loadSubmapFromDisk(out_sm)) return false;
-                        }
-                        return !out_sm.local_points.empty();
-                    },
+                    pose_graph_.getSubmaps().size(),
+                    load_submap,
                     cleaned,
                     cfg);
             }

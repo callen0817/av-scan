@@ -7,6 +7,7 @@
 #include "DesktopInertialSenseCapture.hpp"
 #include "avscan/backend/ControlPointManager.hpp"
 #include "avscan/backend/GicpVerifier.hpp"
+#include "avscan/backend/GlobalScanRefiner.hpp"
 #include "avscan/backend/PoseGraphOptimizer.hpp"
 #include "avscan/backend/ScanContext.hpp"
 #include "avscan/calibration/OnlineAutoCalibrator.hpp"
@@ -196,6 +197,10 @@ public:
     bool startScanning();
     void stopScanning();
     bool saveAndRefineSession();
+    int exportVoxelSizeMm() const { return export_voxel_size_mm_; }
+    void setExportVoxelSizeMm(int mm) { export_voxel_size_mm_ = (mm <= 6) ? 5 : ((mm <= 10) ? 8 : 15); }
+    processing::CleanupStats lastCleanupStats() const { return last_cleanup_stats_; }
+    backend::GlobalRefinementReport lastGlobalRefinementReport() const { return last_global_refinement_report_; }
     bool isScanning() const { return is_scanning_.load(); }
     void setAcquisitionMode(DesktopAcquisitionMode m) { acquisition_mode_ = m; }
     DesktopAcquisitionMode acquisitionMode() const { return acquisition_mode_; }
@@ -477,6 +482,9 @@ private:
     uint64_t last_loop_kf_id_{0};
     math::Vec3d prev_odom_pos_{0.0, 0.0, 0.0};
     bool has_prev_odom_pos_{false};
+    int export_voxel_size_mm_{5};  // Desktop default: 5 mm Revit High Density (5, 8, or 15 mm)
+    processing::ContinuousSubmapAccumulator sweep_accumulator_{0.005, 350000};
+    backend::GlobalRefinementReport last_global_refinement_report_{};
     std::string last_license_notice_;
 };
 

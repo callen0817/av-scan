@@ -984,9 +984,28 @@ int main(int argc, char** argv) {
             }
         }
         ImGui::SameLine();
-        if (ImGui::Button("Save & Refine (Tier-2 Cleanup)", ImVec2(220, 34))) {
+        {
+            const char* density_items[] = { "5 mm Revit High", "8 mm Balanced", "15 mm Fast" };
+            const int cur_mm = controller.exportVoxelSizeMm();
+            int d_idx = (cur_mm <= 6) ? 0 : ((cur_mm <= 10) ? 1 : 2);
+            ImGui::SetNextItemWidth(145);
+            if (ImGui::Combo("##ExportDensity", &d_idx, density_items, 3)) {
+                controller.setExportVoxelSizeMm(d_idx == 0 ? 5 : (d_idx == 1 ? 8 : 15));
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Save & Global Refine", ImVec2(190, 34))) {
             controller.saveAndRefineSession();
-            export_status = "Saved & refined session in " + controller.activeScanDir();
+            auto cs = controller.lastCleanupStats();
+            auto gr = controller.lastGlobalRefinementReport();
+            char sbuf[192];
+            std::snprintf(sbuf, sizeof(sbuf),
+                          "Saved %.2fM pts @ %.0fmm | Loops:%zu (+%zu) | IMU Repaired:%zu | Fix:%.2fm",
+                          static_cast<double>(cs.final_output_points) / 1e6,
+                          cs.final_voxel_size_m * 1000.0,
+                          gr.total_active_loops, gr.new_loops_added,
+                          gr.odometry_edges_repaired, gr.max_pose_correction_m);
+            export_status = sbuf;
         }
         ImGui::SameLine();
         if (ImGui::Button("Export PLY / E57 / Bundle", ImVec2(200, 34))) {

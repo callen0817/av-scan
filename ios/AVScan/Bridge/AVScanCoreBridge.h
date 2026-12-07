@@ -5,6 +5,7 @@
 #import "../Sensors/MultipeerCollabTransport.h"
 #include "avscan/backend/ControlPointManager.hpp"
 #include "avscan/backend/GicpVerifier.hpp"
+#include "avscan/backend/GlobalScanRefiner.hpp"
 #include "avscan/backend/PoseGraphOptimizer.hpp"
 #include "avscan/backend/ScanContext.hpp"
 #include "avscan/calibration/OnlineAutoCalibrator.hpp"
@@ -144,6 +145,8 @@ typedef NS_ENUM(NSInteger, AVMotorVerificationStatus) {
 - (BOOL)activeProfileUsesExternalUsbCamera;
 - (NSArray<NSString *> *)connectedExternalUsbCameras;
 - (avscan::processing::CleanupStats)lastCleanupStats;
+- (avscan::backend::GlobalRefinementReport)lastGlobalRefinementReport;
+@property (nonatomic, assign) NSInteger exportVoxelSizeMm; // 5=Revit High, 8=Balanced (default), 15=Fast
 
 // Multi-Sensor Selection, Per-Sensor On/Off Toggles & Smart Optimize (Full N-Sensor Parity with Windows & Linux AV Scan)
 @property (nonatomic, assign) BOOL lidarEnabled;

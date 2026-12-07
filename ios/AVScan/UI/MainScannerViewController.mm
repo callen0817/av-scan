@@ -2360,10 +2360,62 @@
         return;
     }
 
-    [_bridge saveAndRefineSession];
-    [_startStopBtn setTitle:@"Start Scan" forState:UIControlStateNormal];
-    _startStopBtn.backgroundColor = [[AppleGlassTheme statusOk] colorWithAlphaComponent:0.35];
-    _startStopBtn.layer.borderColor = [AppleGlassTheme statusOk].CGColor;
+    const NSInteger curMm = _bridge.exportVoxelSizeMm > 0 ? _bridge.exportVoxelSizeMm : 8;
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Save & Global Refine"
+                                                                   message:@"Select final voxel fusion density. Global Refine audits IMU edges, closes global loops, and streams cleanup safely within device RAM:"
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    sheet.popoverPresentationController.sourceView = _saveBtn;
+    MainScannerViewController * __weak weakSelf = self;
+
+    void (^runWithDensity)(NSInteger) = ^(NSInteger mm) {
+        MainScannerViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf->_bridge.exportVoxelSizeMm = mm;
+        UIAlertController *prog = [UIAlertController alertControllerWithTitle:@"Refining & Saving Scan..."
+                                                                      message:[NSString stringWithFormat:@"Auditing IMU edges, closing global loops, and fusing %ld mm point cloud...", (long)mm]
+                                                               preferredStyle:UIAlertControllerStyleAlert];
+        [strongSelf presentViewController:prog animated:YES completion:^{
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                BOOL ok = [strongSelf->_bridge saveAndRefineSession];
+                auto cs = [strongSelf->_bridge lastCleanupStats];
+                auto gr = [strongSelf->_bridge lastGlobalRefinementReport];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [strongSelf->_startStopBtn setTitle:@"Start Scan" forState:UIControlStateNormal];
+                    strongSelf->_startStopBtn.backgroundColor = [[AppleGlassTheme statusOk] colorWithAlphaComponent:0.35];
+                    strongSelf->_startStopBtn.layer.borderColor = [AppleGlassTheme statusOk].CGColor;
+                    [prog dismissViewControllerAnimated:YES completion:^{
+                        NSString *msg = [NSString stringWithFormat:
+                            @"Output: %.2fM pts @ %.0f mm voxel pitch\n"
+                            @"Global Loops: %zu total (+%zu new, %zu pruned)\n"
+                            @"IMU Edges Repaired: %zu  |  Max Drift Fix: %.2f m\n"
+                            @"Floor Leveled: %@ (%.2f°)",
+                            static_cast<double>(cs.final_output_points) / 1e6,
+                            cs.final_voxel_size_m * 1000.0,
+                            gr.total_active_loops, gr.new_loops_added, gr.outlier_loops_pruned,
+                            gr.odometry_edges_repaired, gr.max_pose_correction_m,
+                            cs.floor_leveled ? @"Yes" : @"No", cs.floor_tilt_corrected_deg];
+                        UIAlertController *done = [UIAlertController alertControllerWithTitle:(ok ? @"Scan Refined & Saved" : @"Save Completed with Warnings")
+                                                                                      message:msg
+                                                                               preferredStyle:UIAlertControllerStyleAlert];
+                        [done addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                        [strongSelf presentViewController:done animated:YES completion:nil];
+                    }];
+                });
+            });
+        }];
+    };
+
+    [sheet addAction:[UIAlertAction actionWithTitle:(curMm == 8 ? @"✓ 8 mm — Balanced Revit (Recommended)" : @"8 mm — Balanced Revit (Recommended)")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) { (void)a; runWithDensity(8); }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:(curMm == 5 ? @"✓ 5 mm — Revit High Density (9× Denser)" : @"5 mm — Revit High Density (9× Denser)")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) { (void)a; runWithDensity(5); }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:(curMm == 15 ? @"✓ 15 mm — Fast / Large Multi-Floor" : @"15 mm — Fast / Large Multi-Floor")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) { (void)a; runWithDensity(15); }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)updateDeviceProfileButtonTitle {
