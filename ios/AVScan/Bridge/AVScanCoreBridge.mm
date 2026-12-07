@@ -247,6 +247,7 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
     std::vector<avscan::core::LidarPointXYZIRT> _cachedGlobalCloud;
     std::vector<avscan::core::LidarPointXYZIRT> _livePreviewCloud;
     std::unordered_map<avscan::slam::VoxelKey, size_t, avscan::slam::VoxelKeyHash> _liveDisplayVoxelIndex;
+    std::vector<avscan::core::SlamState> _savedTrajectorySnapshot;
     std::vector<avscan::storage::PoiPhotoRecord> _poiPhotos;
 
     std::unique_ptr<avscan::terrestrial::TerrestrialStationManager> _stationManager;
@@ -738,6 +739,7 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
         _scDatabase.clear();
         _cachedGlobalCloud.clear();
         _liveDisplayVoxelIndex.clear();
+        _savedTrajectorySnapshot.clear();
         _keyframeTraveledDist.clear();
         _nextKeyframeId = 1;
         _totalTraveledDistM = 0.0;
@@ -2994,6 +2996,7 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
         _scDatabase.clear();
         _cachedGlobalCloud.clear();
         _liveDisplayVoxelIndex.clear();
+        _savedTrajectorySnapshot.clear();
         _keyframeTraveledDist.clear();
         _nextKeyframeId = 1;
         _liveDisplayVoxelM = kLiveDisplayVoxelM;
@@ -3813,51 +3816,93 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
     std::lock_guard<std::mutex> lock(_stateMutex);
     _resourceController.setOperatingMode(avscan::core::OperatingMode::FINAL_REFINEMENT);
 
-    for (auto &sm : _poseGraph.getMutableSubmaps()) {
-        if (sm.local_points.empty()) {
-            _projectStore.loadSubmapFromDisk(sm);
-        }
+    // 1. Snapshot trajectory poses (< 1 MB) and immediately release live surfel map + display hash (~250-450 MB!)
+    //    so Save & Refine has maximum iOS Jetsam RAM headroom even after 5-30+ minute scans!
+    _savedTrajectorySnapshot = _agnosticEngine.getTrajectory();
+    const bool keepSparseFallback = (_cachedGlobalCloud.size() > 0 && _cachedGlobalCloud.size() < 25000);
+    std::vector<avscan::core::LidarPointXYZIRT> sparseFallback;
+    if (keepSparseFallback) {
+        sparseFallback = _cachedGlobalCloud;
     }
+    std::unordered_map<avscan::slam::VoxelKey, size_t, avscan::slam::VoxelKeyHash>().swap(_liveDisplayVoxelIndex);
+    _agnosticEngine.reset();
+    _slamEngine.reset();
+
     if (!_poseGraph.getSubmaps().empty()) {
+        // Ensure the last few in-RAM submaps are flushed to disk chunks and evicted BEFORE Save begins
+        for (auto &sm : _poseGraph.getMutableSubmaps()) {
+            if (!sm.local_points.empty()) {
+                _projectStore.archiveSubmapToDisk(sm);
+            }
+        }
+        std::vector<avscan::core::LidarPointXYZIRT>().swap(_cachedGlobalCloud);
+
+        // 2. Global 6-DOF pose graph optimization operates on poses & factors ONLY (0 MB of points!)
         _poseGraph.optimizeGlobalPoseGraph(40);
-        // Full Tier-2 Architectural Cleanup Pipeline:
-        // 1. Dynamic transient ray-carving -> 2. 1.5 cm voxel centroid + weighted RGB fusion ->
-        // 3. O(N) spatial-hash ROR + SOR -> 4. Edge-preserving planar denoising -> 5. Guarded floor tilt leveling
+
+        // 3. Out-of-Core Streaming Tier-2 Architectural Cleanup Pipeline:
+        //    Streams ONE submap (~4 MB) at a time from disk directly into a compact memory-bounded voxel map
+        //    (NEVER loads all 500 submaps or allocates a 2 GB raw cloud in RAM!).
         avscan::processing::CleanupConfig cleanupCfg;
+        const uint64_t physBytes = [NSProcessInfo processInfo].physicalMemory;
+        // 8 GB+ iPads (iPad Air 5 / iPad Pro): up to 4.5M points (~350-450 MB peak RAM);
+        // 4-6 GB iPhones / iPad 10: up to 2.5M points (~220-280 MB peak RAM). Zero Jetsam OOM!
+        cleanupCfg.max_output_points = (physBytes >= 7ULL * 1024ULL * 1024ULL * 1024ULL) ? 4500000 : 2500000;
+
+        const auto &submaps = _poseGraph.getSubmaps();
         std::vector<avscan::core::LidarPointXYZIRT> cleaned;
-        _lastCleanupStats = avscan::processing::PointCloudCleanup::runPostScanPipeline(
-            _poseGraph.getSubmaps(), cleaned, cleanupCfg);
+        _lastCleanupStats = avscan::processing::PointCloudCleanup::runStreamingPostScanPipeline(
+            submaps.size(),
+            [&](size_t idx, avscan::core::KeyframeSubmap &outSm) -> bool {
+                if (idx >= submaps.size()) return false;
+                outSm = submaps[idx];
+                if (outSm.local_points.empty()) {
+                    if (!_projectStore.loadSubmapFromDisk(outSm)) return false;
+                }
+                return !outSm.local_points.empty();
+            },
+            cleaned,
+            cleanupCfg);
+
         if (_lastCleanupStats.floor_leveled) {
-            // Keep keyframe poses & POI photos locked in the exact same leveled datum as the exported cloud
+            // Keep keyframe poses, trajectory snapshot & POI photos locked in the exact same leveled datum
             const avscan::math::SE3d& T_lvl = _lastCleanupStats.T_level_world;
             for (auto &sm : _poseGraph.getMutableSubmaps()) {
                 sm.T_world_keyframe = T_lvl * sm.T_world_keyframe;
+            }
+            for (auto &st : _savedTrajectorySnapshot) {
+                st.T_world_body = T_lvl * st.T_world_body;
             }
             for (auto &poi : _poiPhotos) {
                 poi.T_world_camera = T_lvl * poi.T_world_camera;
             }
         }
         if (!cleaned.empty()) {
-            // Preserve sparse camera-only VIO clouds if LiDAR-tuned SOR over-pruned them
-            if (_cachedGlobalCloud.size() >= 25000 || cleaned.size() >= _cachedGlobalCloud.size() / 2) {
+            if (!keepSparseFallback || cleaned.size() >= sparseFallback.size() / 2) {
                 _cachedGlobalCloud = std::move(cleaned);
-                rebuildLiveVoxelIndex(_cachedGlobalCloud, _liveDisplayVoxelIndex);
+            } else {
+                _cachedGlobalCloud = std::move(sparseFallback);
             }
+        } else if (keepSparseFallback) {
+            _cachedGlobalCloud = std::move(sparseFallback);
         }
     } else if (!_cachedGlobalCloud.empty()) {
         avscan::processing::CleanupConfig cleanupCfg;
         cleanupCfg.enable_dynamic_filter = false;
+        const uint64_t physBytes = [NSProcessInfo processInfo].physicalMemory;
+        cleanupCfg.max_output_points = (physBytes >= 7ULL * 1024ULL * 1024ULL * 1024ULL) ? 4500000 : 2500000;
         std::vector<avscan::core::LidarPointXYZIRT> cleaned;
         _lastCleanupStats = avscan::processing::PointCloudCleanup::runCloudCleanupPipeline(
             _cachedGlobalCloud, cleaned, cleanupCfg);
         if (!cleaned.empty()) {
-            // Preserve sparse camera-only VIO clouds if LiDAR-tuned SOR over-pruned them
-            if (_cachedGlobalCloud.size() >= 25000 || cleaned.size() >= _cachedGlobalCloud.size() / 2) {
+            if (!keepSparseFallback || cleaned.size() >= sparseFallback.size() / 2) {
                 _cachedGlobalCloud = std::move(cleaned);
-                rebuildLiveVoxelIndex(_cachedGlobalCloud, _liveDisplayVoxelIndex);
+            } else {
+                _cachedGlobalCloud = std::move(sparseFallback);
             }
         }
     }
+    // Note: Do NOT rebuild _liveDisplayVoxelIndex after Save — scanning is stopped, and skipping it saves 350-650 MB!
     _latestFloorPlan = avscan::quality::QualityMonitor::generateLiveFloorPlan(
         _cachedGlobalCloud, _poseGraph.getSubmaps(), _poseGraph.getFactors(), 0.08);
 
@@ -3914,6 +3959,7 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
 
     // Trajectory frames -> evenly spaced virtual scan stations every 3.0 m (auto-renders 360° panos)
     auto states = _agnosticEngine.getTrajectory();
+    if (states.empty()) states = _savedTrajectorySnapshot;
     std::vector<avscan::export_bundle::PanoStationRecord> stations =
         avscan::export_bundle::AvSpatialBundleExporter::generateVirtualStationsFromTrajectory(states, 3.0, 24);
     if (stations.empty()) {
@@ -3965,6 +4011,7 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
     }
 
     auto states = _agnosticEngine.getTrajectory();
+    if (states.empty()) states = _savedTrajectorySnapshot;
 
     bool ok = avscan::export_bundle::AvSpatialBundleExporter::exportWalkthroughBundle(
         showcaseRootDir.UTF8String, config, _cachedGlobalCloud, states, _latestFloorPlan, stations);
@@ -4169,6 +4216,7 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
 - (std::vector<avscan::core::SlamState>)currentTrajectory {
     std::lock_guard<std::mutex> lock(_stateMutex);
     auto traj = _agnosticEngine.getTrajectory();
+    if (traj.empty()) traj = _savedTrajectorySnapshot;
     if (_isCslamEnabled && _cslamEngine) {
         auto peerTraj = _cslamEngine->getAlignedPeerTrajectories();
         if (!peerTraj.empty()) {

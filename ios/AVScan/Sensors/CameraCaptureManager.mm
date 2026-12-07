@@ -1953,8 +1953,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             const avscan::math::SE3d T_body_world = poseFlu.inverse();
             ARPointCloud *rawPc = frame.rawFeaturePoints;
             if (rawPc && rawPc.count > 0) {
-                const NSUInteger nPts = std::min<NSUInteger>(rawPc.count, 100);
-                sparseBodyPts.reserve(nPts + 96);
+                const NSUInteger nPts = std::min<NSUInteger>(rawPc.count, 400);
+                sparseBodyPts.reserve(nPts + 900);
                 for (NSUInteger i = 0; i < nPts; ++i) {
                     simd_float3 p = rawPc.points[i];
                     avscan::math::Vec3d pw(-p.z, -p.x, p.y);
@@ -1969,30 +1969,50 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                     sparseBodyPts.push_back(lp);
                 }
             }
-            // Sample detected horizontal/vertical architectural planes (floors, walls, ceilings, desks)
-            size_t planePtsAdded = 0;
-            constexpr size_t kMaxPlanePtsPerFrame = 90;
+            // Sample ALL detected horizontal/vertical architectural planes (floors, walls, ceilings, desks)
+            // evenly with per-plane budgeting & sub-grid phase cycling so every visible surface fills in densely.
+            NSMutableArray<ARPlaneAnchor *> *planeAnchors = [NSMutableArray array];
             for (ARAnchor *anc in frame.anchors) {
+                if ([anc isKindOfClass:[ARPlaneAnchor class]]) {
+                    [planeAnchors addObject:(ARPlaneAnchor *)anc];
+                }
+            }
+            static std::atomic<uint32_t> sNonLidarPlanePhase{0};
+            const uint32_t phase = sNonLidarPlanePhase.fetch_add(1, std::memory_order_relaxed) & 15u;
+            const float jitterU = static_cast<float>(phase & 3u) * 0.25f;
+            const float jitterV = static_cast<float>((phase >> 2) & 3u) * 0.25f;
+
+            size_t planePtsAdded = 0;
+            constexpr size_t kMaxPlanePtsPerFrame = 900;
+            const size_t perPlaneCap = std::max<size_t>(
+                120, kMaxPlanePtsPerFrame / std::max<size_t>(1, static_cast<size_t>(planeAnchors.count)));
+
+            for (ARPlaneAnchor *pa in planeAnchors) {
                 if (planePtsAdded >= kMaxPlanePtsPerFrame) break;
-                if (![anc isKindOfClass:[ARPlaneAnchor class]]) continue;
-                ARPlaneAnchor *pa = (ARPlaneAnchor *)anc;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
                 simd_float3 ext = pa.extent;
                 simd_float3 ctr = pa.center;
 #pragma clang diagnostic pop
                 if (ext.x < 0.15f || ext.z < 0.15f) continue;
-                const float hx = std::min(ext.x * 0.5f, 3.0f);
-                const float hz = std::min(ext.z * 0.5f, 3.0f);
-                const float stepM = 0.12f;
+                const float hx = std::min(ext.x * 0.5f, 4.0f);
+                const float hz = std::min(ext.z * 0.5f, 4.0f);
+                const float area = 4.0f * hx * hz;
+                const float stepM = std::clamp(
+                    std::sqrt(area / static_cast<float>(perPlaneCap)), 0.045f, 0.14f);
                 const simd_float4x4 Tp = pa.transform;
-                for (float lx = -hx; lx <= hx && planePtsAdded < kMaxPlanePtsPerFrame; lx += stepM) {
-                    for (float lz = -hz; lz <= hz && planePtsAdded < kMaxPlanePtsPerFrame; lz += stepM) {
+                size_t thisPlanePts = 0;
+                for (float lx = -hx + jitterU * stepM;
+                     lx <= hx && thisPlanePts < perPlaneCap && planePtsAdded < kMaxPlanePtsPerFrame;
+                     lx += stepM) {
+                    for (float lz = -hz + jitterV * stepM;
+                         lz <= hz && thisPlanePts < perPlaneCap && planePtsAdded < kMaxPlanePtsPerFrame;
+                         lz += stepM) {
                         simd_float4 pl = simd_make_float4(ctr.x + lx, ctr.y, ctr.z + lz, 1.0f);
                         simd_float4 pwAr = simd_mul(Tp, pl);
                         avscan::math::Vec3d pw(-pwAr.z, -pwAr.x, pwAr.y);
                         avscan::math::Vec3d pb = T_body_world.transform(pw);
-                        if (pb.x < 0.35 || pb.x > 5.5) continue;
+                        if (pb.x < 0.30 || pb.x > 6.5) continue;
                         // Keep only plane points inside active camera frustum so they receive crisp live RGB color
                         const double pu = intr.cx - intr.fx * (pb.y / pb.x);
                         const double pv = intr.cy - intr.fy * (pb.z / pb.x);
@@ -2006,6 +2026,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                         lp.intensity = 185.0f;
                         lp.colorized = false;
                         sparseBodyPts.push_back(lp);
+                        thisPlanePts++;
                         planePtsAdded++;
                     }
                 }

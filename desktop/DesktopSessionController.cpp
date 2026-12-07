@@ -2105,12 +2105,16 @@ bool DesktopSessionController::saveAndRefineSession() {
     std::string export_base;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        for (auto& sm : pose_graph_.getMutableSubmaps()) {
-            if (sm.local_points.empty()) project_store_.loadSubmapFromDisk(sm);
-        }
         if (!pose_graph_.getSubmaps().empty()) {
+            // Ensure any in-RAM submaps are archived to disk chunks, then run pose-graph optimization on poses only
+            for (auto& sm : pose_graph_.getMutableSubmaps()) {
+                if (!sm.local_points.empty()) {
+                    project_store_.archiveSubmapToDisk(sm);
+                }
+            }
             pose_graph_.optimizeGlobalPoseGraph(40);
             processing::CleanupConfig cfg;
+            cfg.max_output_points = 0; // Desktop: unlimited full 1.5 cm density!
             std::vector<core::LidarPointXYZIRT> cleaned;
             if (using_carina_vio_ && !cached_global_cloud_.empty()) {
                 // Multi-frame stereo VIO refinement: keep voxels confirmed by >= 2 frames (kills 1-frame ghosts),
@@ -2140,8 +2144,19 @@ bool DesktopSessionController::saveAndRefineSession() {
                 last_cleanup_stats_ = processing::PointCloudCleanup::runCloudCleanupPipeline(
                     src_cloud, cleaned, cfg);
             } else {
-                last_cleanup_stats_ = processing::PointCloudCleanup::runPostScanPipeline(
-                    pose_graph_.getSubmaps(), cleaned, cfg);
+                const auto& submaps = pose_graph_.getSubmaps();
+                last_cleanup_stats_ = processing::PointCloudCleanup::runStreamingPostScanPipeline(
+                    submaps.size(),
+                    [&](size_t idx, core::KeyframeSubmap& out_sm) -> bool {
+                        if (idx >= submaps.size()) return false;
+                        out_sm = submaps[idx];
+                        if (out_sm.local_points.empty()) {
+                            if (!project_store_.loadSubmapFromDisk(out_sm)) return false;
+                        }
+                        return !out_sm.local_points.empty();
+                    },
+                    cleaned,
+                    cfg);
             }
             if (last_cleanup_stats_.floor_leveled) {
                 const math::SE3d& T_lvl = last_cleanup_stats_.T_level_world;
