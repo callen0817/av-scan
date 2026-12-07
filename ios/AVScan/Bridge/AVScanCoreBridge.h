@@ -83,7 +83,11 @@ typedef NS_ENUM(NSInteger, AVMotorVerificationStatus) {
 - (BOOL)exportCurrentMapToSpatialBundle:(NSString *)outputDir error:(NSError **)error;
 - (BOOL)exportCurrentMapToAvShowcaseProject:(NSString *)showcaseRootDir error:(NSError **)error;
 
-// Device Mount Profiles & Hardware Rig
+// Host Device Running SLAM & Mount Presets
+- (NSArray<NSDictionary<NSString *, id> *> *)availableHostPlatforms;
+- (NSString *)activeHostPlatformId;
+- (NSString *)activeHostPlatformName;
+- (void)setHostPlatformWithId:(NSString *)platformId;
 - (NSArray<NSDictionary<NSString *, id> *> *)availableDeviceProfiles;
 - (NSString *)activeDeviceProfileId;
 - (NSString *)activeDeviceProfileDisplayName;
@@ -173,6 +177,8 @@ typedef NS_ENUM(NSInteger, AVMotorVerificationStatus) {
 - (NSArray<NSString *> *)enabledCameraNames;
 - (NSArray<NSDictionary<NSString *, id> *> *)allImuSourcesWithState;
 - (void)setImuSourceId:(NSString *)imuId enabled:(BOOL)enabled;
+- (void)updateImuPortForId:(NSString *)imuId port:(uint16_t)port;
+- (void)addStandaloneImuSource;
 - (NSArray<NSDictionary<NSString *, id> *> *)allGnssRtkSourcesWithState;
 - (void)setGnssRtkSourceId:(NSString *)sourceId enabled:(BOOL)enabled;
 - (void)updateGnssRtkSourceAtIndex:(NSUInteger)index
@@ -185,10 +191,18 @@ typedef NS_ENUM(NSInteger, AVMotorVerificationStatus) {
 - (void)addExtraGnssRtkSource;
 - (void)removeGnssRtkSourceAtIndex:(NSUInteger)index;
 - (NSArray<NSString *> *)discoveredLidarIps;
+- (NSDictionary<NSString *, id> *)lidar1ConfigWithStatus;
 - (void)updatePrimaryLidarIp:(NSString *)ip
                     msopPort:(uint16_t)msopPort
                    difopPort:(uint16_t)difopPort
                      imuPort:(uint16_t)imuPort;
+- (void)updatePrimaryLidarIp:(NSString *)ip
+                    msopPort:(uint16_t)msopPort
+                   difopPort:(uint16_t)difopPort
+                     imuPort:(uint16_t)imuPort
+                   transport:(NSString *)transport
+                       model:(NSString *)model;
+- (NSString *)autoDetectLidarSlot:(NSString *)lidarId transport:(NSString *)transport;
 - (NSArray<NSDictionary<NSString *, id> *> *)extraLidarConfigsWithStatus;
 - (void)addExtraLidarConfig;
 - (void)updateExtraLidarAtIndex:(NSUInteger)index
@@ -204,9 +218,19 @@ typedef NS_ENUM(NSInteger, AVMotorVerificationStatus) {
                       difopPort:(uint16_t)difopPort
                         imuPort:(uint16_t)imuPort
                       autoCalib:(BOOL)autoCalib;
+- (void)updateExtraLidarAtIndex:(NSUInteger)index
+                        enabled:(BOOL)enabled
+                             ip:(NSString *)ip
+                       msopPort:(uint16_t)msopPort
+                      difopPort:(uint16_t)difopPort
+                        imuPort:(uint16_t)imuPort
+                      transport:(NSString *)transport
+                          model:(NSString *)model
+                      autoCalib:(BOOL)autoCalib;
 - (void)removeExtraLidarAtIndex:(NSUInteger)index;
 - (void)resetLidarAutoCalibrationForId:(NSString *)lidarId;
 - (void)refreshDetectedHardware;
+- (NSString *)multiSensorDiagnosticsReport;
 
 // Universal Sensor Profiles (1:1 Parity with Windows & Linux AV Scan)
 - (NSArray<NSDictionary<NSString *, id> *> *)availableUniversalProfiles;

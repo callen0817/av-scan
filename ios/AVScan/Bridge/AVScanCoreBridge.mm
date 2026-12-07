@@ -120,8 +120,10 @@ struct IosExtraLidarConfig {
     bool enabled{false};
     std::string sensor_ip{"192.168.1.201"};
     uint16_t msop_port{6700};
-    uint16_t difop_port{7889};
+    uint16_t difop_port{7789};
     uint16_t imu_port{6689};
+    std::string transport{"Ethernet"};     // "Ethernet" or "USB"
+    std::string model{"Auto"};             // "Auto", "RoboSense Airy", "Livox Mid-360", "Ouster OS0/OS1", "Hesai XT/JT", "Generic LiDAR"
     bool auto_calibrate_extrinsic{true};
 };
 
@@ -181,6 +183,10 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
     NSMutableSet<NSString *> *_enabledImuIds;
     NSString *_activeUniversalProfileId;
     NSString *_activeUniversalProfileName;
+    NSString *_activeHostPlatformId;
+    NSString *_activeHostPlatformName;
+    NSString *_lidar1Transport;
+    NSString *_lidar1Model;
     std::vector<avscan::backend::SurveyControlPoint> _controlPoints;
     std::unordered_map<std::string, avscan::core::RgbFrame> _extraCameraLatest;
 
@@ -306,17 +312,23 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
             def2.enabled = false;
             def2.sensor_ip = "192.168.1.201";
             def2.msop_port = 6700;
-            def2.difop_port = 7889;
+            def2.difop_port = 7789;
             def2.imu_port = 6689;
+            def2.transport = "Ethernet";
+            def2.model = "Auto";
             def2.auto_calibrate_extrinsic = true;
             _extraLidarConfigs.push_back(def2);
         }
+        _lidar1Transport = @"Ethernet";
+        _lidar1Model = @"Auto";
+        _activeHostPlatformId = @"ios_host";
+        _activeHostPlatformName = @"iOS / iPadOS (This Device)";
         _enabledCameraSet = [NSMutableOrderedSet orderedSetWithObject:@"Built-in Rear"];
         _enabledImuIds = [NSMutableSet setWithObjects:@"airy_1_imu", @"lidar_2_imu", @"ios_coremotion_imu", nil];
         {
             IosGnssRtkSourceConfig iosGps;
             iosGps.id = "ios_gps";
-            iosGps.display_name = "Built-in iOS GPS / Compass";
+            iosGps.display_name = "Internal GPS / Compass";
             iosGps.enabled = true;
             iosGps.is_built_in = true;
             iosGps.udp_port = 0;
@@ -1509,7 +1521,7 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
         return [NSString stringWithFormat:@"%s (PROMOTED PRIMARY)", _promotedPrimaryLidarId.c_str()];
     }
     if (_lidarEnabled) {
-        return [NSString stringWithFormat:@"Primary Airy (%s:%u)", _netConfig.sensor_ip.c_str(), _netConfig.msop_port];
+        return [NSString stringWithFormat:@"LiDAR 1 (%s:%u)", _netConfig.sensor_ip.c_str(), _netConfig.msop_port];
     }
     for (const auto &c : _extraLidarConfigs) {
         if (c.enabled) {
@@ -1564,39 +1576,47 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
     const auto pkt = [self currentPacketStats];
     {
         std::lock_guard<std::mutex> slk(_secLidarMutex);
-        BOOL airy1En = _imuEnabled && [_enabledImuIds containsObject:@"airy_1_imu"];
-        [arr addObject:@{
-            @"id": @"airy_1_imu",
-            @"name": @"Primary Airy 200Hz IMU",
-            @"subtitle": (pkt.imu_packets_valid > 0)
-                ? [NSString stringWithFormat:@"LIVE (%llu pkts · port %u)", (unsigned long long)pkt.imu_packets_valid, _netConfig.imu_port]
-                : [NSString stringWithFormat:@"Ethernet Airy #1 (port %u)", _netConfig.imu_port],
-            @"enabled": @(airy1En)
-        }];
-        for (const auto &c : _extraLidarConfigs) {
-            NSString *imuKey = [NSString stringWithUTF8String:(c.id + "_imu").c_str()];
-            BOOL en = _imuEnabled && [_enabledImuIds containsObject:imuKey];
-            auto rtIt = _extraLidarRuntime.find(c.id);
-            uint64_t cnt = (rtIt != _extraLidarRuntime.end()) ? rtIt->second.imu_count : 0;
-            [arr addObject:@{
-                @"id": imuKey,
-                @"name": [NSString stringWithFormat:@"%s 200Hz IMU", c.id.c_str()],
-                @"subtitle": (cnt > 0)
-                    ? [NSString stringWithFormat:@"LIVE (%llu pkts · ports %u/6688)", (unsigned long long)cnt, c.imu_port]
-                    : [NSString stringWithFormat:@"Ethernet %s (%s · ports %u/6688)", c.id.c_str(), c.sensor_ip.c_str(), c.imu_port],
-                @"enabled": @(en)
-            }];
-        }
         BOOL iosEn = _imuEnabled && [_enabledImuIds containsObject:@"ios_coremotion_imu"];
         const uint64_t hostCnt = _hostImuSampleCount.load();
         [arr addObject:@{
             @"id": @"ios_coremotion_imu",
-            @"name": @"iOS CoreMotion 100Hz IMU (Built-in)",
+            @"name": @"Internal IMU (100Hz)",
             @"subtitle": _motionManager.isDeviceMotionAvailable
-                ? [NSString stringWithFormat:@"Built-in Free (%llu samples)", (unsigned long long)hostCnt]
+                ? [NSString stringWithFormat:@"Internal Device IMU (%llu samples)", (unsigned long long)hostCnt]
                 : @"Unavailable on device",
-            @"enabled": @(iosEn)
+            @"enabled": @(iosEn),
+            @"editablePort": @(NO),
+            @"imuPort": @(0)
         }];
+        BOOL lid1En = _imuEnabled && [_enabledImuIds containsObject:@"airy_1_imu"];
+        [arr addObject:@{
+            @"id": @"airy_1_imu",
+            @"name": @"LiDAR 1 IMU (200Hz)",
+            @"subtitle": (pkt.imu_packets_valid > 0)
+                ? [NSString stringWithFormat:@"LIVE (%llu pkts · UDP :%u) · Tap to edit port", (unsigned long long)pkt.imu_packets_valid, _netConfig.imu_port]
+                : [NSString stringWithFormat:@"Ethernet LiDAR 1 (UDP :%u) · Tap to edit port", _netConfig.imu_port],
+            @"enabled": @(lid1En),
+            @"editablePort": @(YES),
+            @"imuPort": @(_netConfig.imu_port)
+        }];
+        for (size_t i = 0; i < _extraLidarConfigs.size(); ++i) {
+            const auto &c = _extraLidarConfigs[i];
+            NSString *imuKey = [NSString stringWithUTF8String:(c.id + "_imu").c_str()];
+            BOOL en = _imuEnabled && [_enabledImuIds containsObject:imuKey];
+            auto rtIt = _extraLidarRuntime.find(c.id);
+            uint64_t cnt = (rtIt != _extraLidarRuntime.end()) ? rtIt->second.imu_count : 0;
+            NSString *dispNum = [NSString stringWithFormat:@"LiDAR %zu IMU (200Hz)", i + 2];
+            [arr addObject:@{
+                @"id": imuKey,
+                @"name": dispNum,
+                @"subtitle": (cnt > 0)
+                    ? [NSString stringWithFormat:@"LIVE (%llu pkts · UDP :%u / :%u) · Tap to edit port", (unsigned long long)cnt, c.imu_port, _netConfig.imu_port]
+                    : [NSString stringWithFormat:@"%s (%s · UDP :%u / :%u) · Tap to edit port", c.transport.c_str(), c.sensor_ip.c_str(), c.imu_port, _netConfig.imu_port],
+                @"enabled": @(en),
+                @"editablePort": @(YES),
+                @"imuPort": @(c.imu_port)
+            }];
+        }
     }
     // Also surface standalone Ethernet Inertial Sense IMUs (uINS-3 / IMX-5) with online gyro-alignment lock status
     decltype(_agnosticEngine.getExternalImuStatuses()) extAlign;
@@ -1634,10 +1654,74 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
             @"id": [NSString stringWithUTF8String:imuKey.c_str()],
             @"name": [NSString stringWithFormat:@"%s IMU (Fine-Tune)", c.display_name.c_str()],
             @"subtitle": sub,
-            @"enabled": @((c.enabled && c.use_for_imu) ? YES : NO)
+            @"enabled": @((c.enabled && c.use_for_imu) ? YES : NO),
+            @"editablePort": @(YES),
+            @"imuPort": @(c.udp_port)
         }];
     }
     return arr;
+}
+
+- (void)updateImuPortForId:(NSString *)imuId port:(uint16_t)port {
+    if (imuId.length == 0 || port == 0) return;
+    if ([imuId isEqualToString:@"airy_1_imu"] || [imuId isEqualToString:@"lidar_1_imu"]) {
+        avscan::sensors::AiryNetworkConfig cfg = _netConfig;
+        cfg.imu_port = port;
+        [self updateNetworkConfig:cfg];
+        return;
+    }
+    bool updatedExtra = false;
+    {
+        std::lock_guard<std::mutex> slk(_secLidarMutex);
+        for (auto &c : _extraLidarConfigs) {
+            NSString *expected = [NSString stringWithUTF8String:(c.id + "_imu").c_str()];
+            if ([imuId isEqualToString:expected]) {
+                c.imu_port = port;
+                updatedExtra = true;
+                break;
+            }
+        }
+    }
+    if (updatedExtra) {
+        [self syncExtraLidarReceiversForScanning:_isScanning];
+        return;
+    }
+    bool updatedExt = false;
+    {
+        std::lock_guard<std::mutex> glk(_gnssConfigMutex);
+        for (auto &c : _gnssSourceConfigs) {
+            if (c.is_built_in) continue;
+            NSString *k = [NSString stringWithUTF8String:(c.id + "_imu").c_str()];
+            if ([imuId isEqualToString:k]) {
+                c.udp_port = port;
+                updatedExt = true;
+                break;
+            }
+        }
+    }
+    if (updatedExt) {
+        [self syncNetworkGnssReceivers];
+    }
+}
+
+- (void)addStandaloneImuSource {
+    {
+        std::lock_guard<std::mutex> glk(_gnssConfigMutex);
+        size_t n = _gnssSourceConfigs.size() + 1;
+        IosGnssRtkSourceConfig cfg;
+        cfg.id = "ext_imu_" + std::to_string(n);
+        cfg.display_name = "External IMU #" + std::to_string(n);
+        cfg.enabled = true;
+        cfg.is_built_in = false;
+        cfg.udp_port = static_cast<uint16_t>(7789 + n);
+        cfg.parent_rig_id = "primary";
+        cfg.use_for_imu = true;
+        cfg.use_for_rtk = false;
+        _gnssSourceConfigs.push_back(std::move(cfg));
+    }
+    _imuEnabled = YES;
+    _gnssRtkEnabled = YES;
+    [self syncNetworkGnssReceivers];
 }
 
 - (void)setImuSourceId:(NSString *)imuId enabled:(BOOL)enabled {
@@ -1845,25 +1929,122 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
                     msopPort:(uint16_t)msopPort
                    difopPort:(uint16_t)difopPort
                      imuPort:(uint16_t)imuPort {
+    [self updatePrimaryLidarIp:ip msopPort:msopPort difopPort:difopPort imuPort:imuPort transport:nil model:nil];
+}
+
+- (void)updatePrimaryLidarIp:(NSString *)ip
+                    msopPort:(uint16_t)msopPort
+                   difopPort:(uint16_t)difopPort
+                     imuPort:(uint16_t)imuPort
+                   transport:(NSString *)transport
+                       model:(NSString *)model {
     avscan::sensors::AiryNetworkConfig cfg = _netConfig;
     if (ip.length > 0) cfg.sensor_ip = ip.UTF8String;
     if (msopPort > 0) cfg.msop_port = msopPort;
     if (difopPort > 0) cfg.difop_port = difopPort;
     if (imuPort > 0) cfg.imu_port = imuPort;
+    if (transport.length > 0) _lidar1Transport = [transport copy];
+    if (model.length > 0) {
+        _lidar1Model = [model copy];
+        if ([model isEqualToString:@"Livox Mid-360"]) {
+            [self configureSensorRig:avscan::sensors::GenericSensorRigConfig::presetLivoxMid360()];
+        } else if ([model isEqualToString:@"Ouster OS0/OS1"]) {
+            [self configureSensorRig:avscan::sensors::GenericSensorRigConfig::presetOusterOs0()];
+        } else if ([model isEqualToString:@"RoboSense Airy"] || [model isEqualToString:@"Auto"]) {
+            [self configureSensorRig:avscan::sensors::GenericSensorRigConfig::fromAiryFactoryCalibration(_factoryCalib)];
+        }
+    }
     [self updateNetworkConfig:cfg];
+}
+
+- (NSDictionary<NSString *, id> *)lidar1ConfigWithStatus {
+    const auto pkt = _udpReceiver ? _udpReceiver->getPacketStats() : avscan::sensors::AiryPacketStats{};
+    const BOOL hasLive = (pkt.msop_packets_valid > 0 || pkt.difop_packets_valid > 0);
+    NSString *detectedModel = _lidar1Model ?: @"Auto";
+    if ([detectedModel isEqualToString:@"Auto"] && hasLive) {
+        detectedModel = @"RoboSense Airy (Auto-Detected)";
+    }
+    return @{
+        @"id": @"lidar_1",
+        @"displayName": @"LiDAR 1",
+        @"enabled": @(_lidarEnabled),
+        @"ip": [NSString stringWithUTF8String:_netConfig.sensor_ip.c_str()],
+        @"msopPort": @(_netConfig.msop_port),
+        @"difopPort": @(_netConfig.difop_port),
+        @"imuPort": @(_netConfig.imu_port),
+        @"transport": _lidar1Transport ?: @"Ethernet",
+        @"model": _lidar1Model ?: @"Auto",
+        @"detectedModel": detectedModel,
+        @"packets": @(pkt.msop_packets_valid),
+        @"difopPackets": @(pkt.difop_packets_valid),
+        @"imuPackets": @(pkt.imu_packets_valid)
+    };
+}
+
+- (NSString *)autoDetectLidarSlot:(NSString *)lidarId transport:(NSString *)transport {
+    const BOOL isUsb = (transport && [transport caseInsensitiveCompare:@"USB"] == NSOrderedSame);
+    if (isUsb) {
+        NSArray<NSString *> *usbCams = [self connectedExternalUsbCameras];
+        if (usbCams.count > 0) {
+            return [NSString stringWithFormat:@"USB devices detected: %@. (Note: Ethernet LiDARs require Transport=Ethernet; USB cameras/depth sensors appear under Cameras.)",
+                    [usbCams componentsJoinedByString:@", "]];
+        }
+        return @"No USB LiDAR detected on iOS/iPadOS. Connect via USB-C Ethernet adapter (192.168.1.x) or enter manual IP/Ports below.";
+    }
+    [self syncExtraLidarReceiversForScanning:_isScanning];
+    NSArray<NSString *> *discIps = [self discoveredLidarIps];
+    const auto rep = [self runAiryDiagnostics];
+    if (discIps.count > 0) {
+        NSString *pickedIp = discIps.firstObject;
+        if ([lidarId isEqualToString:@"lidar_1"]) {
+            [self updatePrimaryLidarIp:pickedIp msopPort:_netConfig.msop_port difopPort:_netConfig.difop_port imuPort:_netConfig.imu_port transport:@"Ethernet" model:@"RoboSense Airy"];
+        } else {
+            NSString *altIp = (discIps.count > 1) ? discIps[1] : pickedIp;
+            std::lock_guard<std::mutex> slk(_secLidarMutex);
+            for (auto &c : _extraLidarConfigs) {
+                if (c.id == lidarId.UTF8String) {
+                    c.sensor_ip = altIp.UTF8String;
+                    c.transport = "Ethernet";
+                    c.model = "RoboSense Airy";
+                    break;
+                }
+            }
+        }
+        return [NSString stringWithFormat:@"Auto-detected Ethernet LiDAR at %@ (Model: RoboSense Airy · Adapter %@).",
+                [discIps componentsJoinedByString:@", "], rep.adapter_detected ? @"ONLINE" : @"OK"];
+    }
+    if (rep.http_reachable || rep.difop_received) {
+        return [NSString stringWithFormat:@"Detected RoboSense Airy at %s (HTTP %.1f ms, DIFOP %@).",
+                _netConfig.sensor_ip.c_str(), rep.probe_latency_ms, rep.difop_received ? @"ACTIVE" : @"WAITING"];
+    }
+    return @"No Ethernet LiDAR detected automatically on 192.168.1.x. Verify cable/subnet or enter IP & MSOP/DIFOP/IMU ports manually.";
 }
 
 - (NSArray<NSDictionary<NSString *, id> *> *)allCameraDevicesWithState {
     NSArray<NSDictionary<NSString *, id> *> *all = [_cameraManager discoverAllCameras];
     NSDictionary<NSString *, NSNumber *> *fpsMap = [_cameraManager perCameraMeasuredFps];
     NSMutableArray<NSDictionary<NSString *, id> *> *out = [NSMutableArray arrayWithCapacity:all.count];
+    NSUInteger internalIdx = 0;
     for (NSDictionary *d in all) {
         NSString *nm = d[@"name"] ?: @"Camera";
+        BOOL isExt = [d[@"isExternal"] boolValue];
         BOOL en = [_enabledCameraSet containsObject:nm];
         double fps = [fpsMap[nm] doubleValue];
+        NSString *disp = nm;
+        if (!isExt) {
+            internalIdx++;
+            if ([nm localizedCaseInsensitiveContainsString:@"Rear"]) {
+                disp = @"Internal Camera (Rear)";
+            } else if ([nm localizedCaseInsensitiveContainsString:@"Front"]) {
+                disp = @"Internal Camera (Front)";
+            } else {
+                disp = [NSString stringWithFormat:@"Internal Camera %lu", (unsigned long)internalIdx];
+            }
+        }
         [out addObject:@{
             @"name": nm,
-            @"isExternal": d[@"isExternal"] ?: @(NO),
+            @"displayName": disp,
+            @"isExternal": @(isExt),
             @"enabled": @(en),
             @"fps": @(fps)
         }];
@@ -1928,11 +2109,14 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
         BOOL promoted = (!_promotedPrimaryLidarId.empty() && _promotedPrimaryLidarId == c.id) ? YES : NO;
         [arr addObject:@{
             @"id": [NSString stringWithUTF8String:c.id.c_str()],
+            @"displayName": [NSString stringWithFormat:@"LiDAR %zu", (&c - _extraLidarConfigs.data()) + 2],
             @"enabled": @(c.enabled),
             @"ip": [NSString stringWithUTF8String:c.sensor_ip.c_str()],
             @"msopPort": @(c.msop_port),
             @"difopPort": @(c.difop_port),
             @"imuPort": @(c.imu_port),
+            @"transport": [NSString stringWithUTF8String:c.transport.c_str()],
+            @"model": [NSString stringWithUTF8String:c.model.c_str()],
             @"autoCalib": @(c.auto_calibrate_extrinsic),
             @"frames": @(frms),
             @"locked": @(locked),
@@ -1951,9 +2135,11 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
         cfg.id = "lidar_" + std::to_string(idx);
         cfg.enabled = true;
         cfg.sensor_ip = "192.168.1." + std::to_string(199 + idx);
-        cfg.msop_port = static_cast<uint16_t>(6698 + idx);  // 6700, 6701, ... (no collision with 6699!)
-        cfg.difop_port = static_cast<uint16_t>(7887 + idx); // 7889, 7890, ...
-        cfg.imu_port = static_cast<uint16_t>(6687 + idx);
+        cfg.msop_port = static_cast<uint16_t>(6698 + idx);  // 6700, 6701, ...
+        cfg.difop_port = static_cast<uint16_t>(7787 + idx); // 7789, 7790, ... (matches +1 from 7788!)
+        cfg.imu_port = static_cast<uint16_t>(6687 + idx);   // 6689, 6690, ...
+        cfg.transport = "Ethernet";
+        cfg.model = "Auto";
         cfg.auto_calibrate_extrinsic = true;
         _extraLidarConfigs.push_back(cfg);
         if (_imuEnabled) {
@@ -1970,7 +2156,7 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
                        msopPort:(uint16_t)msopPort
                       difopPort:(uint16_t)difopPort
                       autoCalib:(BOOL)autoCalib {
-    [self updateExtraLidarAtIndex:index enabled:enabled ip:ip msopPort:msopPort difopPort:difopPort imuPort:0 autoCalib:autoCalib];
+    [self updateExtraLidarAtIndex:index enabled:enabled ip:ip msopPort:msopPort difopPort:difopPort imuPort:0 transport:nil model:nil autoCalib:autoCalib];
 }
 
 - (void)updateExtraLidarAtIndex:(NSUInteger)index
@@ -1979,6 +2165,18 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
                        msopPort:(uint16_t)msopPort
                       difopPort:(uint16_t)difopPort
                         imuPort:(uint16_t)imuPort
+                      autoCalib:(BOOL)autoCalib {
+    [self updateExtraLidarAtIndex:index enabled:enabled ip:ip msopPort:msopPort difopPort:difopPort imuPort:imuPort transport:nil model:nil autoCalib:autoCalib];
+}
+
+- (void)updateExtraLidarAtIndex:(NSUInteger)index
+                        enabled:(BOOL)enabled
+                             ip:(NSString *)ip
+                       msopPort:(uint16_t)msopPort
+                      difopPort:(uint16_t)difopPort
+                        imuPort:(uint16_t)imuPort
+                      transport:(NSString *)transport
+                          model:(NSString *)model
                       autoCalib:(BOOL)autoCalib {
     {
         std::lock_guard<std::mutex> slk(_secLidarMutex);
@@ -1989,6 +2187,8 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
         if (msopPort > 0) c.msop_port = msopPort;
         if (difopPort > 0) c.difop_port = difopPort;
         if (imuPort > 0) c.imu_port = imuPort;
+        if (transport.length > 0) c.transport = transport.UTF8String;
+        if (model.length > 0) c.model = model.UTF8String;
         c.auto_calibrate_extrinsic = autoCalib ? true : false;
         if (!c.enabled && _promotedPrimaryLidarId == c.id) {
             _promotedPrimaryLidarId.clear();
@@ -2022,6 +2222,147 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
 
 - (void)refreshDetectedHardware {
     [self syncExtraLidarReceiversForScanning:_isScanning];
+    [self syncNetworkGnssReceivers];
+}
+
+- (NSString *)multiSensorDiagnosticsReport {
+    auto rep = [self runAiryDiagnostics];
+    auto pkt = [self currentPacketStats];
+    auto sync = [self currentSyncDiagnostics];
+    NSMutableString *log = [NSMutableString string];
+    [log appendString:@"=== [AV SCAN — MULTI-SENSOR NETWORK & BUS DIAGNOSTICS] ===\n"];
+    [log appendFormat:@"Host Device:      %@\n", [self activeHostPlatformName]];
+    [log appendFormat:@"Ethernet Adapter: %@  (Host %s)\n",
+        rep.adapter_detected ? @"ONLINE" : @"OFFLINE / NOT DETECTED",
+        _netConfig.host_expected_ip.c_str()];
+    NSArray<NSString *> *ips = [self discoveredLidarIps];
+    [log appendFormat:@"Discovered IPs:   %@\n\n", ips.count > 0 ? [ips componentsJoinedByString:@", "] : @"None yet"];
+
+    [log appendFormat:@"[LiDAR 1] %@ | %@ (%@) | %s · MSOP %u / DIFOP %u / IMU %u\n",
+        _lidarEnabled ? @"ON" : @"OFF", _lidar1Transport ?: @"Ethernet", _lidar1Model ?: @"Auto",
+        _netConfig.sensor_ip.c_str(), _netConfig.msop_port, _netConfig.difop_port, _netConfig.imu_port];
+    [log appendFormat:@"  MSOP=%llu  DIFOP=%llu  IMU=%llu  SeqGaps=%llu\n",
+        (unsigned long long)pkt.msop_packets_valid, (unsigned long long)pkt.difop_packets_valid,
+        (unsigned long long)pkt.imu_packets_valid, (unsigned long long)pkt.msop_sequence_gaps];
+
+    for (NSDictionary *ex in [self extraLidarConfigsWithStatus]) {
+        [log appendFormat:@"[%@] %@ | %@ (%@) | %@ · MSOP %u / DIFOP %u / IMU %u | Frames=%llu%@\n",
+            ex[@"displayName"], [ex[@"enabled"] boolValue] ? @"ON" : @"OFF",
+            ex[@"transport"], ex[@"model"], ex[@"ip"],
+            [ex[@"msopPort"] unsignedShortValue], [ex[@"difopPort"] unsignedShortValue], [ex[@"imuPort"] unsignedShortValue],
+            [ex[@"frames"] unsignedLongLongValue],
+            [ex[@"promoted"] boolValue] ? @" (ACTIVE PRIMARY)" : ([ex[@"locked"] boolValue] ? @" (SYNCED)" : @"")];
+    }
+    [log appendFormat:@"\nCameras:    %@\n", [self cameraStatusSummary]];
+    [log appendFormat:@"IMUs:       %@\n", [self imuStatusSummary]];
+    [log appendFormat:@"GPS / RTK:  %@\n", [self gpsStatusSummary]];
+    [log appendFormat:@"Depth:      %@\n", [self depthStatusSummary]];
+    [log appendFormat:@"Sync:       LiDAR=%llu  IMU=%llu  Cam Offset: %.2f ms\n",
+        (unsigned long long)sync.lidar_frames_received,
+        (unsigned long long)sync.imu_samples_received,
+        sync.calibrated_cam_offset_sec * 1000.0];
+    return log;
+}
+
+#pragma mark - Host Device Running SLAM (Auto-Populates Default Internal Sensors)
+
+- (NSArray<NSDictionary<NSString *, id> *> *)availableHostPlatforms {
+    return @[
+        @{@"id": @"ios_host",     @"name": @"iOS / iPadOS (This Device)",      @"subtitle": @"Enables Internal Rear Camera, Internal IMU, Internal Depth & Internal GPS"},
+        @{@"id": @"scanar_m",     @"name": @"AV ScanAR M (iOS + Mounted LiDAR)", @"subtitle": @"Enables LiDAR 1 + Internal Rear Camera + IMUs + GPS/RTK"},
+        @{@"id": @"scanar_v4",    @"name": @"AV ScanAR (External Rig + 336L)",  @"subtitle": @"Enables LiDAR 1 + USB-C 336L Camera + IMUs + GPS/RTK"},
+        @{@"id": @"windows_host", @"name": @"Windows PC",                      @"subtitle": @"Default: Internal Camera 1 (add LiDAR / Depth / RTK in Sensors)"},
+        @{@"id": @"linux_host",   @"name": @"Linux / Jetson",                  @"subtitle": @"Default: Internal Camera 1 (add LiDAR / Depth / RTK in Sensors)"},
+        @{@"id": @"android_host", @"name": @"Android Mobile",                  @"subtitle": @"Default: Internal Camera (Rear), Internal IMU, Internal GPS"}
+    ];
+}
+
+- (NSString *)activeHostPlatformId {
+    return _activeHostPlatformId ?: @"ios_host";
+}
+
+- (NSString *)activeHostPlatformName {
+    return _activeHostPlatformName ?: @"iOS / iPadOS (This Device)";
+}
+
+- (void)setHostPlatformWithId:(NSString *)platformId {
+    if (platformId.length == 0) return;
+    _activeHostPlatformId = [platformId copy];
+    for (NSDictionary *p in [self availableHostPlatforms]) {
+        if ([p[@"id"] isEqualToString:platformId]) {
+            _activeHostPlatformName = p[@"name"];
+            break;
+        }
+    }
+
+    // Automatically populate and enable the selected host device's default internal sensors!
+    [_enabledCameraSet removeAllObjects];
+    NSArray<NSDictionary<NSString *, id> *> *allCams = [_cameraManager discoverAllCameras];
+    if ([platformId isEqualToString:@"ios_host"]) {
+        _lidarEnabled = NO;
+        _depthEnabled = YES;
+        _imuEnabled = YES;
+        _gnssRtkEnabled = YES;
+        _primaryGeometryMode = 0; // Auto (Internal Depth > VIO > Mono)
+        [_enabledImuIds addObject:@"ios_coremotion_imu"];
+        for (NSDictionary *c in allCams) {
+            if (![c[@"isExternal"] boolValue] && [c[@"name"] isEqualToString:@"Built-in Rear"]) {
+                [_enabledCameraSet addObject:c[@"name"]];
+                break;
+            }
+        }
+        if (_enabledCameraSet.count == 0 && allCams.count > 0) {
+            [_enabledCameraSet addObject:allCams.firstObject[@"name"]];
+        }
+        _primaryCameraEnabled = (_enabledCameraSet.count > 0);
+        [self setGnssRtkSourceId:@"ios_gps" enabled:YES];
+    } else if ([platformId isEqualToString:@"scanar_m"]) {
+        _lidarEnabled = YES;
+        _depthEnabled = NO;
+        _imuEnabled = YES;
+        _gnssRtkEnabled = YES;
+        _primaryGeometryMode = 0;
+        [_enabledImuIds addObject:@"airy_1_imu"];
+        [_enabledCameraSet addObject:@"Built-in Rear"];
+        _primaryCameraEnabled = YES;
+    } else if ([platformId isEqualToString:@"scanar_v4"]) {
+        _lidarEnabled = YES;
+        _depthEnabled = NO;
+        _imuEnabled = YES;
+        _gnssRtkEnabled = YES;
+        _primaryGeometryMode = 0;
+        [_enabledImuIds addObject:@"airy_1_imu"];
+        [self setActiveDeviceProfileWithId:@"scanar_v4_airy_336l"];
+        for (NSDictionary *c in allCams) {
+            if ([c[@"isExternal"] boolValue]) {
+                [_enabledCameraSet addObject:c[@"name"]];
+            }
+        }
+        if (_enabledCameraSet.count == 0) [_enabledCameraSet addObject:@"Built-in Rear"];
+        _primaryCameraEnabled = YES;
+    } else if ([platformId isEqualToString:@"windows_host"] || [platformId isEqualToString:@"linux_host"]) {
+        _lidarEnabled = NO;
+        _depthEnabled = NO;
+        _imuEnabled = NO;
+        _gnssRtkEnabled = NO;
+        _primaryGeometryMode = 0;
+        if (allCams.count > 0) [_enabledCameraSet addObject:allCams.firstObject[@"name"]];
+        _primaryCameraEnabled = (_enabledCameraSet.count > 0);
+    } else if ([platformId isEqualToString:@"android_host"]) {
+        _lidarEnabled = NO;
+        _depthEnabled = NO;
+        _imuEnabled = YES;
+        _gnssRtkEnabled = YES;
+        _primaryGeometryMode = 0;
+        [_enabledImuIds addObject:@"ios_coremotion_imu"];
+        if (allCams.count > 0) [_enabledCameraSet addObject:allCams.firstObject[@"name"]];
+        _primaryCameraEnabled = (_enabledCameraSet.count > 0);
+        [self setGnssRtkSourceId:@"ios_gps" enabled:YES];
+    }
+    _dualFrontRearCameraEnabled = ([_enabledCameraSet containsObject:@"Built-in Rear"] &&
+                                   [_enabledCameraSet containsObject:@"Built-in Front"]);
+    [self syncExtraLidarReceiversForScanning:_isScanning];
+    [self syncNetworkGnssReceivers];
 }
 
 #pragma mark - Universal Sensor Profiles & Control Points / Auto-Merge (Windows/Linux Parity)

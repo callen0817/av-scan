@@ -268,7 +268,7 @@ DesktopSessionController::DesktopSessionController() {
         lid2.enabled = false;
         lid2.sensor_ip = "192.168.1.201";
         lid2.msop_port = 6700;
-        lid2.difop_port = 7889;
+        lid2.difop_port = 7789;
         lid2.imu_port = 6689;
         lid2.auto_calibrate_extrinsic = true;
         extra_lidar_configs_.push_back(lid2);
@@ -1499,7 +1499,7 @@ bool DesktopSessionController::startScanning() {
 
     if (primary_lidar_on || (allow_ext && (any_extra_sharing_primary_port || any_extra_lidar_on))) {
         // Keep primary UDP receiver active when any LiDAR is on so even an extra Airy whose MSOP/DIFOP
-        // moved to 6700/7889 but whose IMU stayed on default port 6688 is automatically demuxed by IP!
+        // moved to 6700/7789 but whose IMU stayed on default port 6688 is automatically demuxed by IP!
         udp_receiver_->setExpectedPrimaryIp(
             primary_lidar_on ? net_config_.sensor_ip : std::string("__PRIMARY_DISABLED__"),
             !primary_lidar_on);
@@ -1541,7 +1541,7 @@ bool DesktopSessionController::startScanning() {
         extra_lidar_receivers_.clear();
 
         auto resolveExtraIdForIp = [this](const std::string& src_ip) -> std::string {
-            // 1. Exact IP match across ANY port (handles Airy #2 with MSOP 6700/DIFOP 7889 + default IMU 6688!)
+            // 1. Exact IP match across ANY port (handles Airy #2 with MSOP 6700/DIFOP 7789 + default IMU 6688!)
             for (const auto& cfg : extra_lidar_configs_) {
                 if (cfg.enabled && !cfg.sensor_ip.empty() && cfg.sensor_ip == src_ip) {
                     return cfg.id;
@@ -2766,6 +2766,100 @@ SmartOptimizeRecommendation DesktopSessionController::applySmartSensorOptimizati
         }
     }
     return computeOptimalSensorRecommendation(preserve_manual_disables);
+}
+
+void DesktopSessionController::setHostPlatform(const std::string& host_id) {
+    active_host_platform_id_ = host_id;
+    refreshCachedSensorLists();
+    auto cams = availableCameraNames();
+    if (host_id == "windows_host" || host_id == "linux_host") {
+        active_host_platform_name_ = (host_id == "windows_host") ? "Windows PC" : "Linux / Jetson";
+        // Default: enable Internal Camera 1 (disable external LiDAR/RTK until user enables them in Sensors!)
+        sensor_toggles_.lidar_mode = SensorSelectionMode::DISABLED_NONE;
+        sensor_toggles_.depth_mode = SensorSelectionMode::DISABLED_NONE;
+        sensor_toggles_.imu_mode = SensorSelectionMode::DISABLED_NONE;
+        sensor_toggles_.gnss_mode = SensorSelectionMode::DISABLED_NONE;
+        sensor_toggles_.primary_geometry = PrimaryGeometrySensorMode::AUTO_BEST;
+        if (!cams.empty()) {
+            setRgbSelection(SensorSelectionMode::ENABLED_SPECIFIC, cams.front());
+        } else {
+            setRgbSelection(SensorSelectionMode::AUTO);
+        }
+    } else if (host_id == "ios_host" || host_id == "android_host") {
+        active_host_platform_name_ = (host_id == "ios_host") ? "iOS / iPadOS" : "Android Mobile";
+        sensor_toggles_.lidar_mode = SensorSelectionMode::DISABLED_NONE;
+        sensor_toggles_.depth_mode = (host_id == "ios_host") ? SensorSelectionMode::AUTO : SensorSelectionMode::DISABLED_NONE;
+        sensor_toggles_.imu_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.gnss_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.rgb_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.primary_geometry = PrimaryGeometrySensorMode::AUTO_BEST;
+    } else if (host_id == "scanar_v4") {
+        active_host_platform_name_ = "AV ScanAR (LiDAR + USB 336L)";
+        setUniversalSensorProfile("scanar_v4_airy_336l");
+        sensor_toggles_.lidar_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.rgb_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.imu_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.gnss_mode = SensorSelectionMode::AUTO;
+    } else if (host_id == "scanar_m") {
+        active_host_platform_name_ = "AV ScanAR M (Mobile + LiDAR)";
+        setUniversalSensorProfile("ios_mounted_airy");
+        sensor_toggles_.lidar_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.rgb_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.imu_mode = SensorSelectionMode::AUTO;
+        sensor_toggles_.gnss_mode = SensorSelectionMode::AUTO;
+    }
+}
+
+void DesktopSessionController::setLidar1Model(const std::string& m) {
+    lidar1_model_ = m;
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (m == "Livox Mid-360") {
+        agnostic_engine_.setSensorRigConfig(sensors::GenericSensorRigConfig::presetLivoxMid360());
+    } else if (m == "Ouster OS0/OS1") {
+        agnostic_engine_.setSensorRigConfig(sensors::GenericSensorRigConfig::presetOusterOs0());
+    } else if (m == "RoboSense Airy" || m == "Auto") {
+        agnostic_engine_.setSensorRigConfig(sensors::GenericSensorRigConfig::fromAiryFactoryCalibration(factory_calib_));
+    }
+}
+
+std::string DesktopSessionController::autoDetectLidarSlot(const std::string& lidar_id, const std::string& transport) {
+    refreshDetectedHardware();
+    if (transport == "USB") {
+        auto hw = detectedHardwareDevices();
+        for (const auto& d : hw) {
+            if (d.matched_registry && (d.registry_entry.capabilities & slam::SENSOR_LIDAR)) {
+                return "Detected USB LiDAR: " + d.registry_entry.display_name;
+            }
+        }
+        return "No USB LiDAR detected. Switch transport to Ethernet or enter manual ports.";
+    }
+    auto disc_ips = udp_receiver_ ? udp_receiver_->discoveredSourceIps() : std::vector<std::string>{};
+    auto diag = runAiryDiagnostics();
+    if (!disc_ips.empty()) {
+        std::string picked = (lidar_id == "lidar_1" || disc_ips.size() == 1) ? disc_ips.front() : disc_ips[1];
+        if (lidar_id == "lidar_1") {
+            auto ncfg = currentNetworkConfig();
+            ncfg.sensor_ip = picked;
+            updateNetworkConfig(ncfg);
+            setLidar1Model("RoboSense Airy");
+        } else {
+            std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+            for (auto& c : extra_lidar_configs_) {
+                if (c.id == lidar_id) {
+                    c.sensor_ip = picked;
+                    c.transport = "Ethernet";
+                    c.model = "RoboSense Airy";
+                    break;
+                }
+            }
+        }
+        return "Auto-detected Ethernet LiDAR at " + picked + " (RoboSense Airy)";
+    }
+    if (diag.http_reachable || diag.difop_received) {
+        return "Detected Ethernet LiDAR at " + net_config_.sensor_ip + " (DIFOP " +
+               std::string(diag.difop_received ? "ACTIVE" : "WAITING") + ")";
+    }
+    return "No Ethernet LiDAR detected automatically. Verify cable/subnet or enter IP & MSOP/DIFOP/IMU ports manually.";
 }
 
 }  // namespace desktop

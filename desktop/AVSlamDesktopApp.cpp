@@ -443,7 +443,7 @@ int main(int argc, char** argv) {
                 std::snprintf(cslam_btn, sizeof(cslam_btn), "Connect (C-SLAM)");
             }
             if (ImGui::Button(cslam_btn)) show_cslam_window = !show_cslam_window;
-            if (ImGui::Button("Airy Net")) {
+            if (ImGui::Button("Diagnostics")) {
                 show_airy_window = !show_airy_window;
                 if (show_airy_window) last_diag = controller.runAiryDiagnostics();
             }
@@ -483,14 +483,34 @@ int main(int argc, char** argv) {
                 if (ImGui::Button(gcp_btn)) show_gcp_window = !show_gcp_window;
             }
 
-            if (ImGui::BeginMenu("Sensor Profile")) {
-                auto uprofiles = avscan::sensors::UniversalRigCatalog::allProfiles();
-                std::string cur_uid = controller.activeUniversalProfileId();
-                for (const auto& up : uprofiles) {
-                    bool sel = (up.profile_id == cur_uid);
-                    if (ImGui::MenuItem(up.display_name.c_str(), nullptr, sel)) {
-                        controller.setUniversalSensorProfile(up.profile_id);
+            if (ImGui::BeginMenu(("Host: " + controller.activeHostPlatformName()).c_str())) {
+                const char* host_ids[]   = { "windows_host", "linux_host", "ios_host", "android_host", "scanar_v4", "scanar_m" };
+                const char* host_names[] = {
+                    "Windows PC (Default: Internal Camera 1)",
+                    "Linux / Jetson (Default: Internal Camera 1)",
+                    "iOS / iPadOS (Internal Cams, IMU, Depth, GPS)",
+                    "Android Mobile (Internal Cam, IMU, GPS)",
+                    "AV ScanAR (LiDAR 1 + USB 336L + IMU + RTK)",
+                    "AV ScanAR M (Mobile + Mounted LiDAR + IMU)"
+                };
+                std::string cur_hid = controller.activeHostPlatformId();
+                for (int hi = 0; hi < 6; ++hi) {
+                    if (ImGui::MenuItem(host_names[hi], nullptr, cur_hid == host_ids[hi])) {
+                        controller.setHostPlatform(host_ids[hi]);
+                        show_multi_rig_window = true;
                     }
+                }
+                ImGui::Separator();
+                if (ImGui::BeginMenu("Universal Sensor Presets")) {
+                    auto uprofiles = avscan::sensors::UniversalRigCatalog::allProfiles();
+                    std::string cur_uid = controller.activeUniversalProfileId();
+                    for (const auto& up : uprofiles) {
+                        bool sel = (up.profile_id == cur_uid);
+                        if (ImGui::MenuItem(up.display_name.c_str(), nullptr, sel)) {
+                            controller.setUniversalSensorProfile(up.profile_id);
+                        }
+                    }
+                    ImGui::EndMenu();
                 }
                 ImGui::EndMenu();
             }
@@ -1047,12 +1067,13 @@ int main(int argc, char** argv) {
             ImGui::End();
         }
 
-        // Airy Diagnostics Window
+        // Multi-Sensor Network & Diagnostics Window (Hardware-Agnostic: LiDAR 1..N, IMUs, Cameras, RTK)
         if (show_airy_window) {
-            ImGui::Begin("Airy Ethernet & Diagnostics", &show_airy_window, ImGuiWindowFlags_AlwaysAutoResize);
-            ImGui::InputText("Airy IP", airy_ip_buf, sizeof(airy_ip_buf));
-            ImGui::InputText("Host IP", host_ip_buf, sizeof(host_ip_buf));
-            if (ImGui::Button("Run Gate 1 & Gate 2 Probe")) {
+            ImGui::Begin("Sensor Network & Diagnostics", &show_airy_window, ImGuiWindowFlags_AlwaysAutoResize);
+            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "Host Device: %s", controller.activeHostPlatformName().c_str());
+            ImGui::InputText("LiDAR 1 IP", airy_ip_buf, sizeof(airy_ip_buf));
+            ImGui::InputText("Host Ethernet IP", host_ip_buf, sizeof(host_ip_buf));
+            if (ImGui::Button("Run Multi-Sensor Network Probe")) {
                 auto cfg = controller.currentNetworkConfig();
                 cfg.sensor_ip = airy_ip_buf;
                 cfg.host_expected_ip = host_ip_buf;
@@ -1065,13 +1086,21 @@ int main(int argc, char** argv) {
                         last_diag.http_reachable ? "OK" : "NO",
                         last_diag.probe_latency_ms,
                         last_diag.difop_received ? "ACTIVE" : "WAITING");
-            ImGui::Text("MAC: %s | FW: %s",
-                        last_diag.device_info.mac_address.c_str(),
-                        last_diag.device_info.mainboard_firmware.c_str());
-            ImGui::Text("MSOP: %llu | DIFOP: %llu | IMU: %llu",
+            auto l1_cfg = controller.currentNetworkConfig();
+            ImGui::Text("[LiDAR 1] %s (%s) %s | MSOP %u / DIFOP %u / IMU %u",
+                        controller.lidar1Transport().c_str(), controller.lidar1Model().c_str(),
+                        l1_cfg.sensor_ip.c_str(), l1_cfg.msop_port, l1_cfg.difop_port, l1_cfg.imu_port);
+            ImGui::Text("  MSOP: %llu | DIFOP: %llu | IMU: %llu",
                         static_cast<unsigned long long>(pkt.msop_packets_valid),
                         static_cast<unsigned long long>(pkt.difop_packets_valid),
                         static_cast<unsigned long long>(pkt.imu_packets_valid));
+            for (const auto& ex : controller.extraLidarConfigs()) {
+                ImGui::Text("[%s] %s | %s (%s) %s | MSOP %u / DIFOP %u / IMU %u | Frms: %llu",
+                            ex.id.c_str(), ex.enabled ? "ON" : "OFF",
+                            ex.transport.c_str(), ex.model.c_str(), ex.sensor_ip.c_str(),
+                            ex.msop_port, ex.difop_port, ex.imu_port,
+                            static_cast<unsigned long long>(controller.extraLidarFrameCount(ex.id)));
+            }
             ImGui::End();
         }
 
@@ -1241,36 +1270,51 @@ int main(int argc, char** argv) {
                 ImGui::TextDisabled("%s", rec.summary.c_str());
             }
             ImGui::Separator();
-            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "LIDAR ARRAY (Enable None, #1 Alone, #2 Alone, or Multi-LiDAR!)");
+            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "LIDAR ARRAY (LiDAR 1, 2, ... · Auto-Detect or Manual Ethernet/USB Ports)");
             ImGui::TextDisabled("Active SLAM Driver: %s", controller.activePrimaryLidarLabel().c_str());
             {
                 auto tog_l = controller.sensorToggles();
                 bool prim_en = (tog_l.lidar_mode != avscan::desktop::SensorSelectionMode::DISABLED_NONE);
                 auto pcfg = controller.currentNetworkConfig();
                 bool pch = false;
-                if (ImGui::Checkbox("lidar_1 (Primary)", &prim_en)) {
+                if (ImGui::Checkbox("LiDAR 1", &prim_en)) {
                     controller.setLidarSelection(prim_en
                         ? avscan::desktop::SensorSelectionMode::AUTO
                         : avscan::desktop::SensorSelectionMode::DISABLED_NONE);
                 }
                 ImGui::SameLine();
+                const char* tr_items[2] = { "Ethernet", "USB" };
+                int tr1 = (controller.lidar1Transport() == "USB") ? 1 : 0;
+                ImGui::SetNextItemWidth(78);
+                if (ImGui::Combo("##tr1", &tr1, tr_items, 2)) controller.setLidar1Transport(tr_items[tr1]);
+                ImGui::SameLine();
+                const char* mdl_items[6] = { "Auto", "RoboSense Airy", "Livox Mid-360", "Ouster OS0/OS1", "Hesai XT/JT", "Generic LiDAR" };
+                int m1 = 0;
+                for (int k = 0; k < 6; ++k) if (controller.lidar1Model() == mdl_items[k]) m1 = k;
+                ImGui::SetNextItemWidth(115);
+                if (ImGui::Combo("##mdl1", &m1, mdl_items, 6)) controller.setLidar1Model(mdl_items[m1]);
+                ImGui::SameLine();
+                if (ImGui::Button("Auto-Detect##l1")) {
+                    optimize_status = controller.autoDetectLidarSlot("lidar_1", controller.lidar1Transport());
+                }
+                ImGui::SameLine();
                 char pip[32]{};
                 std::strncpy(pip, pcfg.sensor_ip.c_str(), sizeof(pip) - 1);
-                ImGui::SetNextItemWidth(115);
+                ImGui::SetNextItemWidth(108);
                 if (ImGui::InputText("IP##prim", pip, sizeof(pip))) { pcfg.sensor_ip = pip; pch = true; }
                 ImGui::SameLine();
                 int pmp = pcfg.msop_port, pdp = pcfg.difop_port, pim = pcfg.imu_port;
-                ImGui::SetNextItemWidth(62);
+                ImGui::SetNextItemWidth(58);
                 if (ImGui::InputInt("MSOP##prim", &pmp, 0)) { pcfg.msop_port = static_cast<uint16_t>(std::clamp(pmp, 1, 65535)); pch = true; }
                 ImGui::SameLine();
-                ImGui::SetNextItemWidth(62);
+                ImGui::SetNextItemWidth(58);
                 if (ImGui::InputInt("DIFOP##prim", &pdp, 0)) { pcfg.difop_port = static_cast<uint16_t>(std::clamp(pdp, 1, 65535)); pch = true; }
                 ImGui::SameLine();
-                ImGui::SetNextItemWidth(62);
+                ImGui::SetNextItemWidth(58);
                 if (ImGui::InputInt("IMU##prim", &pim, 0)) { pcfg.imu_port = static_cast<uint16_t>(std::clamp(pim, 1, 65535)); pch = true; }
                 if (pch) controller.updateNetworkConfig(pcfg);
             }
-            if (ImGui::Button("+ Add Secondary LiDAR")) {
+            if (ImGui::Button("+ Add LiDAR")) {
                 controller.addExtraLidarConfig();
             }
             ImGui::SameLine();
@@ -1283,31 +1327,49 @@ int main(int argc, char** argv) {
                 auto cfg = lids[i];
                 bool ch = false;
                 ImGui::PushID(static_cast<int>(100 + i));
-                if (ImGui::Checkbox(cfg.id.c_str(), &cfg.enabled)) ch = true;
+                char ltitle[32];
+                std::snprintf(ltitle, sizeof(ltitle), "LiDAR %zu", i + 2);
+                if (ImGui::Checkbox(ltitle, &cfg.enabled)) ch = true;
                 ImGui::SameLine();
-                if (ImGui::Checkbox("Auto-Align (GICP)", &cfg.auto_calibrate_extrinsic)) ch = true;
+                const char* tr_items[2] = { "Ethernet", "USB" };
+                int tr_i = (cfg.transport == "USB") ? 1 : 0;
+                ImGui::SetNextItemWidth(78);
+                if (ImGui::Combo("##tr", &tr_i, tr_items, 2)) { cfg.transport = tr_items[tr_i]; ch = true; }
                 ImGui::SameLine();
-                auto cit = lid_calibs.find(cfg.id);
-                if (cit != lid_calibs.end() && cit->second.locked) {
-                    ImGui::TextColored(ImVec4(0.29f, 0.87f, 0.50f, 1.0f), "LOCKED (RMSE %.1f mm)", cit->second.rmse_m * 1000.0);
-                    ImGui::SameLine();
-                    if (ImGui::Button("Re-Align")) controller.resetLidarAutoCalibration(cfg.id);
-                } else if (cfg.auto_calibrate_extrinsic) {
-                    ImGui::TextDisabled("Auto-aligns on overlap...");
+                const char* mdl_items[6] = { "Auto", "RoboSense Airy", "Livox Mid-360", "Ouster OS0/OS1", "Hesai XT/JT", "Generic LiDAR" };
+                int mdl_i = 0;
+                for (int k = 0; k < 6; ++k) if (cfg.model == mdl_items[k]) mdl_i = k;
+                ImGui::SetNextItemWidth(115);
+                if (ImGui::Combo("##mdl", &mdl_i, mdl_items, 6)) { cfg.model = mdl_items[mdl_i]; ch = true; }
+                ImGui::SameLine();
+                if (ImGui::Button("Auto-Detect")) {
+                    optimize_status = controller.autoDetectLidarSlot(cfg.id, cfg.transport);
                 }
                 ImGui::SameLine();
                 char ip_b[32]{};
                 std::strncpy(ip_b, cfg.sensor_ip.c_str(), sizeof(ip_b) - 1);
-                ImGui::SetNextItemWidth(115);
+                ImGui::SetNextItemWidth(108);
                 if (ImGui::InputText("IP", ip_b, sizeof(ip_b))) { cfg.sensor_ip = ip_b; ch = true; }
                 ImGui::SameLine();
-                int mp = cfg.msop_port, dp = cfg.difop_port;
-                ImGui::SetNextItemWidth(65);
+                int mp = cfg.msop_port, dp = cfg.difop_port, imup = cfg.imu_port;
+                ImGui::SetNextItemWidth(58);
                 if (ImGui::InputInt("MSOP", &mp, 0)) { cfg.msop_port = static_cast<uint16_t>(std::clamp(mp, 1, 65535)); ch = true; }
                 ImGui::SameLine();
-                ImGui::SetNextItemWidth(65);
+                ImGui::SetNextItemWidth(58);
                 if (ImGui::InputInt("DIFOP", &dp, 0)) { cfg.difop_port = static_cast<uint16_t>(std::clamp(dp, 1, 65535)); ch = true; }
                 ImGui::SameLine();
+                ImGui::SetNextItemWidth(58);
+                if (ImGui::InputInt("IMU", &imup, 0)) { cfg.imu_port = static_cast<uint16_t>(std::clamp(imup, 1, 65535)); ch = true; }
+                ImGui::SameLine();
+                if (ImGui::Checkbox("Auto-Align", &cfg.auto_calibrate_extrinsic)) ch = true;
+                ImGui::SameLine();
+                auto cit = lid_calibs.find(cfg.id);
+                if (cit != lid_calibs.end() && cit->second.locked) {
+                    ImGui::TextColored(ImVec4(0.29f, 0.87f, 0.50f, 1.0f), "LOCKED (%.1fmm)", cit->second.rmse_m * 1000.0);
+                    ImGui::SameLine();
+                    if (ImGui::Button("Re-Align")) controller.resetLidarAutoCalibration(cfg.id);
+                    ImGui::SameLine();
+                }
                 if (ImGui::Button("Remove")) { controller.removeExtraLidarConfig(i); ImGui::PopID(); break; }
 
                 double tr[3] = {cfg.tx, cfg.ty, cfg.tz};

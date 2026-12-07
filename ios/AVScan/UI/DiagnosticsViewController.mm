@@ -16,7 +16,7 @@
     self = [super init];
     if (self) {
         _bridge = bridge;
-        self.title = @"Airy Ethernet & Diagnostics";
+        self.title = @"Sensor Network & Diagnostics";
     }
     return self;
 }
@@ -43,18 +43,18 @@
         [stack.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16.0]
     ]];
 
-    _sensorIpField = [self makeFieldWithPlaceholder:@"Airy IP" text:[NSString stringWithUTF8String:cfg.sensor_ip.c_str()]];
-    _hostIpField = [self makeFieldWithPlaceholder:@"iOS Ethernet IP" text:[NSString stringWithUTF8String:cfg.host_expected_ip.c_str()]];
-    _msopPortField = [self makeFieldWithPlaceholder:@"MSOP UDP Port" text:[NSString stringWithFormat:@"%u", cfg.msop_port]];
-    _difopPortField = [self makeFieldWithPlaceholder:@"DIFOP UDP Port" text:[NSString stringWithFormat:@"%u", cfg.difop_port]];
-    _imuPortField = [self makeFieldWithPlaceholder:@"IMU UDP Port" text:[NSString stringWithFormat:@"%u", cfg.imu_port]];
+    _sensorIpField = [self makeFieldWithPlaceholder:@"LiDAR 1 IP (e.g. 192.168.1.200)" text:[NSString stringWithUTF8String:cfg.sensor_ip.c_str()]];
+    _hostIpField = [self makeFieldWithPlaceholder:@"Host Ethernet IP (e.g. 192.168.1.102)" text:[NSString stringWithUTF8String:cfg.host_expected_ip.c_str()]];
+    _msopPortField = [self makeFieldWithPlaceholder:@"LiDAR 1 Data / MSOP UDP Port (6699)" text:[NSString stringWithFormat:@"%u", cfg.msop_port]];
+    _difopPortField = [self makeFieldWithPlaceholder:@"LiDAR 1 Info / DIFOP UDP Port (7788)" text:[NSString stringWithFormat:@"%u", cfg.difop_port]];
+    _imuPortField = [self makeFieldWithPlaceholder:@"LiDAR 1 IMU UDP Port (6688)" text:[NSString stringWithFormat:@"%u", cfg.imu_port]];
 
     for (UITextField *tf in @[_sensorIpField, _hostIpField, _msopPortField, _difopPortField, _imuPortField]) {
         [tf.heightAnchor constraintEqualToConstant:36.0].active = YES;
         [stack addArrangedSubview:tf];
     }
 
-    UIButton *probeBtn = [AppleGlassTheme createGlassButtonWithTitle:@"Run Gate 1 & Gate 2 Airy Hardware Probe"
+    UIButton *probeBtn = [AppleGlassTheme createGlassButtonWithTitle:@"Save LiDAR 1 Ports & Run Multi-Sensor Probe"
                                                            baseColor:[AppleGlassTheme goldPrimary]
                                                         cornerRadius:10.0];
     [probeBtn.heightAnchor constraintEqualToConstant:46.0].active = YES;
@@ -107,60 +107,11 @@
     cfg.imu_port = static_cast<uint16_t>([_imuPortField.text intValue]);
     [_bridge updateNetworkConfig:cfg];
 
-    auto rep = [_bridge runAiryDiagnostics];
-    auto pkt = [_bridge currentPacketStats];
-    auto sync = [_bridge currentSyncDiagnostics];
-
-    NSMutableString *log = [NSMutableString string];
-    [log appendFormat:@"=== [ARTIFICIAL VISION — AIRY GATE 1 DIAGNOSTICS] ===\n"];
-    [log appendFormat:@"Adapter Detected: %@\n", rep.adapter_detected ? @"ONLINE (Belkin GbE)" : @"OFFLINE"];
-    [log appendFormat:@"HTTP Reachable:   %@ (Latency: %.2f ms)\n", rep.http_reachable ? @"REACHABLE" : @"UNREACHABLE", rep.probe_latency_ms];
-    [log appendFormat:@"Subnet Match:     %@\n", rep.subnet_matched ? @"MATCHED (192.168.1.102/24)" : @"MISMATCH"];
-    [log appendFormat:@"DIFOP Received:   %@\n", rep.difop_received ? @"ACTIVE" : @"WAITING"];
-    [log appendFormat:@"Device MAC:       %s\n", rep.device_info.mac_address.c_str()];
-    [log appendFormat:@"Firmware Version: %s\n", rep.device_info.mainboard_firmware.c_str()];
-    [log appendFormat:@"Diagnostics:      %s\n\n", rep.diagnostic_message.c_str()];
-
-    [log appendFormat:@"=== [LIVE UDP STREAM TELEMETRY] ===\n"];
-    [log appendFormat:@"MSOP Packets:     %llu valid (%llu gaps)\n", pkt.msop_packets_valid, pkt.msop_sequence_gaps];
-    [log appendFormat:@"DIFOP Packets:    %llu valid (%llu malformed)\n", pkt.difop_packets_valid, pkt.difop_packets_malformed];
-    [log appendFormat:@"IMU Packets:      %llu valid (%llu gaps)\n", pkt.imu_packets_valid, pkt.imu_sequence_gaps];
-    [log appendFormat:@"Packet Loss:      %.2f%%\n", pkt.msopPacketLossRatio() * 100.0];
-    [log appendFormat:@"Bytes Received:   %llu bytes\n\n", pkt.total_bytes_received];
-
-    [log appendFormat:@"=== [HARDWARE CLOCK SYNCHRONIZATION] ===\n"];
-    [log appendFormat:@"LiDAR Frames In:  %llu\n", sync.lidar_frames_received];
-    [log appendFormat:@"IMU Samples In:   %llu\n", sync.imu_samples_received];
-    [log appendFormat:@"Clock Offset:     %.4f s\n", sync.estimated_clock_offset_sec];
-    [log appendFormat:@"Camera Offset:    %.4f s\n", sync.calibrated_cam_offset_sec];
-    [log appendFormat:@"Clock Jitter:     %.3f ms\n", sync.clock_jitter_ms];
-    [log appendFormat:@"Clock Locked:     %@\n", sync.clock_locked ? @"YES" : @"SOFTWARE ES-EKF ESTIMATION"];
-
-    _diagnosticLogView.text = log;
+    _diagnosticLogView.text = [_bridge multiSensorDiagnosticsReport];
 }
 
 - (void)refreshLivePacketStats {
-    auto pkt = [_bridge currentPacketStats];
-    auto sync = [_bridge currentSyncDiagnostics];
-    if (pkt.msop_packets_valid == 0 && pkt.imu_packets_valid == 0 && sync.lidar_frames_received == 0) return;
-
-    NSMutableString *log = [NSMutableString string];
-    [log appendFormat:@"=== [LIVE UDP STREAM TELEMETRY] ===\n"];
-    [log appendFormat:@"Active Driver:    %@\n", [_bridge activePrimaryLidarLabel]];
-    [log appendFormat:@"Multi-LiDAR:      %@\n", [_bridge multiLidarSyncStatusSummary]];
-    [log appendFormat:@"MSOP Packets:     %llu valid (%llu gaps)\n", pkt.msop_packets_valid, pkt.msop_sequence_gaps];
-    [log appendFormat:@"DIFOP Packets:    %llu valid (%llu malformed)\n", pkt.difop_packets_valid, pkt.difop_packets_malformed];
-    [log appendFormat:@"IMU Packets:      %llu valid (%llu gaps)\n", pkt.imu_packets_valid, pkt.imu_sequence_gaps];
-    [log appendFormat:@"Packet Loss:      %.2f%%\n", pkt.msopPacketLossRatio() * 100.0];
-    [log appendFormat:@"Bytes Received:   %llu bytes\n\n", pkt.total_bytes_received];
-    [log appendFormat:@"=== [HARDWARE CLOCK SYNCHRONIZATION] ===\n"];
-    [log appendFormat:@"LiDAR Frames In:  %llu\n", sync.lidar_frames_received];
-    [log appendFormat:@"IMU Samples In:   %llu\n", sync.imu_samples_received];
-    [log appendFormat:@"Clock Offset:     %.4f s\n", sync.estimated_clock_offset_sec];
-    [log appendFormat:@"Camera Offset:    %.4f s\n", sync.calibrated_cam_offset_sec];
-    [log appendFormat:@"Clock Jitter:     %.3f ms\n", sync.clock_jitter_ms];
-    [log appendFormat:@"Clock Locked:     %@\n", sync.clock_locked ? @"YES" : @"SOFTWARE ES-EKF ESTIMATION"];
-    _diagnosticLogView.text = log;
+    _diagnosticLogView.text = [_bridge multiSensorDiagnosticsReport];
 }
 
 @end

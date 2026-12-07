@@ -88,6 +88,8 @@ struct ExtraLidarSourceConfig {
     uint16_t msop_port{6700};
     uint16_t difop_port{7789};
     uint16_t imu_port{6689};
+    std::string transport{"Ethernet"};    // "Ethernet" or "USB"
+    std::string model{"Auto"};            // "Auto", "RoboSense Airy", "Livox Mid-360", "Ouster OS0/OS1", "Hesai XT/JT", "Generic LiDAR"
     double tx{0.0}, ty{0.0}, tz{0.0};
     double roll_deg{0.0}, pitch_deg{0.0}, yaw_deg{0.0};
 };
@@ -158,7 +160,16 @@ public:
     std::string activeScanFloorLevel() const { return active_scan_floor_level_; }
     std::string activeScanDir() const { return active_scan_dir_; }
 
-    // Rig & Hardware Profiles (Universal Sensor-Agnostic Catalog)
+    // Host Device Running SLAM (Auto-populates default internal sensors) & Universal Rig Catalog
+    void setHostPlatform(const std::string& host_id);
+    std::string activeHostPlatformId() const { return active_host_platform_id_; }
+    std::string activeHostPlatformName() const { return active_host_platform_name_; }
+    std::string lidar1Transport() const { return lidar1_transport_; }
+    void setLidar1Transport(const std::string& t) { lidar1_transport_ = t; }
+    std::string lidar1Model() const { return lidar1_model_; }
+    void setLidar1Model(const std::string& m);
+    std::string autoDetectLidarSlot(const std::string& lidar_id, const std::string& transport);
+
     bool setActiveDeviceProfile(const std::string& profile_id);
     std::string activeDeviceProfileDisplayName() const;
     std::string activeDeviceProfileId() const;
@@ -375,6 +386,15 @@ private:
     std::string active_scan_dir_;
     std::string active_universal_profile_id_{"scanar_v4_airy_336l"};
     std::string active_universal_profile_name_{"ScanAR V4 (RoboSense Airy + Orbbec Gemini 336L)"};
+#if defined(_WIN32)
+    std::string active_host_platform_id_{"windows_host"};
+    std::string active_host_platform_name_{"Windows PC"};
+#else
+    std::string active_host_platform_id_{"linux_host"};
+    std::string active_host_platform_name_{"Linux / Jetson"};
+#endif
+    std::string lidar1_transport_{"Ethernet"};
+    std::string lidar1_model_{"Auto"};
     bool current_scan_used_{false};
 
     struct StampedVioDepth {
