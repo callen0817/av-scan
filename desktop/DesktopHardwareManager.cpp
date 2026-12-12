@@ -162,10 +162,11 @@ std::vector<sensors::HardwareDeviceFingerprint> DesktopHardwareManager::enumerat
     }
     if (SUCCEEDED(hrCom)) CoUninitialize();
 
-    // Pass 2 (Win32 USB Composite / HID / Sensor Enumeration):
+    // Pass 2 (Win32 USB Composite / HID / Serial Sensor Enumeration):
     // Detects XR glasses (VITURE 35CA:1104, XREAL 3318, Rokid 04D2), Depth cameras (Orbbec 2BC5,
-    // RealSense 8086, ZED 2B03), and RTK/IMU receivers (Inertial Sense 1F9B, u-blox 1546)
-    // even when they expose HID/vendor interfaces rather than standard UVC webcams.
+    // RealSense 8086, ZED 2B03), and RTK/IMU receivers (Inertial Sense native Atmel 03EB:6124,
+    // Inertial Sense 1F9B, FTDI 0403, STM32 CDC 0483:5740, CP210x 10C4:EA60, WCH CH342 1A86:55D2, u-blox 1546)
+    // even when they expose HID/CDC/vendor interfaces rather than standard UVC webcams.
     {
         static const std::set<std::string> kKnownWinSensorVids = {
             "35CA", // VITURE XR Glasses (Luma Ultra / Pro / One)
@@ -178,6 +179,15 @@ std::vector<sensors::HardwareDeviceFingerprint> DesktopHardwareManager::enumerat
             "1F9B", // Inertial Sense uINS-3 / IMX-5 / IMX-6
             "1546"  // u-blox GNSS/RTK
         };
+        static const std::set<std::string> kKnownWinSerialVidPids = {
+            "03EB:6124", // Inertial Sense uINS-3 / IMX-5 / EVB-2 native Atmel ATSAME70 USB CDC
+            "0403:6001", // FTDI FT232R USB-Serial (Inertial Sense / RTK)
+            "0403:6015", // FTDI FT-X USB-Serial (Inertial Sense / RTK)
+            "0483:5740", // STM32 Virtual COM Port (Inertial Sense / IMU)
+            "10C4:EA60", // Silicon Labs CP210x (Inertial Sense / RTK)
+            "1A86:55D2", // WCH CH342 Dual USB-Serial (RTK / IMU)
+            "1A86:7523"  // WCH CH340 USB-Serial (RTK / IMU)
+        };
         HDEVINFO devInfo = SetupDiGetClassDevsW(nullptr, L"USB", nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
         if (devInfo != INVALID_HANDLE_VALUE) {
             SP_DEVINFO_DATA devData{};
@@ -189,7 +199,9 @@ std::vector<sensors::HardwareDeviceFingerprint> DesktopHardwareManager::enumerat
                 std::string vp = extractVidPidFromSymbolicLink(idStr);
                 if (vp.size() < 9) continue;
                 std::string vid = vp.substr(0, 4);
-                if (kKnownWinSensorVids.find(vid) == kKnownWinSensorVids.end()) continue;
+                const bool is_known_vid = (kKnownWinSensorVids.find(vid) != kKnownWinSensorVids.end());
+                const bool is_known_serial = (kKnownWinSerialVidPids.find(vp) != kKnownWinSerialVidPids.end());
+                if (!is_known_vid && !is_known_serial) continue;
                 if (!seen_vid_pid.insert(vp).second) continue;
 
                 wchar_t propBuf[256]{};
@@ -201,14 +213,23 @@ std::vector<sensors::HardwareDeviceFingerprint> DesktopHardwareManager::enumerat
                                                              reinterpret_cast<PBYTE>(propBuf), sizeof(propBuf), nullptr)) {
                     friendly = wstrToUtf8(propBuf);
                 }
-                if (friendly.empty()) {
+                if (vp == "03EB:6124") {
+                    std::string com_tag;
+                    auto lp = friendly.rfind("(COM");
+                    auto rp = friendly.rfind(')');
+                    if (lp != std::string::npos && rp != std::string::npos && rp > lp) {
+                        com_tag = " " + friendly.substr(lp, rp - lp + 1);
+                    }
+                    friendly = "Inertial Sense uINS-3 / IMX-5" + com_tag;
+                } else if (friendly.empty()) {
                     friendly = (vid == "35CA") ? "VITURE XR Glasses (USB-C)" : ("USB Sensor " + vp);
                 }
                 sensors::HardwareDeviceFingerprint fp;
                 fp.bus = sensors::HardwareBusType::USB;
                 fp.vid_pid = vp;
                 fp.friendly_name = friendly;
-                fp.endpoint_hint = (vid == "35CA") ? "USB-C HID IMU + Stereo/RGB" : "USB Sensor";
+                fp.endpoint_hint = (vid == "35CA") ? "USB-C HID IMU + Stereo/RGB"
+                                 : (is_known_serial ? "USB Serial IMU + Dual RTK" : "USB Sensor");
                 out.push_back(fp);
             }
             SetupDiDestroyDeviceInfoList(devInfo);
@@ -238,6 +259,8 @@ std::vector<sensors::HardwareDeviceFingerprint> DesktopHardwareManager::enumerat
             "3318", // XREAL XR Glasses
             "04D2", // Rokid XR Glasses
             "1F9B", // Inertial Sense uINS-3 / IMX-5
+            "03EB", // Microchip/Atmel ATSAME70 native USB CDC (Inertial Sense uINS-3 / IMX-5 / EVB-2)
+            "1A86", // WCH CH342 / CH340 USB-Serial (RTK / IMU)
             "1546", // u-blox GNSS/RTK
             "045E", // Microsoft Azure Kinect
             "0403", // FTDI USB-Serial (RTK/IMU)

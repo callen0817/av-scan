@@ -106,13 +106,20 @@ std::vector<InertialSensePortInfo> DesktopInertialSenseCapture::enumerateCandida
                 vp = hwu.substr(vpos + 4, 4) + ":" + hwu.substr(ppos + 4, 4);
             }
 
-            // Inertial Sense uINS-3 / IMX-5 use FTDI (0403), STM32 CDC (0483), or Silicon Labs (10C4)
+            // Inertial Sense uINS-3 / IMX-5 / EVB-2 use native Atmel ATSAME70 USB CDC (03EB:6124,
+            // often labeled "Bossa Program Port" on Windows), Inertial Sense VID (1F9B),
+            // FTDI (0403), STM32 CDC (0483), Silicon Labs (10C4), or WCH CH342/CH340 (1A86).
             bool likely_is = (fn.find("Inertial") != std::string::npos ||
                               fn.find("uINS") != std::string::npos ||
                               fn.find("IMX") != std::string::npos ||
+                              fn.find("Bossa Program Port") != std::string::npos ||
+                              fn.find("AT91") != std::string::npos ||
+                              vp == "03EB:6124" ||
+                              vp.rfind("1F9B:", 0) == 0 ||
                               vp.rfind("0403:", 0) == 0 ||
                               vp.rfind("0483:", 0) == 0 ||
                               vp.rfind("10C4:", 0) == 0 ||
+                              vp.rfind("1A86:", 0) == 0 ||
                               fn.find("USB Serial") != std::string::npos);
             if (likely_is) {
                 InertialSensePortInfo info;
@@ -179,9 +186,9 @@ void DesktopInertialSenseCapture::processAsciiLine(const std::string& raw_line) 
         return;
     }
 
-    // 2. Inertial Sense Processed IMU ($PIMU,time,gx,gy,gz,ax,ay,az,...)
+    // 2. Inertial Sense Processed/Raw IMU ($PIMU / $PRIMU,time,gx,gy,gz,ax,ay,az,...)
     //    or Pre-integrated IMU ($PPIMU,time,dThetaX,dThetaY,dThetaZ,dVelX,dVelY,dVelZ,dt)
-    if (line.rfind("$PIMU,", 0) == 0 || line.rfind("$PPIMU,", 0) == 0) {
+    if (line.rfind("$PIMU,", 0) == 0 || line.rfind("$PRIMU,", 0) == 0 || line.rfind("$PPIMU,", 0) == 0) {
         const bool is_preint = (line.rfind("$PPIMU,", 0) == 0);
         auto fields = splitCsv(line);
         if (fields.size() < 8) return;
@@ -230,9 +237,10 @@ void DesktopInertialSenseCapture::captureLoop(std::string preferred_port) {
         return;
     }
 
-    // Official Inertial Sense ASCII setup: stop stale broadcasts + enable $PIMU (ID 0) & $GGA (ID 6)
+    // Official Inertial Sense ASCII setup (volatile current port, options=0):
+    // Stop stale binary/ASCII broadcasts + enable named $PIMU (250Hz period=1), $GGA, and $GPHDT (Dual RTK heading)
     const std::string cmd_stop = buildNmeaCommand("STPB");
-    const std::string cmd_asce = buildNmeaCommand("ASCE,0,0,1,6,1");
+    const std::string cmd_asce = buildNmeaCommand("ASCE,0,PIMU,1,GGA,1,GPHDT,1");
 
 #ifdef _WIN32
     std::string win_path = (port_to_open.rfind("\\\\.\\", 0) == 0) ? port_to_open : ("\\\\.\\" + port_to_open);
@@ -251,7 +259,16 @@ void DesktopInertialSenseCapture::captureLoop(std::string preferred_port) {
     dcb.ByteSize = 8;
     dcb.Parity = NOPARITY;
     dcb.StopBits = ONESTOPBIT;
+    dcb.fBinary = TRUE;
+    dcb.fDtrControl = DTR_CONTROL_ENABLE;
+    dcb.fRtsControl = RTS_CONTROL_ENABLE;
+    dcb.fOutxCtsFlow = FALSE;
+    dcb.fOutxDsrFlow = FALSE;
+    dcb.fOutX = FALSE;
+    dcb.fInX = FALSE;
     SetCommState(hCom, &dcb);
+    EscapeCommFunction(hCom, SETDTR);
+    EscapeCommFunction(hCom, SETRTS);
 
     COMMTIMEOUTS to{};
     to.ReadIntervalTimeout = 10;
@@ -259,9 +276,11 @@ void DesktopInertialSenseCapture::captureLoop(std::string preferred_port) {
     to.ReadTotalTimeoutMultiplier = 0;
     SetCommTimeouts(hCom, &to);
 
+    PurgeComm(hCom, PURGE_RXCLEAR | PURGE_TXCLEAR);
     DWORD written = 0;
     WriteFile(hCom, cmd_stop.c_str(), static_cast<DWORD>(cmd_stop.size()), &written, nullptr);
-    Sleep(20);
+    Sleep(40);
+    PurgeComm(hCom, PURGE_RXCLEAR);
     WriteFile(hCom, cmd_asce.c_str(), static_cast<DWORD>(cmd_asce.size()), &written, nullptr);
 
     {

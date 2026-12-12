@@ -383,6 +383,9 @@ void DesktopCameraCapture::captureLoop() {
                 if (nl.find("gemini") != std::string::npos) score += 90;
                 if (nl.find("336") != std::string::npos) score += 90;
                 if (nl.find("viture") != std::string::npos || nl.find("luma") != std::string::npos || nl.find("carina") != std::string::npos) score += 85;
+                if (nl.find("elp") != std::string::npos || nl.find("global shutter") != std::string::npos ||
+                    nl.find("arducam") != std::string::npos || nl.find("hd usb") != std::string::npos ||
+                    nl.find("usb camera") != std::string::npos || nl.find("5mp") != std::string::npos) score += 75;
                 if (nl.find("rgb") != std::string::npos || nl.find("color") != std::string::npos) score += 60;
                 if (nl.find("surface") != std::string::npos || nl.find("integrated") != std::string::npos) score -= 20;
                 return score;
