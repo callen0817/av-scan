@@ -1,4 +1,5 @@
 #include "DesktopCameraCapture.hpp"
+#include "avscan/calibration/CameraLensCalibrator.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cctype>
@@ -424,6 +425,44 @@ void DesktopCameraCapture::captureLoop() {
                     rAttrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
                 }
                 if (SUCCEEDED(MFCreateSourceReaderFromMediaSource(source, rAttrs, &reader))) {
+                    // Pick optimal native capture mode first: prefer 1280x720 @ >=25 FPS (MJPG/NV12/YUY2)
+                    // so high-MP USB cameras (like 48MP ELP 32E4:4802) run at 30 FPS HD instead of 20 FPS VGA!
+                    {
+                        IMFMediaType* bestNative = nullptr;
+                        int bestScore = -100000;
+                        for (DWORD mi = 0; ; ++mi) {
+                            IMFMediaType* nt = nullptr;
+                            HRESULT hrN = reader->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, mi, &nt);
+                            if (FAILED(hrN) || !nt) break;
+                            UINT32 nw = 0, nh = 0, fpsNum = 0, fpsDen = 1;
+                            GUID sub = GUID_NULL;
+                            MFGetAttributeSize(nt, MF_MT_FRAME_SIZE, &nw, &nh);
+                            MFGetAttributeRatio(nt, MF_MT_FRAME_RATE, &fpsNum, &fpsDen);
+                            nt->GetGUID(MF_MT_SUBTYPE, &sub);
+                            double fps = (fpsDen > 0) ? (static_cast<double>(fpsNum) / static_cast<double>(fpsDen)) : 0.0;
+                            int sc = 0;
+                            if (nw == 1280 && nh == 720) sc += 200;
+                            else if (nw >= 960 && nw <= 1280 && nh >= 540 && nh <= 960) sc += 140;
+                            else if (nw == 640 && nh == 480) sc += 90;
+                            else if (nw > 1920) sc -= 200;
+                            if (fps >= 28.0) sc += 120;
+                            else if (fps >= 20.0) sc += 60;
+                            else if (fps < 12.0) sc -= 150;
+                            if (sub == MFVideoFormat_MJPG) sc += 30;
+                            if (sc > bestScore) {
+                                bestScore = sc;
+                                if (bestNative) bestNative->Release();
+                                bestNative = nt;
+                            } else {
+                                nt->Release();
+                            }
+                        }
+                        if (bestNative) {
+                            reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, bestNative);
+                            bestNative->Release();
+                        }
+                    }
+
                     // Request uncompressed RGB32 first (MF auto-decodes MJPG/YUY2/NV12 into RGB32);
                     // if rejected, fall back explicitly to RGB24, YUY2, UYVY, or NV12.
                     const GUID preferredSubtypes[5] = {
@@ -501,6 +540,9 @@ void DesktopCameraCapture::captureLoop() {
     uint64_t seq = 0;
     double wb_ema_r = 128.0, wb_ema_g = 128.0, wb_ema_b = 128.0;
     bool wb_ema_init = false;
+    bool lens_auto_checked = false;
+    core::CameraIntrinsics auto_lens_intr{};
+    bool has_auto_lens_intr = false;
 
     while (running_.load()) {
         DWORD streamIdx = 0, flags = 0;
@@ -526,7 +568,7 @@ void DesktopCameraCapture::captureLoop() {
                 ? (rowStride * frameH + rowStride * (frameH / 2))
                 : (rowStride * frameH);
             if (SUCCEEDED(buf->Lock(&raw, &maxLen, &curLen)) && raw && curLen >= minBytes) {
-                int scale = (frameW >= 1280) ? 4 : ((frameW >= 640) ? 2 : 1);
+                int scale = (frameW >= 1920) ? 4 : ((frameW >= 1000) ? 2 : 1);
                 int dstW = static_cast<int>(frameW) / scale;
                 int dstH = static_cast<int>(frameH) / scale;
 
@@ -540,6 +582,9 @@ void DesktopCameraCapture::captureLoop() {
                 rf.intrinsics.fy = rf.intrinsics.fx;
                 rf.intrinsics.cx = dstW * 0.5;
                 rf.intrinsics.cy = dstH * 0.5;
+                if (has_auto_lens_intr) {
+                    rf.intrinsics = auto_lens_intr;
+                }
                 rf.rgb_bytes.resize(static_cast<size_t>(dstW * dstH * 3));
                 rf.gray_bytes.resize(static_cast<size_t>(dstW * dstH));
 
@@ -614,6 +659,18 @@ void DesktopCameraCapture::captureLoop() {
                     }
                 }
                 buf->Unlock();
+                if (!lens_auto_checked && seq >= 4) {
+                    lens_auto_checked = true;
+                    auto det = calibration::CameraLensCalibrator::detectCircularMaskAndLens(
+                        rf.gray_bytes, dstW, dstH, rf.intrinsics);
+                    if (det.circular_lens_detected) {
+                        auto_lens_intr = rf.intrinsics;
+                        has_auto_lens_intr = true;
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        status_summary_ += " [AUTO-FISHEYE R=" +
+                                           std::to_string(static_cast<int>(det.circle_radius_px)) + "px]";
+                    }
+                }
                 applyGentleWhiteBalanceAndExposure(rf, wb_ema_r, wb_ema_g, wb_ema_b, wb_ema_init);
 
                 frames_delivered_.fetch_add(1);
