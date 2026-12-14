@@ -6,6 +6,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <shellapi.h>
 #endif
 #include <GLFW/glfw3.h>
 #if defined(_WIN32)
@@ -1435,7 +1436,34 @@ int main(int argc, char** argv) {
             }
 
             ImGui::Separator();
-            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "SECONDARY RGB CAMERAS (Multi-Camera 360 Colorization)");
+            ImGui::TextColored(ImVec4(0.90f, 0.79f, 0.51f, 1.0f), "SECONDARY RGB CAMERAS (Multi-Camera 360 Colorization & Pano Stitcher)");
+#ifdef _WIN32
+            if (ImGui::Button("Fix Multi-Cam USB IDs (Windows Admin)")) {
+                const char* ps_args =
+                    "-NoProfile -ExecutionPolicy Bypass -Command \""
+                    "$k='HKLM:\\SYSTEM\\CurrentControlSet\\Control\\usbflags';"
+                    "foreach($v in @('IgnoreHWSerNum32E44802','IgnoreHWSerNum32E40568','IgnoreHWSerNum05A39230','IgnoreHWSerNum05A39331','IgnoreHWSerNum1E4E0102','IgnoreHWSerNum0C456366')){"
+                    "New-ItemProperty -Path $k -Name $v -PropertyType Binary -Value ([byte[]](0x01)) -Force | Out-Null}\"";
+                ShellExecuteA(nullptr, "runas", "powershell.exe", ps_args, nullptr, SW_HIDE);
+                optimize_status = "Applied Windows Multi-Cam USB ID fix — replug USB hub & click Refresh Connected Sensors.";
+            }
+            ImGui::SameLine();
+#endif
+            if (ImGui::Button("Capture 360 Photo Pano Now")) {
+                std::string pdir = controller.activeScanDir();
+                if (!pdir.empty()) {
+                    std::filesystem::create_directories(std::filesystem::path(pdir) / "panos");
+                    std::string out_p = (std::filesystem::path(pdir) / "panos" / "multicam_360_capture.png").string();
+                    double cov = 0.0;
+                    if (controller.captureMultiCameraPanoNow(out_p, &cov)) {
+                        char pbuf[160];
+                        std::snprintf(pbuf, sizeof(pbuf), "Stitched 360 Photo Pano (%.0f%% sphere) -> %s", cov * 100.0, out_p.c_str());
+                        optimize_status = pbuf;
+                    } else {
+                        optimize_status = "Start Scan first so live camera frames are streaming before stitching a 360 Pano.";
+                    }
+                }
+            }
             for (const auto& cname : controller.availableCameraNames()) {
                 if (ImGui::Button(("+ Add Cam: " + cname).c_str())) {
                     controller.addExtraCameraConfig(cname);

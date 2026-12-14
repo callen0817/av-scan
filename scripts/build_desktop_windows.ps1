@@ -15,4 +15,6 @@ cmake -S $RepoRoot -B $BuildDir -G "Ninja" `
     -DAVSLAM_BUILD_AB_BENCHMARK=OFF
 
 cmake --build $BuildDir --target AVSlamDesktop
+$multiCamScript = Join-Path $PSScriptRoot "register_windows_multicam_usb.ps1"
+if (Test-Path $multiCamScript) { & $multiCamScript -Silent }
 Write-Host "Built Windows AV SLAM Desktop: $BuildDir\AVSlamDesktop.exe" -ForegroundColor Green

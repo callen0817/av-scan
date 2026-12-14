@@ -2301,6 +2301,14 @@ bool DesktopSessionController::finalizeAndSaveTerrestrialStation() {
             cached_global_cloud_ = stat_cloud;
         }
         is_terrestrial_active_.store(false);
+        // Stitch true multi-camera 360° photo pano from all connected cameras at this Flash Scan station
+        if (!active_scan_dir_.empty()) {
+            std::error_code ec;
+            fs::path pdir = fs::path(active_scan_dir_) / "panos";
+            fs::create_directories(pdir, ec);
+            std::string pano_path = (pdir / ("flash_" + timestampStamp() + ".png")).string();
+            captureMultiCameraPanoNow(pano_path);
+        }
     }
     return ok;
 }
@@ -2372,8 +2380,53 @@ bool DesktopSessionController::exportSpatialBundle(const std::string& output_dir
             stations.push_back(st);
         }
     }
-    return export_bundle::AvSpatialBundleExporter::exportWalkthroughBundle(
+    bool ok = export_bundle::AvSpatialBundleExporter::exportWalkthroughBundle(
         output_dir, cfg, cached_global_cloud_, traj, latest_floor_plan_, stations);
+    // If live multi-camera frames are available, also stitch a photo-grade 360° pano directly from all active cameras
+    if (ok && !stations.empty()) {
+        std::error_code ec;
+        fs::create_directories(fs::path(output_dir) / "panos", ec);
+        std::string live_pano = (fs::path(output_dir) / "panos" / "multicam_360_live.png").string();
+        captureMultiCameraPanoNow(live_pano);
+    }
+    return ok;
+}
+
+bool DesktopSessionController::captureMultiCameraPanoNow(const std::string& out_png_path, double* out_coverage) {
+    if (out_png_path.empty()) return false;
+    std::vector<core::RgbFrame> owned_frames;
+    std::vector<math::SO3d> rots;
+
+    {
+        std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
+        if (latest_standalone_rgb_.has_value() && !latest_standalone_rgb_->rgb_bytes.empty()) {
+            owned_frames.push_back(latest_standalone_rgb_.value());
+            rots.push_back(math::SO3d());
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+        for (const auto& cfg : extra_camera_configs_) {
+            if (!cfg.enabled) continue;
+            auto it = extra_camera_latest_.find(cfg.id);
+            if (it == extra_camera_latest_.end() || it->second.rgb_bytes.empty()) continue;
+            owned_frames.push_back(it->second);
+            const math::Quatd q_rig_cam = math::Quatd::FromEuler(
+                cfg.roll_deg * math::kDegToRad,
+                cfg.pitch_deg * math::kDegToRad,
+                cfg.yaw_deg * math::kDegToRad);
+            rots.push_back(math::SO3d(q_rig_cam).inverse());
+        }
+    }
+    if (owned_frames.empty()) return false;
+
+    std::vector<export_bundle::AvSpatialBundleExporter::PanoCameraView> views;
+    views.reserve(owned_frames.size());
+    for (size_t i = 0; i < owned_frames.size(); ++i) {
+        views.push_back({&owned_frames[i], rots[i]});
+    }
+    return export_bundle::AvSpatialBundleExporter::stitchEquirectangularPanoFromCameras(
+        out_png_path, views, 2048, 1024, out_coverage);
 }
 
 bool DesktopSessionController::exportAll(const std::string& output_dir) {

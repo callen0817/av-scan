@@ -224,6 +224,8 @@ public:
     bool exportAvSplatPackage(const std::string& output_dir);
     bool exportSpatialBundle(const std::string& output_dir);
     bool exportAll(const std::string& output_dir);
+    // Stitch a live 360° equirectangular photo panorama from all currently active cameras (1..N)
+    bool captureMultiCameraPanoNow(const std::string& out_png_path, double* out_coverage = nullptr);
 
     // Collaborative SLAM (C-SLAM) — Interoperates with iOS AV SLAM, AV Scan iOS, Jetson & Windows
     bool setCollaborativeSlamEnabled(bool enabled);

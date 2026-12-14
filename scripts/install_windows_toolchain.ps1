@@ -33,4 +33,7 @@ $TheosDir = "C:\theos"
 New-Item -ItemType Directory -Path "$TheosDir\sdks" -Force | Out-Null
 New-Item -ItemType Directory -Path "$TheosDir\toolchain\windows\iphone\bin" -Force | Out-Null
 
+$multiCamScript = Join-Path $PSScriptRoot "register_windows_multicam_usb.ps1"
+if (Test-Path $multiCamScript) { & $multiCamScript }
+
 Write-Host "Toolchain provisioning steps initiated. Place iPhoneOS16.5.sdk in C:\theos\sdks and run scripts/verify_toolchain.ps1 to confirm readiness." -ForegroundColor Green
