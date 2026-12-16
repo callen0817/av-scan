@@ -2050,11 +2050,16 @@ void DesktopSessionController::slamWorkerLoop() {
                     slam::ExtrinsicRgbInput inp;
                     inp.sensor_id = cfg.id;
                     inp.frame = it->second;
-                    math::SO3d rot = math::SO3d::exp(math::Vec3d(
-                        cfg.roll_deg * math::kDegToRad,
-                        cfg.pitch_deg * math::kDegToRad,
-                        cfg.yaw_deg * math::kDegToRad));
-                    inp.T_cam_lidar = math::SE3d(rot, math::Vec3d(cfg.tx, cfg.ty, cfg.tz)) * calib_profile_.T_cam_lidar;
+                    // Exact ZYX Euler R_lidar_camflu = Rz(yaw) * Ry(pitch) * Rx(roll), then invert to T_camopt_lidar!
+                    const math::SO3d R_rig_cam =
+                        math::SO3d::exp(math::Vec3d(0.0, 0.0, cfg.yaw_deg * math::kDegToRad)) *
+                        math::SO3d::exp(math::Vec3d(0.0, cfg.pitch_deg * math::kDegToRad, 0.0)) *
+                        math::SO3d::exp(math::Vec3d(cfg.roll_deg * math::kDegToRad, 0.0, 0.0));
+                    const math::SE3d T_rig_cam(R_rig_cam, math::Vec3d(cfg.tx, cfg.ty, cfg.tz));
+                    math::Mat3d R_opt_flu = math::Mat3d::Zero();
+                    R_opt_flu(0, 1) = -1.0; R_opt_flu(1, 2) = -1.0; R_opt_flu(2, 0) = 1.0;
+                    const math::SE3d T_opt_flu(math::SO3d(R_opt_flu), math::Vec3d(0.0, 0.0, 0.0));
+                    inp.T_cam_lidar = T_opt_flu * T_rig_cam.inverse();
                     u_bundle.extra_rgb_frames.push_back(std::move(inp));
                 }
             }
@@ -2567,11 +2572,30 @@ bool DesktopSessionController::captureMultiCameraPanoNow(const std::string& out_
     std::vector<core::RgbFrame> owned_frames;
     std::vector<math::SO3d> rots;
 
+    auto makeRigFromCam = [](double r_deg, double p_deg, double y_deg) -> math::SO3d {
+        return math::SO3d::exp(math::Vec3d(0.0, 0.0, y_deg * math::kDegToRad)) *
+               math::SO3d::exp(math::Vec3d(0.0, p_deg * math::kDegToRad, 0.0)) *
+               math::SO3d::exp(math::Vec3d(r_deg * math::kDegToRad, 0.0, 0.0));
+    };
+
+    double p_roll = 0.0, p_pitch = 0.0, p_yaw = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+        if (has_calibrated_primary_cam_pose_) {
+            p_roll = primary_cam_roll_deg_;
+            p_pitch = primary_cam_pitch_deg_;
+            p_yaw = primary_cam_yaw_deg_;
+        } else if (!extra_camera_configs_.empty()) {
+            // Infer primary pitch from calibrated extra cameras if user hasn't explicitly set primary pitch
+            p_pitch = extra_camera_configs_.front().pitch_deg;
+        }
+    }
+
     {
         std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
         if (latest_standalone_rgb_.has_value() && !latest_standalone_rgb_->rgb_bytes.empty()) {
             owned_frames.push_back(latest_standalone_rgb_.value());
-            rots.push_back(math::SO3d());
+            rots.push_back(makeRigFromCam(p_roll, p_pitch, p_yaw).inverse());
         }
     }
     {
@@ -2581,14 +2605,28 @@ bool DesktopSessionController::captureMultiCameraPanoNow(const std::string& out_
             auto it = extra_camera_latest_.find(cfg.id);
             if (it == extra_camera_latest_.end() || it->second.rgb_bytes.empty()) continue;
             owned_frames.push_back(it->second);
-            const math::Quatd q_rig_cam = math::Quatd::FromEuler(
-                cfg.roll_deg * math::kDegToRad,
-                cfg.pitch_deg * math::kDegToRad,
-                cfg.yaw_deg * math::kDegToRad);
-            rots.push_back(math::SO3d(q_rig_cam).inverse());
+            rots.push_back(makeRigFromCam(cfg.roll_deg, cfg.pitch_deg, cfg.yaw_deg).inverse());
         }
     }
     if (owned_frames.empty()) return false;
+
+    // Ensure every camera frame (including Primary ELP!) has circular fisheye intrinsics detected before stitching
+    for (auto& f : owned_frames) {
+        if (f.intrinsics.lens_model == core::LensModel::PINHOLE_RADTAN &&
+            f.intrinsics.width >= 64 && f.intrinsics.height >= 48) {
+            if (f.gray_bytes.size() < static_cast<size_t>(f.intrinsics.width * f.intrinsics.height)) {
+                f.gray_bytes.resize(static_cast<size_t>(f.intrinsics.width * f.intrinsics.height));
+                for (size_t pi = 0; pi < f.gray_bytes.size(); ++pi) {
+                    f.gray_bytes[pi] = static_cast<uint8_t>(
+                        (77u * f.rgb_bytes[pi * 3 + 0] +
+                         150u * f.rgb_bytes[pi * 3 + 1] +
+                         29u * f.rgb_bytes[pi * 3 + 2]) >> 8);
+                }
+            }
+            calibration::CameraLensCalibrator::detectCircularMaskAndLens(
+                f.gray_bytes, f.intrinsics.width, f.intrinsics.height, f.intrinsics);
+        }
+    }
 
     std::vector<export_bundle::AvSpatialBundleExporter::PanoCameraView> views;
     views.reserve(owned_frames.size());
@@ -3006,6 +3044,14 @@ std::string DesktopSessionController::autoDetectMultiCameraExtrinsics() {
     oss << "Auto-Calibrated (" << frames.size() << " cams, Pitch=" << static_cast<int>(std::round(-ests[0].pitch_deg)) << " deg up): ";
     {
         std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+        primary_cam_roll_deg_ = ests[0].roll_deg;
+        primary_cam_pitch_deg_ = ests[0].pitch_deg;
+        primary_cam_yaw_deg_ = ests[0].yaw_deg;
+        primary_cam_tx_ = ests[0].tx_m;
+        primary_cam_ty_ = ests[0].ty_m;
+        primary_cam_tz_ = ests[0].tz_m;
+        has_calibrated_primary_cam_pose_ = true;
+
         for (size_t k = 0; k < extra_idx_map.size(); ++k) {
             const size_t ci = extra_idx_map[k];
             const auto& e = ests[k + 1];
@@ -3020,6 +3066,23 @@ std::string DesktopSessionController::autoDetectMultiCameraExtrinsics() {
                     << "deg(ZNCC=" << static_cast<int>(std::round(e.overlap_zncc * 100.0)) << "%) ";
             }
         }
+    }
+    // Also update Primary Camera's LiDAR colorization extrinsic T_cam_lidar (Optical RDF from LiDAR FLU)!
+    {
+        const math::SO3d R_rig_cam0 =
+            math::SO3d::exp(math::Vec3d(0.0, 0.0, ests[0].yaw_deg * math::kDegToRad)) *
+            math::SO3d::exp(math::Vec3d(0.0, ests[0].pitch_deg * math::kDegToRad, 0.0)) *
+            math::SO3d::exp(math::Vec3d(ests[0].roll_deg * math::kDegToRad, 0.0, 0.0));
+        const math::SE3d T_rig_cam0(R_rig_cam0, math::Vec3d(ests[0].tx_m, ests[0].ty_m, ests[0].tz_m));
+        math::Mat3d R_opt_flu = math::Mat3d::Zero();
+        R_opt_flu(0, 1) = -1.0; R_opt_flu(1, 2) = -1.0; R_opt_flu(2, 0) = 1.0;
+        const math::SE3d T_opt_flu(math::SO3d(R_opt_flu), math::Vec3d(0.0, 0.0, 0.0));
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        calib_profile_.T_cam_lidar = T_opt_flu * T_rig_cam0.inverse();
+        calib_profile_.verified = true;
+        calib_profile_.confidence_score = 0.90;
+        std::lock_guard<std::mutex> elock(engine_mutex_);
+        agnostic_engine_.setExtrinsicCalibration(calib_profile_);
     }
     return oss.str();
 }

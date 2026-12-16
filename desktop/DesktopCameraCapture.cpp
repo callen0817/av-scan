@@ -708,7 +708,7 @@ void DesktopCameraCapture::captureLoop(std::shared_ptr<std::atomic<bool>> run_fl
                     }
                 }
                 buf->Unlock();
-                if (!lens_auto_checked && seq >= 4) {
+                if (!has_auto_lens_intr && seq >= 4 && (seq == 4 || (seq <= 180 && (seq % 12 == 0)))) {
                     lens_auto_checked = true;
                     auto det = calibration::CameraLensCalibrator::detectCircularMaskAndLens(
                         rf.gray_bytes, dstW, dstH, rf.intrinsics);

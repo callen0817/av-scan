@@ -465,6 +465,13 @@ private:
     double last_primary_lidar_arrival_sec_{0.0};
 
     std::vector<ExtraCameraSourceConfig> extra_camera_configs_;
+    double primary_cam_roll_deg_{0.0};
+    double primary_cam_pitch_deg_{0.0};
+    double primary_cam_yaw_deg_{0.0};
+    double primary_cam_tx_{0.0};
+    double primary_cam_ty_{0.0};
+    double primary_cam_tz_{0.0};
+    bool has_calibrated_primary_cam_pose_{false};
     std::vector<std::unique_ptr<DesktopCameraCapture>> extra_camera_captures_;
     std::vector<std::unique_ptr<DesktopCameraCapture>> retired_wedged_cameras_;
     std::unordered_map<std::string, core::RgbFrame> extra_camera_latest_;
