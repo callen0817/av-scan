@@ -289,6 +289,8 @@ public:
     void addExtraCameraConfig(const std::string& camera_name);
     void updateExtraCameraConfig(size_t index, const ExtraCameraSourceConfig& cfg);
     void removeExtraCameraConfig(size_t index);
+    ExtraCameraSourceConfig primaryCameraExtrinsicConfig() const;
+    void setPrimaryCameraExtrinsicConfig(const ExtraCameraSourceConfig& cfg);
     std::string autoDetectMultiCameraExtrinsics();
 
     std::vector<ExtraGnssRtkConfig> extraGnssConfigs() const;

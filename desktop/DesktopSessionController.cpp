@@ -2958,6 +2958,50 @@ void DesktopSessionController::removeExtraCameraConfig(size_t index) {
     }
 }
 
+ExtraCameraSourceConfig DesktopSessionController::primaryCameraExtrinsicConfig() const {
+    std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+    ExtraCameraSourceConfig cfg;
+    cfg.id = "cam_1 (Primary)";
+    cfg.camera_name = camera_.exactCameraNameOverride().empty()
+        ? camera_.activeCameraName()
+        : camera_.exactCameraNameOverride();
+    cfg.enabled = (sensor_toggles_.rgb_mode != SensorSelectionMode::DISABLED_NONE);
+    cfg.roll_deg = primary_cam_roll_deg_;
+    cfg.pitch_deg = primary_cam_pitch_deg_;
+    cfg.yaw_deg = primary_cam_yaw_deg_;
+    cfg.tx = primary_cam_tx_;
+    cfg.ty = primary_cam_ty_;
+    cfg.tz = primary_cam_tz_;
+    return cfg;
+}
+
+void DesktopSessionController::setPrimaryCameraExtrinsicConfig(const ExtraCameraSourceConfig& cfg) {
+    {
+        std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+        primary_cam_roll_deg_ = cfg.roll_deg;
+        primary_cam_pitch_deg_ = cfg.pitch_deg;
+        primary_cam_yaw_deg_ = cfg.yaw_deg;
+        primary_cam_tx_ = cfg.tx;
+        primary_cam_ty_ = cfg.ty;
+        primary_cam_tz_ = cfg.tz;
+        has_calibrated_primary_cam_pose_ = true;
+    }
+    const math::SO3d R_rig_cam0 =
+        math::SO3d::exp(math::Vec3d(0.0, 0.0, cfg.yaw_deg * math::kDegToRad)) *
+        math::SO3d::exp(math::Vec3d(0.0, cfg.pitch_deg * math::kDegToRad, 0.0)) *
+        math::SO3d::exp(math::Vec3d(cfg.roll_deg * math::kDegToRad, 0.0, 0.0));
+    const math::SE3d T_rig_cam0(R_rig_cam0, math::Vec3d(cfg.tx, cfg.ty, cfg.tz));
+    math::Mat3d R_opt_flu = math::Mat3d::Zero();
+    R_opt_flu(0, 1) = -1.0; R_opt_flu(1, 2) = -1.0; R_opt_flu(2, 0) = 1.0;
+    const math::SE3d T_opt_flu(math::SO3d(R_opt_flu), math::Vec3d(0.0, 0.0, 0.0));
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    calib_profile_.T_cam_lidar = T_opt_flu * T_rig_cam0.inverse();
+    calib_profile_.verified = true;
+    calib_profile_.confidence_score = 0.90;
+    std::lock_guard<std::mutex> elock(engine_mutex_);
+    agnostic_engine_.setExtrinsicCalibration(calib_profile_);
+}
+
 std::string DesktopSessionController::autoDetectMultiCameraExtrinsics() {
     std::vector<ExtraCameraSourceConfig> cfgs;
     {

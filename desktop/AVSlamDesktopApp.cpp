@@ -1479,6 +1479,27 @@ int main(int argc, char** argv) {
                 ImGui::SameLine();
                 ImGui::TextColored(ImVec4(0.29f, 0.87f, 0.50f, 1.0f), "%s", multi_cam_calib_msg.c_str());
             }
+            // Show Primary Camera (Cam 1) right at the top of the Multi-Camera rig list alongside Extra Cameras!
+            {
+                auto pcfg = controller.primaryCameraExtrinsicConfig();
+                bool pch = false;
+                ImGui::PushID(199);
+                ImGui::TextColored(ImVec4(0.45f, 0.82f, 1.0f, 1.0f), "%s: %s",
+                                   pcfg.id.c_str(), pcfg.camera_name.empty() ? "Auto Primary" : pcfg.camera_name.c_str());
+                double ptr[3] = {pcfg.tx, pcfg.ty, pcfg.tz};
+                double prpy[3] = {pcfg.roll_deg, pcfg.pitch_deg, pcfg.yaw_deg};
+                ImGui::SetNextItemWidth(220);
+                if (ImGui::InputScalarN("Offset XYZ (m)", ImGuiDataType_Double, ptr, 3, nullptr, nullptr, "%.3f")) {
+                    pcfg.tx = ptr[0]; pcfg.ty = ptr[1]; pcfg.tz = ptr[2]; pch = true;
+                }
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(220);
+                if (ImGui::InputScalarN("RPY (deg)", ImGuiDataType_Double, prpy, 3, nullptr, nullptr, "%.1f")) {
+                    pcfg.roll_deg = prpy[0]; pcfg.pitch_deg = prpy[1]; pcfg.yaw_deg = prpy[2]; pch = true;
+                }
+                if (pch) controller.setPrimaryCameraExtrinsicConfig(pcfg);
+                ImGui::PopID();
+            }
             auto cams = controller.extraCameraConfigs();
             for (size_t i = 0; i < cams.size(); ++i) {
                 auto cfg = cams[i];
