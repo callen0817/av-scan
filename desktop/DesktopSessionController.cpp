@@ -493,6 +493,7 @@ void DesktopSessionController::handleExtraLidarDifop(const std::string& lid_id, 
         agnostic_engine_.coreEngine().setFactoryCalibration(calib);
         if (dRotDeg > 5.0 && is_scanning_.load() && pose_graph_.getSubmaps().size() <= 5) {
             pose_graph_.clear();
+            saved_mono_keyframes_.clear();
             sc_db_.clear();
             cached_global_cloud_.clear();
             live_voxel_index_.clear();
@@ -547,6 +548,7 @@ void DesktopSessionController::setupCallbacks() {
             agnostic_engine_.coreEngine().setFactoryCalibration(calib);
             if (dRotDeg > 5.0 && is_scanning_.load() && pose_graph_.getSubmaps().size() <= 5) {
                 pose_graph_.clear();
+            saved_mono_keyframes_.clear();
                 sc_db_.clear();
                 cached_global_cloud_.clear();
                 live_voxel_index_.clear();
@@ -2042,6 +2044,27 @@ void DesktopSessionController::slamWorkerLoop() {
             pose_graph_.addKeyframeSubmap(submap);
             keyframe_traveled_dist_[submap.keyframe_id] = total_traveled_dist_m_;
 
+            // Capture compact <=320px RGB keyframe for post-scan Visual Loop Closure + High-Res Dense MVS
+            // whenever scanning in camera-only / monocular mode (no LiDAR & no active depth camera).
+            if (!u_bundle.lidar_frame.has_value() && !u_bundle.depth_frame.has_value() && u_bundle.rgb_frame.has_value()) {
+                backend::SavedMonoKeyframeRef mkf;
+                mkf.keyframe_id = submap.keyframe_id;
+                mkf.timestamp_sec = submap.timestamp_sec;
+                mkf.T_world_kf = submap.T_world_keyframe;
+                mkf.rgb = backend::VisualPlaceRecognizer::downsampleRgbKeyframe(*u_bundle.rgb_frame, 320);
+                if (mkf.rgb.intrinsics.width >= 64) {
+                    if (saved_mono_keyframes_.size() >= 80) {
+                        std::vector<backend::SavedMonoKeyframeRef> decimated;
+                        decimated.reserve(41);
+                        for (size_t di = 0; di < saved_mono_keyframes_.size(); di += 2) {
+                            decimated.push_back(std::move(saved_mono_keyframes_[di]));
+                        }
+                        saved_mono_keyframes_.swap(decimated);
+                    }
+                    saved_mono_keyframes_.push_back(std::move(mkf));
+                }
+            }
+
             auto sc_desc = backend::ScanContextDatabase::computeDescriptor(
                 submap.keyframe_id, submap.timestamp_sec, submap.local_points,
                 u_bundle.rgb_frame, submap.T_world_keyframe.so3);
@@ -2154,6 +2177,47 @@ bool DesktopSessionController::saveAndRefineSession() {
                     pose_graph_, load_submap, ref_cfg);
             } else {
                 pose_graph_.optimizeGlobalPoseGraph(40);
+            }
+
+            // On-device Monocular Visual Loop Closure + High-Res Dense Multi-View Stereo Rebuild
+            if (saved_mono_keyframes_.size() >= 2) {
+                auto load_local_by_id = [&](uint64_t kf_id, std::vector<core::LidarPointXYZIRT>& out_pts) -> bool {
+                    const auto& sms = pose_graph_.getSubmaps();
+                    for (size_t i = 0; i < sms.size(); ++i) {
+                        if (sms[i].keyframe_id == kf_id) {
+                            core::KeyframeSubmap tmp;
+                            if (load_submap(i, tmp)) {
+                                out_pts = std::move(tmp.local_points);
+                                return !out_pts.empty();
+                            }
+                            return false;
+                        }
+                    }
+                    return false;
+                };
+                auto update_submap_by_id = [&](uint64_t kf_id,
+                                               const math::SE3d& refined_pose,
+                                               const std::vector<core::LidarPointXYZIRT>& new_local_pts) {
+                    for (auto& sm : pose_graph_.getMutableSubmaps()) {
+                        if (sm.keyframe_id == kf_id) {
+                            sm.T_world_keyframe = refined_pose;
+                            sm.local_points = new_local_pts;
+                            project_store_.archiveSubmapToDisk(sm);
+                            break;
+                        }
+                    }
+                };
+                backend::MonoPostScanRefineConfig mono_cfg;
+                mono_cfg.mvs_target_width = 240;
+                mono_cfg.mvs_max_output_points_per_kf = 18000;
+                auto mono_rep = backend::VisualPlaceRecognizer::refineMonocularSession(
+                    pose_graph_, saved_mono_keyframes_, load_local_by_id, update_submap_by_id, mono_cfg);
+                last_global_refinement_report_.new_loops_added += mono_rep.visual_loops_verified;
+                last_global_refinement_report_.total_active_loops = pose_graph_.numLoopClosures();
+                if (mono_rep.max_pose_correction_m > last_global_refinement_report_.max_pose_correction_m) {
+                    last_global_refinement_report_.max_pose_correction_m = mono_rep.max_pose_correction_m;
+                }
+                std::vector<backend::SavedMonoKeyframeRef>().swap(saved_mono_keyframes_);
             }
 
             // Desktop: unlimited point budget at user-selected Revit density (5 mm High, 8 mm Balanced, 15 mm Fast)!

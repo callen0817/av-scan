@@ -2,6 +2,7 @@
 #import <UIKit/UIKit.h>
 #import <CoreMotion/CoreMotion.h>
 #import <CoreLocation/CoreLocation.h>
+#include "avscan/backend/VisualPlaceRecognizer.hpp"
 #include "avscan/licensing/LicenseManager.hpp"
 #include "avscan/sensors/GnssRtkReceiver.hpp"
 #include "avscan/slam/SensorAgnosticSlamEngine.hpp"
@@ -236,6 +237,7 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
     avscan::backend::PoseGraphOptimizer _poseGraph;
     avscan::processing::ContinuousSubmapAccumulator _sweepAccumulator;
     avscan::backend::GlobalRefinementReport _lastGlobalRefinementReport;
+    std::vector<avscan::backend::SavedMonoKeyframeRef> _savedMonoKeyframes;
     avscan::quality::QualityMonitor _qualityMonitor;
     avscan::storage::ProjectStore _projectStore;
     avscan::system::ResourceController _resourceController;
@@ -742,6 +744,7 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
     _agnosticEngine.coreEngine().setFactoryCalibration(calib);
     if (dRotDeg > 5.0 && _isScanning && _poseGraph.getSubmaps().size() <= 5) {
         _poseGraph.clear();
+    _savedMonoKeyframes.clear();
         _scDatabase.clear();
         _sweepAccumulator.reset(0.005, 220000);
         _lastGlobalRefinementReport = avscan::backend::GlobalRefinementReport{};
@@ -1314,6 +1317,7 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
     _agnosticEngine.reset();
     _synchronizer.reset();
     _poseGraph.clear();
+    _savedMonoKeyframes.clear();
     _scDatabase.clear();
     _cachedGlobalCloud.clear();
     _liveDisplayVoxelIndex.clear();
@@ -3063,6 +3067,7 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
         _agnosticEngine.reset();
         _synchronizer.reset();
         _poseGraph.clear();
+    _savedMonoKeyframes.clear();
         _scDatabase.clear();
         _sweepAccumulator.reset(0.005, 220000);
         _lastGlobalRefinementReport = avscan::backend::GlobalRefinementReport{};
@@ -3224,12 +3229,22 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
             avscan::core::ImuMeasurement imu;
             const double nowSec = CACurrentMediaTime();
             imu.timestamp_sec = nowSec;
+            // Convert Apple CoreMotion portrait device frame (+X right, +Y up, +Z out of screen)
+            // to AV-SLAM rear-camera native landscape-right FLU body frame:
+            //   +X_flu (forward out rear lens) = -Z_cm
+            //   +Y_flu (left in native image)  = +Y_cm
+            //   +Z_flu (up in native image)    = +X_cm
+            // Right-handed check: (-Z_cm) x (+Y_cm) = +X_cm = +Z_flu (det = +1).
+            // CoreMotion reports gravity = -g_specific_force, so negate (gravity + userAcceleration)
+            // so stationary specific force points +9.80665 m/s^2 along +Z_flu.
             imu.gyro_rads = avscan::math::Vec3d(
-                motion.rotationRate.x, motion.rotationRate.y, motion.rotationRate.z);
+                -motion.rotationRate.z,
+                 motion.rotationRate.y,
+                 motion.rotationRate.x);
             imu.accel_mps2 = avscan::math::Vec3d(
-                (motion.gravity.x + motion.userAcceleration.x) * 9.80665,
-                (motion.gravity.y + motion.userAcceleration.y) * 9.80665,
-                (motion.gravity.z + motion.userAcceleration.z) * 9.80665);
+                 (motion.gravity.z + motion.userAcceleration.z) * 9.80665,
+                -(motion.gravity.y + motion.userAcceleration.y) * 9.80665,
+                -(motion.gravity.x + motion.userAcceleration.x) * 9.80665);
             strongSelf->_hostImuSampleCount.fetch_add(1);
             std::lock_guard<std::mutex> vlock(strongSelf->_visualQueueMutex);
             if (strongSelf->_hostImuBuffer.size() > 400) {
@@ -3457,6 +3472,25 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
                             writeWalSubmap = true;
                             _poseGraph.addKeyframeSubmap(submap);
                             _keyframeTraveledDist[submap.keyframe_id] = _totalTraveledDistM;
+                            // Capture compact <=320px RGB keyframe for on-device Visual Loop Closure + High-Res Post-Scan MVS!
+                            if (agBundle.rgb_frame.has_value() && !agBundle.depth_frame.has_value()) {
+                                avscan::backend::SavedMonoKeyframeRef mkf;
+                                mkf.keyframe_id = submap.keyframe_id;
+                                mkf.timestamp_sec = submap.timestamp_sec;
+                                mkf.T_world_kf = submap.T_world_keyframe;
+                                mkf.rgb = avscan::backend::VisualPlaceRecognizer::downsampleRgbKeyframe(*agBundle.rgb_frame, 320);
+                                if (mkf.rgb.intrinsics.width >= 64) {
+                                    if (_savedMonoKeyframes.size() >= 60) {
+                                        std::vector<avscan::backend::SavedMonoKeyframeRef> decimated;
+                                        decimated.reserve(31);
+                                        for (size_t di = 0; di < _savedMonoKeyframes.size(); di += 2) {
+                                            decimated.push_back(std::move(_savedMonoKeyframes[di]));
+                                        }
+                                        _savedMonoKeyframes.swap(decimated);
+                                    }
+                                    _savedMonoKeyframes.push_back(std::move(mkf));
+                                }
+                            }
                             // Evict older submap point vectors from RAM (disk WAL retains full density for Save & Refine)
                             auto &vsms = _poseGraph.getMutableSubmaps();
                             if (vsms.size() > 8) {
@@ -3970,6 +4004,48 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
         refCfg.pgo_iterations = 40;
         _lastGlobalRefinementReport = avscan::backend::GlobalScanRefiner::refinePoseGraph(
             _poseGraph, loadSubmapFromWal, refCfg);
+
+        // 2b. On-Device Monocular Visual Loop Closure + High-Res Dense Multi-View Stereo Rebuild
+        //     (Runs ONLY on camera-only / monocular scans where LiDAR ScanContext has narrow FOV!)
+        if (_savedMonoKeyframes.size() >= 2) {
+            auto loadLocalById = [&](uint64_t kfId, std::vector<avscan::core::LidarPointXYZIRT> &outPts) -> bool {
+                const auto &sms = _poseGraph.getSubmaps();
+                for (size_t i = 0; i < sms.size(); ++i) {
+                    if (sms[i].keyframe_id == kfId) {
+                        avscan::core::KeyframeSubmap tmp;
+                        if (loadSubmapFromWal(i, tmp)) {
+                            outPts = std::move(tmp.local_points);
+                            return !outPts.empty();
+                        }
+                        return false;
+                    }
+                }
+                return false;
+            };
+            auto updateSubmapById = [&](uint64_t kfId,
+                                        const avscan::math::SE3d &refinedPose,
+                                        const std::vector<avscan::core::LidarPointXYZIRT> &newLocalPts) {
+                for (auto &sm : _poseGraph.getMutableSubmaps()) {
+                    if (sm.keyframe_id == kfId) {
+                        sm.T_world_keyframe = refinedPose;
+                        sm.local_points = newLocalPts;
+                        _projectStore.archiveSubmapToDisk(sm);
+                        break;
+                    }
+                }
+            };
+            avscan::backend::MonoPostScanRefineConfig monoCfg;
+            monoCfg.mvs_target_width = (physBytes >= 7ULL * 1024ULL * 1024ULL * 1024ULL) ? 240 : 192;
+            monoCfg.mvs_max_output_points_per_kf = (physBytes >= 7ULL * 1024ULL * 1024ULL * 1024ULL) ? 16000 : 10000;
+            auto monoRep = avscan::backend::VisualPlaceRecognizer::refineMonocularSession(
+                _poseGraph, _savedMonoKeyframes, loadLocalById, updateSubmapById, monoCfg);
+            _lastGlobalRefinementReport.new_loops_added += monoRep.visual_loops_verified;
+            _lastGlobalRefinementReport.total_active_loops = _poseGraph.numLoopClosures();
+            if (monoRep.max_pose_correction_m > _lastGlobalRefinementReport.max_pose_correction_m) {
+                _lastGlobalRefinementReport.max_pose_correction_m = monoRep.max_pose_correction_m;
+            }
+            std::vector<avscan::backend::SavedMonoKeyframeRef>().swap(_savedMonoKeyframes);
+        }
 
         // 3. Out-of-Core Streaming Tier-2 Architectural Cleanup Pipeline (5 mm / 8 mm / 15 mm Revit Density!)
         avscan::processing::CleanupConfig cleanupCfg =

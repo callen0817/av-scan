@@ -10,6 +10,7 @@
 #include "avscan/backend/GlobalScanRefiner.hpp"
 #include "avscan/backend/PoseGraphOptimizer.hpp"
 #include "avscan/backend/ScanContext.hpp"
+#include "avscan/backend/VisualPlaceRecognizer.hpp"
 #include "avscan/calibration/OnlineAutoCalibrator.hpp"
 #include "avscan/core/DeviceMountProfile.hpp"
 #include "avscan/cslam/CollaborativeSlamEngine.hpp"
@@ -422,6 +423,7 @@ private:
     std::unordered_map<std::string, std::pair<std::string, std::vector<core::ImuMeasurement>>> extra_imu_buffers_;
 
     std::vector<core::SlamState> vio_trajectory_;
+    std::vector<backend::SavedMonoKeyframeRef> saved_mono_keyframes_;
     bool using_carina_vio_{false};
     uint64_t vio_frames_fused_{0};
     math::SE3d last_vio_kf_pose_{math::SE3d::Identity()};
