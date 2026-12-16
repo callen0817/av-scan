@@ -1518,8 +1518,15 @@ bool DesktopSessionController::startScanning() {
         }
         udp_receiver_->start();
     }
+    bool has_extra_cams_enabled = false;
+    {
+        std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
+        for (const auto& c : extra_camera_configs_) {
+            if (c.enabled && !c.camera_name.empty()) { has_extra_cams_enabled = true; break; }
+        }
+    }
     if (use_rgb) {
-        camera_.start(30);
+        camera_.start(has_extra_cams_enabled ? 15 : 30);
     }
     if (want_orbbec_depth) {
         depth_capture_.start();
@@ -1666,6 +1673,8 @@ bool DesktopSessionController::startScanning() {
         std::vector<std::unique_ptr<DesktopCameraCapture>> new_cams;
         for (const auto& cfg : cam_cfgs_copy) {
             if (!cfg.enabled || cfg.camera_name.empty()) continue;
+            // Stagger multi-cam USB opens by 120 ms + cap at 15 FPS MJPG so USB 2.0 hub bandwidth never starves Cam 1!
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
             auto cam = std::make_unique<DesktopCameraCapture>();
             cam->setExactCameraNameOverride(cfg.camera_name);
             std::string cam_id = cfg.id;
@@ -1673,7 +1682,7 @@ bool DesktopSessionController::startScanning() {
                 std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
                 extra_camera_latest_[cam_id] = rgb;
             });
-            cam->start(20);
+            cam->start(15);
             new_cams.push_back(std::move(cam));
         }
 

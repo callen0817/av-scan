@@ -494,10 +494,19 @@ void DesktopCameraCapture::captureLoop(std::shared_ptr<std::atomic<bool>> run_fl
                             else if (nw >= 960 && nw <= 1280 && nh >= 540 && nh <= 960) sc += 140;
                             else if (nw == 640 && nh == 480) sc += 90;
                             else if (nw > 1920) sc -= 200;
-                            if (fps >= 28.0) sc += 120;
-                            else if (fps >= 20.0) sc += 60;
-                            else if (fps < 12.0) sc -= 150;
-                            if (sub == MFVideoFormat_MJPG) sc += 30;
+                            if (target_fps_ <= 20) {
+                                // Multi-camera USB 2.0 mode: strongly prefer compressed MJPG + <=20 fps
+                                // so 3+ ELP cameras share USB hub bandwidth cleanly without dropping Cam 1!
+                                if (sub == MFVideoFormat_MJPG) sc += 260;
+                                if (fps >= 12.0 && fps <= 22.0) sc += 120;
+                                else if (fps > 22.0 && fps <= 31.0) sc += 70;
+                                else if (fps < 10.0) sc -= 150;
+                            } else {
+                                if (fps >= 28.0) sc += 120;
+                                else if (fps >= 20.0) sc += 60;
+                                else if (fps < 12.0) sc -= 150;
+                                if (sub == MFVideoFormat_MJPG) sc += 120;
+                            }
                             if (sc > bestScore) {
                                 bestScore = sc;
                                 if (bestNative) bestNative->Release();
