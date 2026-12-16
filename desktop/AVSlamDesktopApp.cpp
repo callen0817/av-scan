@@ -1471,6 +1471,14 @@ int main(int argc, char** argv) {
                 ImGui::SameLine();
             }
             ImGui::NewLine();
+            static std::string multi_cam_calib_msg;
+            if (ImGui::Button("Auto-Detect Multi-Cam Angles (Live Streams)")) {
+                multi_cam_calib_msg = controller.autoDetectMultiCameraExtrinsics();
+            }
+            if (!multi_cam_calib_msg.empty()) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(0.29f, 0.87f, 0.50f, 1.0f), "%s", multi_cam_calib_msg.c_str());
+            }
             auto cams = controller.extraCameraConfigs();
             for (size_t i = 0; i < cams.size(); ++i) {
                 auto cfg = cams[i];

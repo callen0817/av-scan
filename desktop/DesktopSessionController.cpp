@@ -2920,6 +2920,110 @@ void DesktopSessionController::removeExtraCameraConfig(size_t index) {
     }
 }
 
+std::string DesktopSessionController::autoDetectMultiCameraExtrinsics() {
+    std::vector<ExtraCameraSourceConfig> cfgs;
+    {
+        std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+        cfgs = extra_camera_configs_;
+    }
+    if (cfgs.empty()) {
+        return "Add at least 1 extra camera first.";
+    }
+
+    // Gather live frames: Primary camera (Cam 0) + all enabled extra cameras (Cam 1..N)
+    std::vector<core::RgbFrame> frames;
+    std::vector<size_t> extra_idx_map;
+    {
+        std::lock_guard<std::mutex> lk(mono_rgb_mutex_);
+        if (latest_standalone_rgb_.has_value() && !latest_standalone_rgb_->gray_bytes.empty()) {
+            frames.push_back(*latest_standalone_rgb_);
+        }
+    }
+    if (frames.empty()) {
+        // Not currently scanning: briefly open primary camera to grab 1 frame
+        std::mutex gm;
+        core::RgbFrame grabbed;
+        bool got = false;
+        DesktopCameraCapture tmp_cam;
+        const std::string primary_override = camera_.exactCameraNameOverride();
+        if (!primary_override.empty()) {
+            tmp_cam.setExactCameraNameOverride(primary_override);
+        }
+        tmp_cam.setFrameCallback([&](const core::RgbFrame& f) {
+            std::lock_guard<std::mutex> lk(gm);
+            if (!got && !f.gray_bytes.empty()) { grabbed = f; got = true; }
+        });
+        tmp_cam.start(15);
+        for (int w = 0; w < 40 && !got; ++w) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        tmp_cam.stop();
+        if (got) frames.push_back(std::move(grabbed));
+    }
+    if (frames.empty()) {
+        return "Could not capture a frame from Primary camera.";
+    }
+
+    for (size_t i = 0; i < cfgs.size(); ++i) {
+        if (!cfgs[i].enabled || cfgs[i].camera_name.empty()) continue;
+        core::RgbFrame ex_frame;
+        bool got = false;
+        {
+            std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+            auto it = extra_camera_latest_.find(cfgs[i].id);
+            if (it != extra_camera_latest_.end() && !it->second.gray_bytes.empty()) {
+                ex_frame = it->second;
+                got = true;
+            }
+        }
+        if (!got) {
+            std::mutex gm;
+            DesktopCameraCapture tmp_ex;
+            tmp_ex.setExactCameraNameOverride(cfgs[i].camera_name);
+            tmp_ex.setFrameCallback([&](const core::RgbFrame& f) {
+                std::lock_guard<std::mutex> lk(gm);
+                if (!got && !f.gray_bytes.empty()) { ex_frame = f; got = true; }
+            });
+            tmp_ex.start(15);
+            for (int w = 0; w < 40 && !got; ++w) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            tmp_ex.stop();
+        }
+        if (got) {
+            frames.push_back(std::move(ex_frame));
+            extra_idx_map.push_back(i);
+        }
+    }
+
+    if (frames.size() < 2) {
+        return "Need >= 2 live camera streams to auto-detect angles.";
+    }
+
+    std::vector<calibration::MultiCamExtrinsicEstimate> ests;
+    if (!calibration::CameraLensCalibrator::autoCalibrateMultiCamAngles(frames, ests, true) ||
+        ests.size() != frames.size()) {
+        return "Overlap calibration failed (check lens visibility).";
+    }
+
+    std::ostringstream oss;
+    oss << "Auto-Calibrated (" << frames.size() << " cams, Pitch=" << static_cast<int>(std::round(-ests[0].pitch_deg)) << " deg up): ";
+    {
+        std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
+        for (size_t k = 0; k < extra_idx_map.size(); ++k) {
+            const size_t ci = extra_idx_map[k];
+            const auto& e = ests[k + 1];
+            if (ci < extra_camera_configs_.size()) {
+                extra_camera_configs_[ci].roll_deg = e.roll_deg;
+                extra_camera_configs_[ci].pitch_deg = e.pitch_deg;
+                extra_camera_configs_[ci].yaw_deg = e.yaw_deg;
+                extra_camera_configs_[ci].tx = e.tx_m;
+                extra_camera_configs_[ci].ty = e.ty_m;
+                extra_camera_configs_[ci].tz = e.tz_m;
+                oss << extra_camera_configs_[ci].id << "=Yaw" << static_cast<int>(std::round(e.yaw_deg))
+                    << "deg(ZNCC=" << static_cast<int>(std::round(e.overlap_zncc * 100.0)) << "%) ";
+            }
+        }
+    }
+    return oss.str();
+}
+
 std::vector<ExtraGnssRtkConfig> DesktopSessionController::extraGnssConfigs() const {
     std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
     return extra_gnss_configs_;

@@ -11,6 +11,7 @@
 #include "avscan/backend/PoseGraphOptimizer.hpp"
 #include "avscan/backend/ScanContext.hpp"
 #include "avscan/backend/VisualPlaceRecognizer.hpp"
+#include "avscan/calibration/CameraLensCalibrator.hpp"
 #include "avscan/calibration/OnlineAutoCalibrator.hpp"
 #include "avscan/core/DeviceMountProfile.hpp"
 #include "avscan/cslam/CollaborativeSlamEngine.hpp"
@@ -288,6 +289,7 @@ public:
     void addExtraCameraConfig(const std::string& camera_name);
     void updateExtraCameraConfig(size_t index, const ExtraCameraSourceConfig& cfg);
     void removeExtraCameraConfig(size_t index);
+    std::string autoDetectMultiCameraExtrinsics();
 
     std::vector<ExtraGnssRtkConfig> extraGnssConfigs() const;
     void addExtraGnssConfig(const std::string& serial_port = "");
