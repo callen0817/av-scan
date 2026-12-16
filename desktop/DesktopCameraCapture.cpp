@@ -317,6 +317,19 @@ bool DesktopCameraCapture::start(int target_fps) {
 
 void DesktopCameraCapture::stop() {
     running_.store(false);
+#ifdef _WIN32
+    IMFMediaSource* srcToShutdown = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        srcToShutdown = static_cast<IMFMediaSource*>(active_mf_source_);
+        active_mf_source_ = nullptr;
+    }
+    // Unblocks synchronous IMFSourceReader::ReadSample() immediately even if USB driver stalled!
+    if (srcToShutdown) {
+        srcToShutdown->Shutdown();
+        srcToShutdown->Release();
+    }
+#endif
     if (worker_.joinable()) {
         worker_.join();
     }
@@ -418,6 +431,14 @@ void DesktopCameraCapture::captureLoop() {
                 }
             }
             if (SUCCEEDED(devices[chosen]->ActivateObject(IID_PPV_ARGS(&source)))) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (active_mf_source_) {
+                        static_cast<IMFMediaSource*>(active_mf_source_)->Release();
+                    }
+                    source->AddRef();
+                    active_mf_source_ = source;
+                }
                 IMFAttributes* rAttrs = nullptr;
                 MFCreateAttributes(&rAttrs, 2);
                 if (rAttrs) {
@@ -694,6 +715,13 @@ void DesktopCameraCapture::captureLoop() {
         sample->Release();
     }
 
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (active_mf_source_) {
+            static_cast<IMFMediaSource*>(active_mf_source_)->Release();
+            active_mf_source_ = nullptr;
+        }
+    }
     reader->Release();
     if (source) source->Release();
     MFShutdown();

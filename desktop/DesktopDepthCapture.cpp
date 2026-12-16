@@ -74,6 +74,19 @@ bool DesktopDepthCapture::start() {
 
 void DesktopDepthCapture::stop() {
     running_.store(false);
+#ifdef _WIN32
+    IMFMediaSource* srcToShutdown = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        srcToShutdown = static_cast<IMFMediaSource*>(active_mf_source_);
+        active_mf_source_ = nullptr;
+    }
+    // Immediately unblocks synchronous IMFSourceReader::ReadSample() on Orbbec 336L Depth!
+    if (srcToShutdown) {
+        srcToShutdown->Shutdown();
+        srcToShutdown->Release();
+    }
+#endif
     if (worker_.joinable()) worker_.join();
     std::lock_guard<std::mutex> lock(mutex_);
     status_summary_ = "IDLE";
@@ -122,6 +135,14 @@ void DesktopDepthCapture::captureLoop() {
                 }
             }
             if (chosen >= 0 && SUCCEEDED(devices[chosen]->ActivateObject(IID_PPV_ARGS(&source)))) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (active_mf_source_) {
+                        static_cast<IMFMediaSource*>(active_mf_source_)->Release();
+                    }
+                    source->AddRef();
+                    active_mf_source_ = source;
+                }
                 MFCreateSourceReaderFromMediaSource(source, nullptr, &reader);
             }
             for (UINT32 i = 0; i < count; ++i) devices[i]->Release();
@@ -132,6 +153,10 @@ void DesktopDepthCapture::captureLoop() {
 
     if (!reader) {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (active_mf_source_) {
+            static_cast<IMFMediaSource*>(active_mf_source_)->Release();
+            active_mf_source_ = nullptr;
+        }
         status_summary_ = "NO_DEPTH_CAM";
         if (source) source->Release();
         MFShutdown();
@@ -272,6 +297,13 @@ void DesktopDepthCapture::captureLoop() {
         sample->Release();
     }
 
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (active_mf_source_) {
+            static_cast<IMFMediaSource*>(active_mf_source_)->Release();
+            active_mf_source_ = nullptr;
+        }
+    }
     reader->Release();
     if (source) source->Release();
     MFShutdown();

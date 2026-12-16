@@ -36,6 +36,7 @@ private:
     mutable std::mutex mutex_;
     DepthCallback on_depth_;
     std::string status_summary_{"IDLE"};
+    void* active_mf_source_{nullptr};
 };
 
 }  // namespace desktop

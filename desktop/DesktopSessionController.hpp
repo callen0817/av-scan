@@ -424,6 +424,11 @@ private:
 
     std::vector<core::SlamState> vio_trajectory_;
     std::vector<backend::SavedMonoKeyframeRef> saved_mono_keyframes_;
+    mutable std::mutex engine_mutex_;
+    slam::AgnosticSlamStatus cached_agnostic_status_{};
+    std::vector<core::SlamState> cached_trajectory_;
+    slam::AvSlamRuntimeStats cached_avslam_stats_{};
+    std::unordered_map<std::string, slam::LidarExtrinsicCalibStatus> cached_lidar_ext_statuses_;
     bool using_carina_vio_{false};
     uint64_t vio_frames_fused_{0};
     math::SE3d last_vio_kf_pose_{math::SE3d::Identity()};

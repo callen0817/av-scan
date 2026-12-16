@@ -1092,7 +1092,7 @@ slam::AgnosticSlamStatus DesktopSessionController::currentAgnosticStatus() const
         st.active_camera_count = 1;
         return st;
     }
-    return agnostic_engine_.getAgnosticStatus();
+    return cached_agnostic_status_;
 }
 
 bool DesktopSessionController::injectNmeaGnssSentence(const std::string& nmea_gga) {
@@ -1418,6 +1418,11 @@ bool DesktopSessionController::startScanning() {
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         agnostic_engine_.reset();
+        cached_agnostic_status_ = slam::AgnosticSlamStatus{};
+        cached_trajectory_.clear();
+        cached_avslam_stats_ = slam::AvSlamRuntimeStats{};
+        cached_lidar_ext_statuses_.clear();
+        saved_mono_keyframes_.clear();
         gnss_processor_.reset();
         pending_gnss_fix_.reset();
         pending_gnss_by_source_.clear();
@@ -1535,19 +1540,44 @@ bool DesktopSessionController::startScanning() {
     }
 
     // Start ALL enabled auxiliary LiDARs (works EVEN WHEN Primary LiDAR is OFF -> LiDAR #2 standalone!)
-    // and auxiliary RGB cameras (Multi-Camera 360 colorization)
+    // and auxiliary RGB cameras (Multi-Camera 360 colorization).
+    // CRITICAL: NEVER hold multi_sensor_mutex_ while starting/stopping/destroying cameras or receivers,
+    // because their callbacks lock multi_sensor_mutex_ (holding it during stop/join causes an AB-BA GUI deadlock!).
     {
-        std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
-        extra_lidar_receivers_.clear();
+        std::vector<std::unique_ptr<sensors::AiryUdpReceiver>> old_lidars;
+        std::vector<std::unique_ptr<DesktopCameraCapture>> old_cams;
+        std::vector<std::unique_ptr<DesktopInertialSenseCapture>> old_gnss;
+        std::vector<std::unique_ptr<sensors::NetworkInertialSenseReceiver>> old_net_gnss;
+        decltype(extra_lidar_configs_) lidar_cfgs_copy;
+        decltype(extra_camera_configs_) cam_cfgs_copy;
+        decltype(extra_gnss_configs_) gnss_cfgs_copy;
+        {
+            std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
+            old_lidars.swap(extra_lidar_receivers_);
+            old_cams.swap(extra_camera_captures_);
+            old_gnss.swap(extra_gnss_captures_);
+            old_net_gnss.swap(extra_net_gnss_receivers_);
+            extra_camera_latest_.clear();
+            extra_imu_buffers_.clear();
+            lidar_cfgs_copy = extra_lidar_configs_;
+            cam_cfgs_copy = extra_camera_configs_;
+            gnss_cfgs_copy = extra_gnss_configs_;
+        }
+        for (auto& rx : old_lidars) { if (rx) rx->stop(); }
+        old_lidars.clear();
+        for (auto& cam : old_cams) { if (cam) cam->stop(); }
+        old_cams.clear();
+        for (auto& grx : old_gnss) { if (grx) grx->stop(); }
+        old_gnss.clear();
+        for (auto& nrx : old_net_gnss) { if (nrx) nrx->stop(); }
+        old_net_gnss.clear();
 
         auto resolveExtraIdForIp = [this](const std::string& src_ip) -> std::string {
-            // 1. Exact IP match across ANY port (handles Airy #2 with MSOP 6700/DIFOP 7789 + default IMU 6688!)
             for (const auto& cfg : extra_lidar_configs_) {
                 if (cfg.enabled && !cfg.sensor_ip.empty() && cfg.sensor_ip == src_ip) {
                     return cfg.id;
                 }
             }
-            // 2. Wildcard IP slot sharing primary port or single enabled extra LiDAR fallback
             for (const auto& cfg : extra_lidar_configs_) {
                 if (cfg.enabled && cfg.sensor_ip.empty() && cfg.msop_port == net_config_.msop_port) {
                     return cfg.id;
@@ -1587,12 +1617,12 @@ bool DesktopSessionController::startScanning() {
             handleExtraLidarDifop(lid_id, cal);
         });
 
+        std::vector<std::unique_ptr<sensors::AiryUdpReceiver>> new_lidars;
         if (allow_ext &&
             sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_DEPTH &&
             sensor_toggles_.primary_geometry != PrimaryGeometrySensorMode::FORCE_MONOCULAR) {
-            for (const auto& cfg : extra_lidar_configs_) {
+            for (const auto& cfg : lidar_cfgs_copy) {
                 if (!cfg.enabled) continue;
-                // Never open a colliding socket on the same MSOP port already bound by primary udp_receiver_
                 if (cfg.msop_port == net_config_.msop_port) continue;
                 sensors::AiryNetworkConfig nc = net_config_;
                 nc.sensor_ip = cfg.sensor_ip;
@@ -1606,18 +1636,17 @@ bool DesktopSessionController::startScanning() {
                     [this, lid_id](const core::LidarFrame& f) { handleExtraLidarFrame(lid_id, f); },
                     [this, lid_id](const core::ImuMeasurement& imu) { handleExtraLidarImu(lid_id, imu); },
                     [this, lid_id](const core::AiryFactoryCalibration& cal) { handleExtraLidarDifop(lid_id, cal); });
-                if (!primary_lidar_on && extra_lidar_receivers_.empty()) {
+                if (!primary_lidar_on && new_lidars.empty()) {
                     fs::path raw_path = fs::path(active_scan_dir_) / (active_scan_id_ + "_" + lid_id + "_raw.avraw");
                     rx->startRawRecording(raw_path.string());
                 }
                 rx->start();
-                extra_lidar_receivers_.push_back(std::move(rx));
+                new_lidars.push_back(std::move(rx));
             }
         }
 
-        extra_camera_captures_.clear();
-        extra_camera_latest_.clear();
-        for (const auto& cfg : extra_camera_configs_) {
+        std::vector<std::unique_ptr<DesktopCameraCapture>> new_cams;
+        for (const auto& cfg : cam_cfgs_copy) {
             if (!cfg.enabled || cfg.camera_name.empty()) continue;
             auto cam = std::make_unique<DesktopCameraCapture>();
             cam->setExactCameraNameOverride(cfg.camera_name);
@@ -1627,15 +1656,12 @@ bool DesktopSessionController::startScanning() {
                 extra_camera_latest_[cam_id] = rgb;
             });
             cam->start(20);
-            extra_camera_captures_.push_back(std::move(cam));
+            new_cams.push_back(std::move(cam));
         }
 
-        // Start any independent auxiliary Serial OR Ethernet UDP/TCP Inertial Sense IMU / Dual-RTK receivers
-        // (supports uINS-3 + IMX-5 simultaneously, bound to Primary / Airy #1 / Airy #2!)
-        extra_gnss_captures_.clear();
-        extra_net_gnss_receivers_.clear();
-        extra_imu_buffers_.clear();
-        for (const auto& cfg : extra_gnss_configs_) {
+        std::vector<std::unique_ptr<DesktopInertialSenseCapture>> new_gnss;
+        std::vector<std::unique_ptr<sensors::NetworkInertialSenseReceiver>> new_net_gnss;
+        for (const auto& cfg : gnss_cfgs_copy) {
             if (!cfg.enabled) continue;
             const std::string src_id = cfg.id.empty() ? std::string("rtk_extra") : cfg.id;
             const std::string parent_rig = cfg.parent_rig_id.empty() ? std::string("primary") : cfg.parent_rig_id;
@@ -1684,13 +1710,20 @@ bool DesktopSessionController::startScanning() {
                         }
                     });
                 net_rx->start(cfg.udp_port, cfg.tcp_host);
-                extra_net_gnss_receivers_.push_back(std::move(net_rx));
+                new_net_gnss.push_back(std::move(net_rx));
             } else if (!cfg.serial_port.empty()) {
                 auto rx = std::make_unique<DesktopInertialSenseCapture>();
                 rx->setCallbacks(onImu, onNmea);
                 rx->start(cfg.serial_port);
-                extra_gnss_captures_.push_back(std::move(rx));
+                new_gnss.push_back(std::move(rx));
             }
+        }
+        {
+            std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
+            extra_lidar_receivers_ = std::move(new_lidars);
+            extra_camera_captures_ = std::move(new_cams);
+            extra_gnss_captures_ = std::move(new_gnss);
+            extra_net_gnss_receivers_ = std::move(new_net_gnss);
         }
     }
 
@@ -1711,18 +1744,27 @@ void DesktopSessionController::stopScanning() {
     host_imu_.stop();
     udp_receiver_->stopRawRecording();
     udp_receiver_->stop();
+    std::vector<std::unique_ptr<sensors::AiryUdpReceiver>> stop_lidars;
+    std::vector<std::unique_ptr<DesktopCameraCapture>> stop_cams;
+    std::vector<std::unique_ptr<DesktopInertialSenseCapture>> stop_gnss;
+    std::vector<std::unique_ptr<sensors::NetworkInertialSenseReceiver>> stop_net_gnss;
     {
         std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
-        for (auto& rx : extra_lidar_receivers_) { if (rx) rx->stop(); }
-        extra_lidar_receivers_.clear();
-        for (auto& cam : extra_camera_captures_) { if (cam) cam->stop(); }
-        extra_camera_captures_.clear();
-        for (auto& grx : extra_gnss_captures_) { if (grx) grx->stop(); }
-        extra_gnss_captures_.clear();
-        for (auto& nrx : extra_net_gnss_receivers_) { if (nrx) nrx->stop(); }
-        extra_net_gnss_receivers_.clear();
+        stop_lidars.swap(extra_lidar_receivers_);
+        stop_cams.swap(extra_camera_captures_);
+        stop_gnss.swap(extra_gnss_captures_);
+        stop_net_gnss.swap(extra_net_gnss_receivers_);
         extra_imu_buffers_.clear();
     }
+    // Stop and destroy outside multi_sensor_mutex_ so worker callbacks NEVER deadlock on join()!
+    for (auto& rx : stop_lidars) { if (rx) rx->stop(); }
+    stop_lidars.clear();
+    for (auto& cam : stop_cams) { if (cam) cam->stop(); }
+    stop_cams.clear();
+    for (auto& grx : stop_gnss) { if (grx) grx->stop(); }
+    stop_gnss.clear();
+    for (auto& nrx : stop_net_gnss) { if (nrx) nrx->stop(); }
+    stop_net_gnss.clear();
 }
 
 void DesktopSessionController::slamWorkerLoop() {
@@ -1896,7 +1938,12 @@ void DesktopSessionController::slamWorkerLoop() {
                 }
             }
             if (entered_depth_fallback && !applied_depth_rig_fallback_) {
-                std::lock_guard<std::mutex> slk(state_mutex_);
+                core::ExtrinsicCalibrationProfile depth_ext;
+                {
+                    std::lock_guard<std::mutex> slk(state_mutex_);
+                    depth_ext = calib_profile_;
+                }
+                std::lock_guard<std::mutex> elock(engine_mutex_);
                 if (agnostic_engine_.getAgnosticStatus().frames_processed == 0) {
                     auto rgbd_rig = sensors::GenericSensorRigConfig::presetAppleArkitDepth();
                     if (host_imu_.depthFramesDelivered() > 0 && depth_capture_.framesDelivered() == 0) {
@@ -1907,7 +1954,6 @@ void DesktopSessionController::slamWorkerLoop() {
                         rgbd_rig.T_imu_lidar = math::SE3d::Identity();
                     }
                     agnostic_engine_.setSensorRigConfig(rgbd_rig);
-                    auto depth_ext = calib_profile_;
                     depth_ext.verified = false;
                     agnostic_engine_.setExtrinsicCalibration(depth_ext);
                 }
@@ -1994,28 +2040,50 @@ void DesktopSessionController::slamWorkerLoop() {
         core::LidarFrame world_frame;
         slam::EstimatorMetrics metrics;
 
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        // Attach ALL pending GNSS/RTK receivers simultaneously (uINS-3 + IMX-5 inverse-variance fusion!)
-        if (!pending_gnss_by_source_.empty()) {
-            bool first = true;
-            for (const auto& kv : pending_gnss_by_source_) {
-                if (!kv.second.valid) continue;
-                if (first) {
-                    u_bundle.gnss_fix = kv.second;
-                    first = false;
-                } else {
-                    u_bundle.extra_gnss_fixes.push_back(kv.second);
+        // 1) Briefly pull pending GNSS under state_mutex_ (never hold state_mutex_ during heavy SLAM!)
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (!pending_gnss_by_source_.empty()) {
+                bool first = true;
+                for (const auto& kv : pending_gnss_by_source_) {
+                    if (!kv.second.valid) continue;
+                    if (first) {
+                        u_bundle.gnss_fix = kv.second;
+                        first = false;
+                    } else {
+                        u_bundle.extra_gnss_fixes.push_back(kv.second);
+                    }
                 }
+                pending_gnss_by_source_.clear();
+                pending_gnss_fix_.reset();
+            } else if (pending_gnss_fix_.has_value()) {
+                u_bundle.gnss_fix = pending_gnss_fix_;
+                pending_gnss_fix_.reset();
             }
-            pending_gnss_by_source_.clear();
-            pending_gnss_fix_.reset();
-        } else if (pending_gnss_fix_.has_value()) {
-            u_bundle.gnss_fix = pending_gnss_fix_;
-            pending_gnss_fix_.reset();
         }
-        if (!agnostic_engine_.processUniversalBundle(u_bundle, deskewed_body, world_frame, metrics)) continue;
 
-        auto state = agnostic_engine_.getCurrentState();
+        // 2) Run heavy SLAM/MVS/ICP under engine_mutex_ (GUI thread NEVER blocks on engine_mutex_!)
+        core::SlamState state;
+        slam::AgnosticSlamStatus ag_status;
+        slam::AvSlamRuntimeStats rt_stats;
+        std::vector<core::SlamState> traj_snap;
+        std::unordered_map<std::string, slam::LidarExtrinsicCalibStatus> ext_statuses;
+        {
+            std::lock_guard<std::mutex> elock(engine_mutex_);
+            if (!agnostic_engine_.processUniversalBundle(u_bundle, deskewed_body, world_frame, metrics)) continue;
+            state = agnostic_engine_.getCurrentState();
+            ag_status = agnostic_engine_.getAgnosticStatus();
+            rt_stats = agnostic_engine_.coreEngine().getRuntimeStats();
+            traj_snap = agnostic_engine_.getTrajectory();
+            ext_statuses = agnostic_engine_.getLidarExtrinsicStatuses();
+        }
+
+        // 3) Briefly publish results + UI snapshots under state_mutex_ (< 1 ms -> silky 60 FPS GUI!)
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        cached_agnostic_status_ = std::move(ag_status);
+        cached_avslam_stats_ = rt_stats;
+        cached_trajectory_ = std::move(traj_snap);
+        cached_lidar_ext_statuses_ = std::move(ext_statuses);
         if (has_prev_odom_pos_) {
             double step_m = (state.T_world_body.t - prev_odom_pos_).norm();
             if (step_m < 2.0) {
@@ -2606,7 +2674,7 @@ std::vector<core::LidarPointXYZIRT> DesktopSessionController::latestGlobalPointC
 
 std::vector<core::SlamState> DesktopSessionController::currentTrajectory() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    auto traj = (using_carina_vio_ && !vio_trajectory_.empty()) ? vio_trajectory_ : agnostic_engine_.getTrajectory();
+    auto traj = (using_carina_vio_ && !vio_trajectory_.empty()) ? vio_trajectory_ : cached_trajectory_;
     if (is_cslam_enabled_.load() && cslam_engine_) {
         auto pt = cslam_engine_->getAlignedPeerTrajectories();
         traj.insert(traj.end(), pt.begin(), pt.end());
@@ -2626,7 +2694,7 @@ quality::FloorPlanGrid2D DesktopSessionController::latestFloorPlan() const {
 
 slam::AvSlamRuntimeStats DesktopSessionController::currentAvSlamStats() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    return agnostic_engine_.coreEngine().getRuntimeStats();
+    return cached_avslam_stats_;
 }
 
 core::ExtrinsicCalibrationProfile DesktopSessionController::currentCalibrationProfile() const {
@@ -2780,7 +2848,7 @@ void DesktopSessionController::removeExtraLidarConfig(size_t index) {
 
 std::unordered_map<std::string, slam::LidarExtrinsicCalibStatus> DesktopSessionController::lidarExtrinsicStatuses() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    return agnostic_engine_.getLidarExtrinsicStatuses();
+    return cached_lidar_ext_statuses_;
 }
 
 void DesktopSessionController::resetLidarAutoCalibration(const std::string& sensor_id) {

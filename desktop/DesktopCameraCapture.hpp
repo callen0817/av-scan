@@ -54,6 +54,7 @@ private:
     std::string status_summary_{"IDLE"};
     FrameCallback on_frame_;
     int target_fps_{30};
+    void* active_mf_source_{nullptr};
 };
 
 }  // namespace desktop
