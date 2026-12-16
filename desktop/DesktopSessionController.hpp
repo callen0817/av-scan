@@ -463,6 +463,7 @@ private:
 
     std::vector<ExtraCameraSourceConfig> extra_camera_configs_;
     std::vector<std::unique_ptr<DesktopCameraCapture>> extra_camera_captures_;
+    std::vector<std::unique_ptr<DesktopCameraCapture>> retired_wedged_cameras_;
     std::unordered_map<std::string, core::RgbFrame> extra_camera_latest_;
 
     std::vector<ExtraGnssRtkConfig> extra_gnss_configs_;

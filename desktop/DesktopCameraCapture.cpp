@@ -306,17 +306,20 @@ std::vector<std::string> DesktopCameraCapture::enumerateCameraNames() const {
 
 bool DesktopCameraCapture::start(int target_fps) {
     if (running_.load()) return true;
-    if (worker_.joinable()) worker_.join();
+    stop();
     target_fps_ = std::clamp(target_fps, 5, 60);
     frames_delivered_.store(0);
     measured_fps_.store(0.0);
+    run_flag_ = std::make_shared<std::atomic<bool>>(true);
+    worker_exited_ = std::make_shared<std::atomic<bool>>(false);
     running_.store(true);
-    worker_ = std::thread(&DesktopCameraCapture::captureLoop, this);
+    worker_ = std::thread(&DesktopCameraCapture::captureLoop, this, run_flag_, worker_exited_);
     return true;
 }
 
 void DesktopCameraCapture::stop() {
     running_.store(false);
+    if (run_flag_) run_flag_->store(false);
 #ifdef _WIN32
     IMFMediaSource* srcToShutdown = nullptr;
     {
@@ -324,20 +327,34 @@ void DesktopCameraCapture::stop() {
         srcToShutdown = static_cast<IMFMediaSource*>(active_mf_source_);
         active_mf_source_ = nullptr;
     }
-    // Unblocks synchronous IMFSourceReader::ReadSample() immediately even if USB driver stalled!
     if (srcToShutdown) {
         srcToShutdown->Shutdown();
         srcToShutdown->Release();
     }
 #endif
     if (worker_.joinable()) {
-        worker_.join();
+        // Bounded 250 ms wait: if Windows MFReadWrite.dll stalls in a USB driver, detach cleanly
+        // so the GUI thread NEVER freezes permanently!
+        for (int i = 0; i < 50; ++i) {
+            if (!worker_exited_ || worker_exited_->load()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (!worker_exited_ || worker_exited_->load()) {
+            worker_.join();
+        } else {
+            worker_.detach();
+        }
     }
     std::lock_guard<std::mutex> lock(mutex_);
     status_summary_ = "IDLE";
 }
 
-void DesktopCameraCapture::captureLoop() {
+void DesktopCameraCapture::captureLoop(std::shared_ptr<std::atomic<bool>> run_flag,
+                                       std::shared_ptr<std::atomic<bool>> exited_flag) {
+    struct ExitGuard {
+        std::shared_ptr<std::atomic<bool>> flag;
+        ~ExitGuard() { if (flag) flag->store(true); }
+    } exit_guard{std::move(exited_flag)};
 #ifdef _WIN32
     HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(MFStartup(MF_VERSION))) {
@@ -565,7 +582,7 @@ void DesktopCameraCapture::captureLoop() {
     core::CameraIntrinsics auto_lens_intr{};
     bool has_auto_lens_intr = false;
 
-    while (running_.load()) {
+    while (run_flag && run_flag->load()) {
         DWORD streamIdx = 0, flags = 0;
         LONGLONG llTs = 0;
         IMFSample* sample = nullptr;
@@ -703,12 +720,14 @@ void DesktopCameraCapture::captureLoop() {
                     fps_window_frames = 0;
                 }
 
-                FrameCallback cb;
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    cb = on_frame_;
+                if (run_flag && run_flag->load()) {
+                    FrameCallback cb;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        cb = on_frame_;
+                    }
+                    if (cb) cb(rf);
                 }
-                if (cb) cb(rf);
             }
             buf->Release();
         }
@@ -891,7 +910,7 @@ void DesktopCameraCapture::captureLoop() {
     uint64_t seq = 0;
     double fps_t0 = steadyNowSec();
     uint64_t fps_cnt = 0;
-    while (running_.load()) {
+    while (run_flag && run_flag->load()) {
         fd_set fds;
         FD_ZERO(&fds);
         FD_SET(fd, &fds);

@@ -1565,8 +1565,23 @@ bool DesktopSessionController::startScanning() {
         }
         for (auto& rx : old_lidars) { if (rx) rx->stop(); }
         old_lidars.clear();
-        for (auto& cam : old_cams) { if (cam) cam->stop(); }
+        for (auto& cam : old_cams) {
+            if (!cam) continue;
+            cam->setFrameCallback(nullptr);
+            cam->stop();
+            if (!cam->hasWorkerExited()) {
+                std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
+                retired_wedged_cameras_.push_back(std::move(cam));
+            }
+        }
         old_cams.clear();
+        {
+            std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
+            retired_wedged_cameras_.erase(
+                std::remove_if(retired_wedged_cameras_.begin(), retired_wedged_cameras_.end(),
+                               [](const std::unique_ptr<DesktopCameraCapture>& c) { return !c || c->hasWorkerExited(); }),
+                retired_wedged_cameras_.end());
+        }
         for (auto& grx : old_gnss) { if (grx) grx->stop(); }
         old_gnss.clear();
         for (auto& nrx : old_net_gnss) { if (nrx) nrx->stop(); }
@@ -1759,8 +1774,23 @@ void DesktopSessionController::stopScanning() {
     // Stop and destroy outside multi_sensor_mutex_ so worker callbacks NEVER deadlock on join()!
     for (auto& rx : stop_lidars) { if (rx) rx->stop(); }
     stop_lidars.clear();
-    for (auto& cam : stop_cams) { if (cam) cam->stop(); }
+    for (auto& cam : stop_cams) {
+        if (!cam) continue;
+        cam->setFrameCallback(nullptr);
+        cam->stop();
+        if (!cam->hasWorkerExited()) {
+            std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
+            retired_wedged_cameras_.push_back(std::move(cam));
+        }
+    }
     stop_cams.clear();
+    {
+        std::lock_guard<std::mutex> mlk(multi_sensor_mutex_);
+        retired_wedged_cameras_.erase(
+            std::remove_if(retired_wedged_cameras_.begin(), retired_wedged_cameras_.end(),
+                           [](const std::unique_ptr<DesktopCameraCapture>& c) { return !c || c->hasWorkerExited(); }),
+            retired_wedged_cameras_.end());
+    }
     for (auto& grx : stop_gnss) { if (grx) grx->stop(); }
     stop_gnss.clear();
     for (auto& nrx : stop_net_gnss) { if (nrx) nrx->stop(); }

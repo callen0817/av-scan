@@ -65,15 +65,18 @@ std::string DesktopDepthCapture::statusSummary() const {
 
 bool DesktopDepthCapture::start() {
     if (running_.load()) return true;
-    if (worker_.joinable()) worker_.join();
+    stop();
     frames_delivered_.store(0);
+    run_flag_ = std::make_shared<std::atomic<bool>>(true);
+    worker_exited_ = std::make_shared<std::atomic<bool>>(false);
     running_.store(true);
-    worker_ = std::thread(&DesktopDepthCapture::captureLoop, this);
+    worker_ = std::thread(&DesktopDepthCapture::captureLoop, this, run_flag_, worker_exited_);
     return true;
 }
 
 void DesktopDepthCapture::stop() {
     running_.store(false);
+    if (run_flag_) run_flag_->store(false);
 #ifdef _WIN32
     IMFMediaSource* srcToShutdown = nullptr;
     {
@@ -81,18 +84,32 @@ void DesktopDepthCapture::stop() {
         srcToShutdown = static_cast<IMFMediaSource*>(active_mf_source_);
         active_mf_source_ = nullptr;
     }
-    // Immediately unblocks synchronous IMFSourceReader::ReadSample() on Orbbec 336L Depth!
     if (srcToShutdown) {
         srcToShutdown->Shutdown();
         srcToShutdown->Release();
     }
 #endif
-    if (worker_.joinable()) worker_.join();
+    if (worker_.joinable()) {
+        for (int i = 0; i < 50; ++i) {
+            if (!worker_exited_ || worker_exited_->load()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (!worker_exited_ || worker_exited_->load()) {
+            worker_.join();
+        } else {
+            worker_.detach();
+        }
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     status_summary_ = "IDLE";
 }
 
-void DesktopDepthCapture::captureLoop() {
+void DesktopDepthCapture::captureLoop(std::shared_ptr<std::atomic<bool>> run_flag,
+                                      std::shared_ptr<std::atomic<bool>> exited_flag) {
+    struct ExitGuard {
+        std::shared_ptr<std::atomic<bool>> flag;
+        ~ExitGuard() { if (flag) flag->store(true); }
+    } exit_guard{std::move(exited_flag)};
 #ifdef _WIN32
     HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(MFStartup(MF_VERSION))) {
@@ -231,7 +248,7 @@ void DesktopDepthCapture::captureLoop() {
     }
 
     uint64_t seq = 0;
-    while (running_.load()) {
+    while (run_flag && run_flag->load()) {
         DWORD streamIdx = 0, flags = 0;
         LONGLONG llTs = 0;
         IMFSample* sample = nullptr;
@@ -383,7 +400,7 @@ void DesktopDepthCapture::captureLoop() {
         status_summary_ = "DEPTH (V4L2): " + chosen_name;
     }
     uint64_t seq = 0;
-    while (running_.load()) {
+    while (run_flag && run_flag->load()) {
         fd_set fds; FD_ZERO(&fds); FD_SET(fd, &fds); timeval tv{0, 100000};
         if (::select(fd + 1, &fds, nullptr, nullptr, &tv) <= 0) continue;
         v4l2_buffer b{}; b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; b.memory = V4L2_MEMORY_MMAP;

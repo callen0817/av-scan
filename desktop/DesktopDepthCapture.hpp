@@ -3,6 +3,7 @@
 #include "avscan/sensors/IDepthProvider.hpp"
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -24,13 +25,17 @@ public:
     void stop();
 
     bool isRunning() const { return running_.load(); }
+    bool hasWorkerExited() const { return !worker_exited_ || worker_exited_->load(); }
     uint64_t framesDelivered() const { return frames_delivered_.load(); }
     std::string statusSummary() const;
 
 private:
-    void captureLoop();
+    void captureLoop(std::shared_ptr<std::atomic<bool>> run_flag,
+                     std::shared_ptr<std::atomic<bool>> exited_flag);
 
     std::atomic<bool> running_{false};
+    std::shared_ptr<std::atomic<bool>> run_flag_;
+    std::shared_ptr<std::atomic<bool>> worker_exited_;
     std::atomic<uint64_t> frames_delivered_{0};
     std::thread worker_;
     mutable std::mutex mutex_;
