@@ -262,10 +262,21 @@ std::vector<std::string> DesktopCameraCapture::enumerateCameraNames() const {
                     friendly = "VITURE Luma Ultra Central RGB (Color)";
                 }
                 if (!friendly.empty()) {
-                    int port_idx = ++seen_counts[friendly];
-                    std::string label = friendly + " [USB #" + std::to_string(port_idx) + "]";
-                    names.push_back(label);
-                    if (!sym.empty()) new_map[label] = sym;
+                    // Exclude dedicated Depth / IR UVC endpoints (e.g. "Orbbec Gemini 336L Depth")
+                    // from the RGB Camera list so they are exclusively owned by DesktopDepthCapture
+                    // and never collide or show duplicate [USB #1] camera entries!
+                    const std::string fl = toLowerCopy(friendly);
+                    const bool is_depth_or_ir =
+                        (fl.find("depth") != std::string::npos ||
+                         fl.find("infrared") != std::string::npos ||
+                         fl.find(" ir") != std::string::npos ||
+                         fl.find("ir ") != std::string::npos);
+                    if (!is_depth_or_ir) {
+                        int port_idx = ++seen_counts[friendly];
+                        std::string label = friendly + " [USB #" + std::to_string(port_idx) + "]";
+                        names.push_back(label);
+                        if (!sym.empty()) new_map[label] = sym;
+                    }
                 }
                 devices[i]->Release();
             }

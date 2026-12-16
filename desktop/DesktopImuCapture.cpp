@@ -1559,19 +1559,21 @@ void DesktopImuCapture::captureLoop(std::string preferred_imu_id) {
 
                         // Convert Orbbec optical IMU frame (+X right, +Y down, +Z fwd)
                         // -> AV-SLAM FLU body frame (+X fwd, +Y left, +Z up).
-                        // Auto-verify gravity Z sign on first valid stationary sample so
-                        // upright gravity ALWAYS points +Z (+9.81 m/s^2) and never causes 2g free-fall!
-                        double ax = av.z;
-                        double ay = -av.x;
-                        double az = -av.y;
+                        // CRITICAL: Gyro ALWAYS uses exact right-handed RDF->FLU rotation (gv.z, -gv.x, -gv.y)
+                        // and MUST NEVER be sign-flipped by accel convention!
+                        // OrbbecSDK v2 reports gravity as +9.81 along +Y (down), whereas AV-SLAM expects
+                        // specific force (+9.81 along +Z up), so negate ALL 3 accel axes uniformly when av.y > 0.
+                        const double ax = av.z;
+                        const double ay = -av.x;
+                        const double az = -av.y;
                         if (!gravity_sign_checked && std::abs(az) > 4.0) {
                             z_sign = (az < 0.0) ? -1.0 : 1.0;
                             gravity_sign_checked = true;
                         }
                         core::ImuMeasurement meas;
                         meas.timestamp_sec = nowSteadySec();
-                        meas.accel_mps2 = math::Vec3d(ax, ay * z_sign, az * z_sign);
-                        meas.gyro_rads  = math::Vec3d(gv.z, -gv.x * z_sign, -gv.y * z_sign);
+                        meas.accel_mps2 = math::Vec3d(ax * z_sign, ay * z_sign, az * z_sign);
+                        meas.gyro_rads  = math::Vec3d(gv.z, -gv.x, -gv.y);
                         samples_delivered_.fetch_add(1);
 
                         ImuCallback cb;
