@@ -238,6 +238,7 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
     avscan::processing::ContinuousSubmapAccumulator _sweepAccumulator;
     avscan::backend::GlobalRefinementReport _lastGlobalRefinementReport;
     std::vector<avscan::backend::SavedMonoKeyframeRef> _savedMonoKeyframes;
+    bool _savedMonoScanWasCameraOnly;
     avscan::quality::QualityMonitor _qualityMonitor;
     avscan::storage::ProjectStore _projectStore;
     avscan::system::ResourceController _resourceController;
@@ -745,6 +746,7 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
     if (dRotDeg > 5.0 && _isScanning && _poseGraph.getSubmaps().size() <= 5) {
         _poseGraph.clear();
     _savedMonoKeyframes.clear();
+    _savedMonoScanWasCameraOnly = true;
         _scDatabase.clear();
         _sweepAccumulator.reset(0.005, 220000);
         _lastGlobalRefinementReport = avscan::backend::GlobalRefinementReport{};
@@ -1318,6 +1320,7 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
     _synchronizer.reset();
     _poseGraph.clear();
     _savedMonoKeyframes.clear();
+    _savedMonoScanWasCameraOnly = true;
     _scDatabase.clear();
     _cachedGlobalCloud.clear();
     _liveDisplayVoxelIndex.clear();
@@ -3068,6 +3071,7 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
         _synchronizer.reset();
         _poseGraph.clear();
     _savedMonoKeyframes.clear();
+    _savedMonoScanWasCameraOnly = true;
         _scDatabase.clear();
         _sweepAccumulator.reset(0.005, 220000);
         _lastGlobalRefinementReport = avscan::backend::GlobalRefinementReport{};
@@ -3472,8 +3476,12 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
                             writeWalSubmap = true;
                             _poseGraph.addKeyframeSubmap(submap);
                             _keyframeTraveledDist[submap.keyframe_id] = _totalTraveledDistM;
-                            // Capture compact <=320px RGB keyframe for on-device Visual Loop Closure + High-Res Post-Scan MVS!
-                            if (agBundle.rgb_frame.has_value() && !agBundle.depth_frame.has_value()) {
+                            // Capture compact <=320px RGB keyframe for Unified Visual Loop Closure (ALL camera modes:
+                            // Apple LiDAR, Airy+RGB, Stereo, and Monocular) + High-Res Post-Scan MVS (camera-only)!
+                            if (agBundle.rgb_frame.has_value()) {
+                                if (agBundle.depth_frame.has_value() || agBundle.lidar_frame.has_value()) {
+                                    _savedMonoScanWasCameraOnly = false;
+                                }
                                 avscan::backend::SavedMonoKeyframeRef mkf;
                                 mkf.keyframe_id = submap.keyframe_id;
                                 mkf.timestamp_sec = submap.timestamp_sec;
@@ -4035,6 +4043,8 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
                 }
             };
             avscan::backend::MonoPostScanRefineConfig monoCfg;
+            monoCfg.enable_visual_loop_closure = true;
+            monoCfg.enable_dense_mvs_rebuild = _savedMonoScanWasCameraOnly;
             monoCfg.mvs_target_width = (physBytes >= 7ULL * 1024ULL * 1024ULL * 1024ULL) ? 240 : 192;
             monoCfg.mvs_max_output_points_per_kf = (physBytes >= 7ULL * 1024ULL * 1024ULL * 1024ULL) ? 16000 : 10000;
             auto monoRep = avscan::backend::VisualPlaceRecognizer::refineMonocularSession(

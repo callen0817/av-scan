@@ -494,6 +494,7 @@ void DesktopSessionController::handleExtraLidarDifop(const std::string& lid_id, 
         if (dRotDeg > 5.0 && is_scanning_.load() && pose_graph_.getSubmaps().size() <= 5) {
             pose_graph_.clear();
             saved_mono_keyframes_.clear();
+        saved_mono_scan_was_camera_only_ = true;
             sc_db_.clear();
             cached_global_cloud_.clear();
             live_voxel_index_.clear();
@@ -549,6 +550,7 @@ void DesktopSessionController::setupCallbacks() {
             if (dRotDeg > 5.0 && is_scanning_.load() && pose_graph_.getSubmaps().size() <= 5) {
                 pose_graph_.clear();
             saved_mono_keyframes_.clear();
+        saved_mono_scan_was_camera_only_ = true;
                 sc_db_.clear();
                 cached_global_cloud_.clear();
                 live_voxel_index_.clear();
@@ -1423,6 +1425,7 @@ bool DesktopSessionController::startScanning() {
         cached_avslam_stats_ = slam::AvSlamRuntimeStats{};
         cached_lidar_ext_statuses_.clear();
         saved_mono_keyframes_.clear();
+        saved_mono_scan_was_camera_only_ = true;
         gnss_processor_.reset();
         pending_gnss_fix_.reset();
         pending_gnss_by_source_.clear();
@@ -2142,9 +2145,12 @@ void DesktopSessionController::slamWorkerLoop() {
             pose_graph_.addKeyframeSubmap(submap);
             keyframe_traveled_dist_[submap.keyframe_id] = total_traveled_dist_m_;
 
-            // Capture compact <=320px RGB keyframe for post-scan Visual Loop Closure + High-Res Dense MVS
-            // whenever scanning in camera-only / monocular mode (no LiDAR & no active depth camera).
-            if (!u_bundle.lidar_frame.has_value() && !u_bundle.depth_frame.has_value() && u_bundle.rgb_frame.has_value()) {
+            // Capture compact <=320px RGB keyframe for Unified Visual Loop Closure across ALL camera modes
+            // (336L RGB-D, Airy+RGB, Stereo, and Monocular) + High-Res Dense MVS rebuild (camera-only)!
+            if (u_bundle.rgb_frame.has_value()) {
+                if (u_bundle.lidar_frame.has_value() || u_bundle.depth_frame.has_value()) {
+                    saved_mono_scan_was_camera_only_ = false;
+                }
                 backend::SavedMonoKeyframeRef mkf;
                 mkf.keyframe_id = submap.keyframe_id;
                 mkf.timestamp_sec = submap.timestamp_sec;
@@ -2306,6 +2312,8 @@ bool DesktopSessionController::saveAndRefineSession() {
                     }
                 };
                 backend::MonoPostScanRefineConfig mono_cfg;
+                mono_cfg.enable_visual_loop_closure = true;
+                mono_cfg.enable_dense_mvs_rebuild = saved_mono_scan_was_camera_only_;
                 mono_cfg.mvs_target_width = 240;
                 mono_cfg.mvs_max_output_points_per_kf = 18000;
                 auto mono_rep = backend::VisualPlaceRecognizer::refineMonocularSession(

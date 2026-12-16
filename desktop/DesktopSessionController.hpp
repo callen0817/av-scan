@@ -424,6 +424,7 @@ private:
 
     std::vector<core::SlamState> vio_trajectory_;
     std::vector<backend::SavedMonoKeyframeRef> saved_mono_keyframes_;
+    bool saved_mono_scan_was_camera_only_{true};
     mutable std::mutex engine_mutex_;
     slam::AgnosticSlamStatus cached_agnostic_status_{};
     std::vector<core::SlamState> cached_trajectory_;
