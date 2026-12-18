@@ -565,6 +565,15 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
             if ([device isExposureModeSupported:AVCaptureExposureModeContinuousAutoExposure]) {
                 device.exposureMode = AVCaptureExposureModeContinuousAutoExposure;
             }
+            // VIO low-motion-blur shutter ceiling (<= 1/120s = 8.3ms, Luxonis/SpectacularAI best practice)
+            if (@available(iOS 12.0, *)) {
+                CMTime maxExp = CMTimeMake(1, 120);
+                if (device.activeFormat &&
+                    CMTIME_COMPARE_INLINE(maxExp, >=, device.activeFormat.minExposureDuration) &&
+                    CMTIME_COMPARE_INLINE(maxExp, <=, device.activeFormat.maxExposureDuration)) {
+                    device.activeMaxExposureDuration = maxExp;
+                }
+            }
             [device unlockForConfiguration];
         }
     } else if ([session canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
@@ -662,6 +671,15 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
             if ([device isExposureModeSupported:AVCaptureExposureModeContinuousAutoExposure]) {
                 device.exposureMode = AVCaptureExposureModeContinuousAutoExposure;
             }
+            // VIO low-motion-blur shutter ceiling (<= 1/120s = 8.3ms, Luxonis/SpectacularAI best practice)
+            if (@available(iOS 12.0, *)) {
+                CMTime maxExp = CMTimeMake(1, 120);
+                if (device.activeFormat &&
+                    CMTIME_COMPARE_INLINE(maxExp, >=, device.activeFormat.minExposureDuration) &&
+                    CMTIME_COMPARE_INLINE(maxExp, <=, device.activeFormat.maxExposureDuration)) {
+                    device.activeMaxExposureDuration = maxExp;
+                }
+            }
             [device unlockForConfiguration];
             applied4x3 = YES;
         }
@@ -679,6 +697,15 @@ AVCaptureDeviceType externalUsbCameraDeviceType() {
             }
             if ([device isExposureModeSupported:AVCaptureExposureModeContinuousAutoExposure]) {
                 device.exposureMode = AVCaptureExposureModeContinuousAutoExposure;
+            }
+            // VIO low-motion-blur shutter ceiling (<= 1/120s = 8.3ms, Luxonis/SpectacularAI best practice)
+            if (@available(iOS 12.0, *)) {
+                CMTime maxExp = CMTimeMake(1, 120);
+                if (device.activeFormat &&
+                    CMTIME_COMPARE_INLINE(maxExp, >=, device.activeFormat.minExposureDuration) &&
+                    CMTIME_COMPARE_INLINE(maxExp, <=, device.activeFormat.maxExposureDuration)) {
+                    device.activeMaxExposureDuration = maxExp;
+                }
             }
             [device unlockForConfiguration];
         }

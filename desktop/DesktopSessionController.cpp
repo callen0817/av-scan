@@ -2580,6 +2580,7 @@ bool DesktopSessionController::captureMultiCameraPanoNow(const std::string& out_
     if (out_png_path.empty()) return false;
     std::vector<core::RgbFrame> owned_frames;
     std::vector<math::SO3d> rots;
+    std::vector<math::Vec3d> offsets;
 
     auto makeRigFromCam = [](double r_deg, double p_deg, double y_deg) -> math::SO3d {
         return math::SO3d::exp(math::Vec3d(0.0, 0.0, y_deg * math::kDegToRad)) *
@@ -2588,12 +2589,16 @@ bool DesktopSessionController::captureMultiCameraPanoNow(const std::string& out_
     };
 
     double p_roll = 0.0, p_pitch = 0.0, p_yaw = 0.0;
+    double p_tx = 0.0, p_ty = 0.0, p_tz = 0.0;
     {
         std::lock_guard<std::mutex> lk(multi_sensor_mutex_);
         if (has_calibrated_primary_cam_pose_) {
             p_roll = primary_cam_roll_deg_;
             p_pitch = primary_cam_pitch_deg_;
             p_yaw = primary_cam_yaw_deg_;
+            p_tx = primary_cam_tx_;
+            p_ty = primary_cam_ty_;
+            p_tz = primary_cam_tz_;
         } else if (!extra_camera_configs_.empty()) {
             // Infer primary pitch from calibrated extra cameras if user hasn't explicitly set primary pitch
             p_pitch = extra_camera_configs_.front().pitch_deg;
@@ -2605,6 +2610,7 @@ bool DesktopSessionController::captureMultiCameraPanoNow(const std::string& out_
         if (latest_standalone_rgb_.has_value() && !latest_standalone_rgb_->rgb_bytes.empty()) {
             owned_frames.push_back(latest_standalone_rgb_.value());
             rots.push_back(makeRigFromCam(p_roll, p_pitch, p_yaw).inverse());
+            offsets.emplace_back(p_tx, p_ty, p_tz);
         }
     }
     {
@@ -2615,6 +2621,7 @@ bool DesktopSessionController::captureMultiCameraPanoNow(const std::string& out_
             if (it == extra_camera_latest_.end() || it->second.rgb_bytes.empty()) continue;
             owned_frames.push_back(it->second);
             rots.push_back(makeRigFromCam(cfg.roll_deg, cfg.pitch_deg, cfg.yaw_deg).inverse());
+            offsets.emplace_back(cfg.tx, cfg.ty, cfg.tz);
         }
     }
     if (owned_frames.empty()) return false;
@@ -2640,10 +2647,10 @@ bool DesktopSessionController::captureMultiCameraPanoNow(const std::string& out_
     std::vector<export_bundle::AvSpatialBundleExporter::PanoCameraView> views;
     views.reserve(owned_frames.size());
     for (size_t i = 0; i < owned_frames.size(); ++i) {
-        views.push_back({&owned_frames[i], rots[i]});
+        views.push_back({&owned_frames[i], rots[i], offsets[i]});
     }
     return export_bundle::AvSpatialBundleExporter::stitchEquirectangularPanoFromCameras(
-        out_png_path, views, 2048, 1024, out_coverage);
+        out_png_path, views, 2048, 1024, out_coverage, 3.0);
 }
 
 bool DesktopSessionController::exportAll(const std::string& output_dir) {
