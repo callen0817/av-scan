@@ -780,6 +780,11 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
         // Keep primary UDP receiver configured for IP-based demux whenever ANY LiDAR is enabled
         // (catches Airy #2 on shared 6699 OR Airy #2 whose MSOP/DIFOP moved to 6700/7889 but IMU stayed on 6688!)
         if (_udpReceiver) {
+            // When starting a new scan on iOS, cleanly cycle the UDP receiver sockets so a stale or
+            // iOS-suspended BSD socket from the prior scan/export NEVER forces a LiDAR power cycle!
+            if (forScanning && _udpReceiver->isRunning()) {
+                _udpReceiver->stop();
+            }
             _udpReceiver->setExpectedPrimaryIp(
                 _lidarEnabled ? _netConfig.sensor_ip : std::string("__PRIMARY_DISABLED__"),
                 !_lidarEnabled);
@@ -847,7 +852,9 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
                 strongSelf->_promotedPrimaryLidarId.clear();
             }
             if (!strongSelf->_isTerrestrialStationActive) {
-                strongSelf->_synchronizer.pushLidarFrame(frame, nowSec);
+                if (strongSelf->_isScanning) {
+                    strongSelf->_synchronizer.pushLidarFrame(frame, nowSec);
+                }
             } else if (strongSelf->_stationManager) {
                 strongSelf->_stationManager->pushLidarFrame(frame);
             }
@@ -867,7 +874,9 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
             double nowSec = CACurrentMediaTime();
             strongSelf->_lastAiryImuArrivalSec.store(nowSec);
             if (!strongSelf->_isTerrestrialStationActive) {
-                strongSelf->_synchronizer.pushImu(imu, nowSec);
+                if (strongSelf->_isScanning) {
+                    strongSelf->_synchronizer.pushImu(imu, nowSec);
+                }
             } else if (strongSelf->_stationManager) {
                 strongSelf->_stationManager->pushImuMeasurement(imu);
             }
