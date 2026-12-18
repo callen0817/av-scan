@@ -765,76 +765,93 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
     const bool allowExt = avscan::licensing::LicenseManager::instance().currentEntitlements().external_sensors;
     if (!allowExt) return;
 
+    // CRITICAL: NEVER hold _secLidarMutex while calling stop()/start() on AiryUdpReceiver!
+    // Receiver worker threads lock _secLidarMutex inside their packet callbacks (AB-BA UI deadlock!).
+    std::vector<std::unique_ptr<avscan::sensors::AiryUdpReceiver>> oldReceivers;
+    std::vector<IosExtraLidarConfig> cfgsCopy;
     std::vector<std::string> reservedIps;
     bool anyExtraEnabled = false;
+    const bool lidarOn = _lidarEnabled ? true : false;
+    const std::string activeDir = (_activeProjectDir.length > 0) ? std::string(_activeProjectDir.UTF8String) : std::string();
+    const avscan::sensors::AiryNetworkConfig netCfgCopy = _netConfig;
+
     {
         std::lock_guard<std::mutex> slk(_secLidarMutex);
-        for (auto &rx : _extraLidarReceivers) { if (rx) rx->stop(); }
-        _extraLidarReceivers.clear();
-        for (const auto &cfg : _extraLidarConfigs) {
+        oldReceivers.swap(_extraLidarReceivers);
+        cfgsCopy = _extraLidarConfigs;
+        for (const auto &cfg : cfgsCopy) {
             if (!cfg.enabled) continue;
             anyExtraEnabled = true;
             if (!cfg.sensor_ip.empty()) reservedIps.push_back(cfg.sensor_ip);
         }
+    }
 
-        // Keep primary UDP receiver configured for IP-based demux whenever ANY LiDAR is enabled
-        // (catches Airy #2 on shared 6699 OR Airy #2 whose MSOP/DIFOP moved to 6700/7889 but IMU stayed on 6688!)
-        if (_udpReceiver) {
-            // When starting a new scan on iOS, cleanly cycle the UDP receiver sockets so a stale or
-            // iOS-suspended BSD socket from the prior scan/export NEVER forces a LiDAR power cycle!
-            if (forScanning && _udpReceiver->isRunning()) {
-                _udpReceiver->stop();
-            }
-            _udpReceiver->setExpectedPrimaryIp(
-                _lidarEnabled ? _netConfig.sensor_ip : std::string("__PRIMARY_DISABLED__"),
-                !_lidarEnabled);
-            _udpReceiver->setSecondaryReservedIps(reservedIps);
-            if (_lidarEnabled || anyExtraEnabled) {
-                if (forScanning && _lidarEnabled && _activeProjectDir.length > 0) {
-                    NSString *rawPath = [_activeProjectDir stringByAppendingPathComponent:@"raw_capture.avraw"];
-                    _udpReceiver->startRawRecording(rawPath.UTF8String);
-                }
-                if (!_udpReceiver->isRunning()) {
-                    _udpReceiver->start();
-                }
-            }
+    // Stop old extra receivers completely outside _secLidarMutex
+    for (auto &rx : oldReceivers) { if (rx) rx->stop(); }
+    oldReceivers.clear();
+
+    // Keep primary UDP receiver configured for IP-based demux whenever ANY LiDAR is enabled
+    // (catches Airy #2 on shared 6699 OR Airy #2 whose MSOP/DIFOP moved to 6700/7889 but IMU stayed on 6688!)
+    if (_udpReceiver) {
+        // When starting a new scan on iOS, cleanly cycle the UDP receiver sockets (outside any mutex!)
+        // so a stale or iOS-suspended BSD socket from the prior scan/export NEVER forces a LiDAR power cycle!
+        if (forScanning && _udpReceiver->isRunning()) {
+            _udpReceiver->stop();
         }
-
-        // Always bind UDP receivers for configured extra Airy ports (e.g. 6700/7889/6689) when licensed,
-        // even before manual toggle — so an Airy configured on 6700/7889 is auto-detected on launch & Optimize!
-        for (const auto &cfg : _extraLidarConfigs) {
-            if (cfg.msop_port == _netConfig.msop_port) continue; // Zero-collision IP demux via _udpReceiver
-            avscan::sensors::AiryNetworkConfig secCfg = _netConfig;
-            secCfg.sensor_ip = cfg.sensor_ip;
-            secCfg.msop_port = cfg.msop_port;
-            secCfg.difop_port = (cfg.difop_port == _netConfig.difop_port) ? 0 : cfg.difop_port;
-            secCfg.imu_port = (cfg.imu_port == _netConfig.imu_port) ? 0 : cfg.imu_port;
-            auto rx = std::make_unique<avscan::sensors::AiryUdpReceiver>(secCfg);
-            rx->setMultiSourceDemuxEnabled(false);
-            std::string lidId = cfg.id;
-            AVScanCoreBridge * __weak weakSelf = self;
-            rx->setCallbacks(
-                [weakSelf, lidId](const avscan::core::LidarFrame &secFrame) {
-                    AVScanCoreBridge *strongSelf = weakSelf;
-                    if (strongSelf) [strongSelf handleExtraLidarFrame:secFrame lidarId:lidId];
-                },
-                [weakSelf, lidId](const avscan::core::ImuMeasurement &secImu) {
-                    AVScanCoreBridge *strongSelf = weakSelf;
-                    if (strongSelf) [strongSelf handleExtraLidarImu:secImu lidarId:lidId];
-                },
-                [weakSelf, lidId](const avscan::core::AiryFactoryCalibration &secCal) {
-                    AVScanCoreBridge *strongSelf = weakSelf;
-                    if (strongSelf) [strongSelf handleExtraLidarDifop:secCal lidarId:lidId];
-                });
-            if (forScanning && cfg.enabled && !_lidarEnabled && _extraLidarReceivers.empty() && _activeProjectDir.length > 0) {
-                NSString *rawName = [NSString stringWithFormat:@"raw_%s.avraw", lidId.c_str()];
-                NSString *rawPath = [_activeProjectDir stringByAppendingPathComponent:rawName];
-                rx->startRawRecording(rawPath.UTF8String);
+        _udpReceiver->setExpectedPrimaryIp(
+            lidarOn ? netCfgCopy.sensor_ip : std::string("__PRIMARY_DISABLED__"),
+            !lidarOn);
+        _udpReceiver->setSecondaryReservedIps(reservedIps);
+        if (lidarOn || anyExtraEnabled) {
+            if (forScanning && lidarOn && !activeDir.empty()) {
+                std::string rawPath = activeDir + "/raw_capture.avraw";
+                _udpReceiver->startRawRecording(rawPath);
             }
-            rx->start();
-            _extraLidarReceivers.push_back(std::move(rx));
+            if (!_udpReceiver->isRunning()) {
+                _udpReceiver->start();
+            }
         }
     }
+
+    // Bind UDP receivers for configured extra Airy ports (e.g. 6700/7889/6689) outside _secLidarMutex
+    std::vector<std::unique_ptr<avscan::sensors::AiryUdpReceiver>> newReceivers;
+    for (const auto &cfg : cfgsCopy) {
+        if (cfg.msop_port == netCfgCopy.msop_port) continue; // Zero-collision IP demux via _udpReceiver
+        avscan::sensors::AiryNetworkConfig secCfg = netCfgCopy;
+        secCfg.sensor_ip = cfg.sensor_ip;
+        secCfg.msop_port = cfg.msop_port;
+        secCfg.difop_port = (cfg.difop_port == netCfgCopy.difop_port) ? 0 : cfg.difop_port;
+        secCfg.imu_port = (cfg.imu_port == netCfgCopy.imu_port) ? 0 : cfg.imu_port;
+        auto rx = std::make_unique<avscan::sensors::AiryUdpReceiver>(secCfg);
+        rx->setMultiSourceDemuxEnabled(false);
+        std::string lidId = cfg.id;
+        AVScanCoreBridge * __weak weakSelf = self;
+        rx->setCallbacks(
+            [weakSelf, lidId](const avscan::core::LidarFrame &secFrame) {
+                AVScanCoreBridge *strongSelf = weakSelf;
+                if (strongSelf) [strongSelf handleExtraLidarFrame:secFrame lidarId:lidId];
+            },
+            [weakSelf, lidId](const avscan::core::ImuMeasurement &secImu) {
+                AVScanCoreBridge *strongSelf = weakSelf;
+                if (strongSelf) [strongSelf handleExtraLidarImu:secImu lidarId:lidId];
+            },
+            [weakSelf, lidId](const avscan::core::AiryFactoryCalibration &secCal) {
+                AVScanCoreBridge *strongSelf = weakSelf;
+                if (strongSelf) [strongSelf handleExtraLidarDifop:secCal lidarId:lidId];
+            });
+        if (forScanning && cfg.enabled && !lidarOn && newReceivers.empty() && !activeDir.empty()) {
+            std::string rawPath = activeDir + "/raw_" + lidId + ".avraw";
+            rx->startRawRecording(rawPath);
+        }
+        rx->start();
+        newReceivers.push_back(std::move(rx));
+    }
+
+    {
+        std::lock_guard<std::mutex> slk(_secLidarMutex);
+        _extraLidarReceivers.swap(newReceivers);
+    }
+    for (auto &rx : newReceivers) { if (rx) rx->stop(); }
 }
 
 - (void)setupCallbacks {
@@ -3825,13 +3842,21 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
             }
         }
 
-        if (_latestQuality.tracking_lost) {
+        // Rate-limited relocalization (max once every 3.0s) and NEVER snap pose back indoors
+        // during sparse outdoor open-sky transitions when 200Hz IMU is healthy!
+        static double lastRelocAttemptSec = 0.0;
+        const bool imuHealthy = !bundle.imu_measurements.empty();
+        if (_latestQuality.tracking_lost && !imuHealthy &&
+            deskewedBody.points.size() >= 400 &&
+            (bundleHostNow - lastRelocAttemptSec) >= 3.0) {
+            lastRelocAttemptSec = bundleHostNow;
             avscan::math::SE3d recoveredPose;
             uint64_t matchedKf = 0;
             double rmse = 0.0;
             if (_qualityMonitor.attemptRelocalization(
                     deskewedBody, _scDatabase, _poseGraph.getSubmaps(), _gicpVerifier,
-                    recoveredPose, matchedKf, rmse)) {
+                    recoveredPose, matchedKf, rmse) &&
+                rmse < 0.06) {
                 _agnosticEngine.coreEngine().resetPose(recoveredPose);
                 state = _agnosticEngine.getCurrentState();
             }
@@ -3989,9 +4014,9 @@ inline const char* gnssFixQualityLabel(avscan::sensors::GnssFixQuality q) {
     _lastGlobalRefinementReport = avscan::backend::GlobalRefinementReport{};
 
     const uint64_t physBytes = [NSProcessInfo processInfo].physicalMemory;
-    // 8 GB+ iPads (iPad Air 5 / iPad Pro): up to 5.5M points (~450-750 MB peak RAM);
-    // 4-6 GB iPhones / iPad 10: up to 2.8M points (~240-400 MB peak RAM). Zero Jetsam OOM!
-    const size_t iosPointBudget = (physBytes >= 7ULL * 1024ULL * 1024ULL * 1024ULL) ? 5500000 : 2800000;
+    // Stay strictly under iPadOS Jetsam (~2.0 GB cap without increased-memory-limit entitlement):
+    // 8 GB+ iPads (iPad Air 5 / iPad Pro): 3.2M points; 4-6 GB devices: 1.8M points.
+    const size_t iosPointBudget = (physBytes >= 7ULL * 1024ULL * 1024ULL * 1024ULL) ? 3200000 : 1800000;
     const int densityMm = static_cast<int>(_exportVoxelSizeMm > 0 ? _exportVoxelSizeMm : 8);
 
     if (!_poseGraph.getSubmaps().empty()) {
